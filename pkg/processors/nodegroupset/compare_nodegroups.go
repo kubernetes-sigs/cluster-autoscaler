@@ -124,13 +124,13 @@ func IsCloudProviderNodeInfoSimilar(
 
 	for kind, qtyList := range capacity {
 		if len(qtyList) != 2 {
-			dissimilarNodesLog(n1.Node().Name, n2.Node().Name, fmt.Sprintf("missing capacity %q", kind))
+			dissimilarNodesLog(n1.Node(), n2.Node(), fmt.Sprintf("missing capacity %q", kind))
 			return false
 		}
 		switch kind {
 		case apiv1.ResourceMemory:
 			if !resourceListWithinTolerance(qtyList, ratioOpts.MaxCapacityMemoryDifferenceRatio) {
-				dissimilarNodesLog(n1.Node().Name, n2.Node().Name, "memory not within tolerance")
+				dissimilarNodesLog(n1.Node(), n2.Node(), "memory not within tolerance")
 				return false
 			}
 		default:
@@ -138,7 +138,7 @@ func IsCloudProviderNodeInfoSimilar(
 			// If this is ever changed, enforcing MaxCoresTotal limits
 			// as it is now may no longer work.
 			if qtyList[0].Cmp(qtyList[1]) != 0 {
-				dissimilarNodesLog(n1.Node().Name, n2.Node().Name, fmt.Sprintf("capacity resource %q does not match", kind))
+				dissimilarNodesLog(n1.Node(), n2.Node(), fmt.Sprintf("capacity resource %q does not match", kind))
 				return false
 			}
 		}
@@ -146,22 +146,22 @@ func IsCloudProviderNodeInfoSimilar(
 
 	// For allocatable and free we allow resource quantities to be within a few % of each other
 	if !resourceMapsWithinTolerance(allocatable, ratioOpts.MaxAllocatableDifferenceRatio) {
-		dissimilarNodesLog(n1.Node().Name, n2.Node().Name, "allocatable resources not within tolerance")
+		dissimilarNodesLog(n1.Node(), n2.Node(), "allocatable resources not within tolerance")
 		return false
 	}
 	if !resourceMapsWithinTolerance(free, ratioOpts.MaxFreeDifferenceRatio) {
-		dissimilarNodesLog(n1.Node().Name, n2.Node().Name, "free resources not within tolerance")
+		dissimilarNodesLog(n1.Node(), n2.Node(), "free resources not within tolerance")
 		return false
 	}
 
 	if !compareLabels(nodes, ignoredLabels) {
-		dissimilarNodesLog(n1.Node().Name, n2.Node().Name, "labels do not match")
+		dissimilarNodesLog(n1.Node(), n2.Node(), "labels do not match")
 		return false
 	}
 
 	return true
 }
 
-func dissimilarNodesLog(node1, node2, message string) {
-	klog.V(5).Infof("nodes %q and %q are not similar, %s", node1, node2, message)
+func dissimilarNodesLog(node1, node2 *apiv1.Node, message string) {
+	klog.V(5).InfoS("nodes are not similar", "node1", klog.KObj(node1), "node2", klog.KObj(node2), "reason", message)
 }
