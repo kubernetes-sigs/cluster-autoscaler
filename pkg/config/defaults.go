@@ -128,15 +128,14 @@ func DefaultAutoscalingOptions() AutoscalingOptions {
 		CapacityBufferReadyReplicasEnabled:           true,
 
 		// Scheduling & feature toggles
-		PredicateParallelism:             4,
-		DynamicResourceAllocationEnabled: true,
-		CSINodeAwareSchedulingEnabled:    true,
-		StartupTaints:                    []string{},
-		StartupTaintPrefixes:             []string{},
-		StatusTaints:                     []string{},
-		BalancingExtraIgnoredLabels:      []string{},
-		BalancingLabels:                  []string{},
-		BypassedSchedulers:               map[string]bool{},
-		AllowedSchedulers:                map[string]bool{},
+		PredicateParallelism:          4,
+		CSINodeAwareSchedulingEnabled: true,
+		StartupTaints:                 []string{},
+		StartupTaintPrefixes:          []string{},
+		StatusTaints:                  []string{},
+		BalancingExtraIgnoredLabels:   []string{},
+		BalancingLabels:               []string{},
+		BypassedSchedulers:            map[string]bool{},
+		AllowedSchedulers:             map[string]bool{},
 	}
 }
