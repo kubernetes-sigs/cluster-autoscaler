@@ -133,17 +133,7 @@ func podTemplateNameFromName(name string) string {
 
 // ProvisioningRequestNoCache returns ProvisioningRequest directly from client. For test purposes only.
 func (c *ProvisioningRequestClient) ProvisioningRequestNoCache(namespace, name string) (*provreqwrapper.ProvisioningRequest, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), provisioningRequestClientCallTimeout)
-	defer cancel()
-	v1, err := c.client.AutoscalingV1().ProvisioningRequests(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return nil, err
-	}
-	podTemplates, err := c.FetchPodTemplates(context.TODO(), v1)
-	if err != nil {
-		return nil, err
-	}
-	return provreqwrapper.NewProvisioningRequest(v1, podTemplates), nil
+	return c.GetProvisioningRequestNoCache(context.Background(), namespace, name)
 }
 
 // ProvisioningRequestsNoCache returns all ProvisioningRequests directly from client. For test purposes only.
