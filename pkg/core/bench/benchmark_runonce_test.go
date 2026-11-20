@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -113,6 +114,10 @@ type scenario struct {
 	verify func(*integration.FakeSet) error
 	// config allows overriding default autoscaling options for this scenario.
 	config func(*config.AutoscalingOptions)
+	// warmupLoops is the number of untimed RunOnce calls made on the same autoscaler before the
+	// benchmarked one, to measure a steady-state loop (with whatever state is reused across
+	// loops) rather than the first loop after startup.
+	warmupLoops int
 }
 
 // run executes the benchmark for a given scenario. It handles environment stabilization,
@@ -187,6 +192,11 @@ func (s scenario) runIteration(b *testing.B, i int, fProf, fTrace *os.File) {
 		b.Fatalf("setup failed: %v", err)
 	}
 	autoscaler := newAutoscaler(ctx, b, s, clusterFakes)
+	for range s.warmupLoops {
+		if err := autoscaler.RunOnce(b.Context(), time.Now().Add(10*time.Second)); err != nil {
+			b.Fatalf("warm-up RunOnce failed: %v", err)
+		}
+	}
 
 	// Manually trigger GC before the timed section to ensure a clean state
 	// for each iteration.
@@ -871,23 +881,133 @@ func setupScaleDownDRA60Percent(nodesCount int) func(*integration.FakeSet) error
 	}
 }
 
+const (
+	poolLabel        = "example.com/pool"
+	excludedPool     = "excluded"
+	antiAffinityApps = 20
+)
+
+// addFullNodesWithAntiAffinityPods adds nodesCount nodes with the given labels to the ngName node
+// group, each filled with podsPerNode pods (using all of its resources) spread over
+// antiAffinityApps apps with hostname anti-affinity. Nodes get their own hostname label, like
+// real nodes.
+func addFullNodesWithAntiAffinityPods(clusterFakes *integration.FakeSet, nodesCount, podsPerNode int, labels map[string]string) {
+	nTemplate := BuildTestNode("n-template", nodeCPU, nodeMem)
+	// Nodes that became ready less than a minute ago aren't used as templates for their node
+	// group, see MixedTemplateNodeInfoProvider.
+	SetNodeReadyState(nTemplate, true, time.Now().Add(-2*time.Minute))
+	maps.Copy(nTemplate.Labels, labels)
+	clusterFakes.CloudProvider.AddNodeGroup(ngName,
+		testprovider.WithNodes(nTemplate, nodesCount),
+		testprovider.WithNGSize(0, maxNGSize),
+	)
+	labelNodeHostnames(clusterFakes)
+
+	for i := range nodesCount * podsPerNode {
+		appLabels := map[string]string{"app": fmt.Sprintf("app-%d", i%antiAffinityApps)}
+		pod := BuildTestPod(fmt.Sprintf("pod-%d", i), int64(nodeCPU/podsPerNode), int64(nodeMem/podsPerNode),
+			WithNodeName(fmt.Sprintf("%s-node-%d", ngName, i/podsPerNode)), WithLabels(appLabels), WithPodHostnameAntiAffinity(appLabels))
+		// The fake client doesn't set ResourceVersions, the API server always does.
+		pod.ResourceVersion = "1"
+		clusterFakes.K8s.AddPod(pod)
+	}
+}
+
+// setupScaleUpExcludedNodeGroups prepares a scale-up in a cluster where most pods use hostname
+// anti-affinity and most node groups can't be used by the pending pods: their template nodes
+// carry a label the pending pods exclude with a required node affinity (e.g. another node pool,
+// instance type or architecture).
+//
+// The existing nodes are full, and the pending pods are pendingApps ReplicaSets of
+// replicasPerApp pods spread one per node by hostname anti-affinity, so the scale-up adds
+// replicasPerApp nodes to ngName. A pending pod uses 1/20 of a node, so with fewer than 20 apps,
+// the scale-up would add fewer nodes if the anti-affinity didn't spread them.
+func setupScaleUpExcludedNodeGroups(nodesCount, excludedNodeGroups, pendingApps, replicasPerApp int) func(*integration.FakeSet) error {
+	return func(clusterFakes *integration.FakeSet) error {
+		addFullNodesWithAntiAffinityPods(clusterFakes, nodesCount, 10, map[string]string{poolLabel: "general"})
+
+		for i := range excludedNodeGroups {
+			template := BuildTestNode(fmt.Sprintf("excluded-template-%d", i), nodeCPU, nodeMem)
+			SetNodeReadyState(template, true, time.Now())
+			template.Labels[poolLabel] = excludedPool
+			clusterFakes.CloudProvider.AddNodeGroup(excludedNodeGroupName(i),
+				testprovider.WithTemplate(framework.NewNodeInfo(template, nil)),
+				testprovider.WithNGSize(0, maxNGSize),
+			)
+		}
+
+		for app := range pendingApps {
+			appName := fmt.Sprintf("pending-app-%d", app)
+			appLabels := map[string]string{"app": appName}
+			for r := range replicasPerApp {
+				pod := BuildTestPod(fmt.Sprintf("%s-%d", appName, r), nodeCPU/20, nodeMem/20, MarkUnschedulable(),
+					WithControllerOwnerRef(appName, "ReplicaSet", types.UID(appName)), WithLabels(appLabels), WithPodHostnameAntiAffinity(appLabels))
+				pod.ResourceVersion = "1"
+				if pod.Spec.Affinity == nil {
+					pod.Spec.Affinity = &corev1.Affinity{}
+				}
+				pod.Spec.Affinity.NodeAffinity = &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+						MatchExpressions: []corev1.NodeSelectorRequirement{{Key: poolLabel, Operator: corev1.NodeSelectorOpNotIn, Values: []string{excludedPool}}},
+					}}},
+				}
+				clusterFakes.K8s.AddPod(pod)
+			}
+		}
+		return nil
+	}
+}
+
+// excludedNodeGroupName returns the name of the i-th node group that
+// setupScaleUpExcludedNodeGroups adds for the excluded pool.
+func excludedNodeGroupName(i int) string {
+	return fmt.Sprintf("excluded-%d", i)
+}
+
+// setupSteadyState prepares a cluster with nothing to do: nodes are full, so there is nothing
+// to scale down, and there are no pending pods. Combined with warmupLoops, it measures the
+// fixed per-loop cost of building the cluster snapshot and evaluating scale-down candidates.
+func setupSteadyState(nodesCount int) func(*integration.FakeSet) error {
+	return func(clusterFakes *integration.FakeSet) error {
+		addFullNodesWithAntiAffinityPods(clusterFakes, nodesCount, 10, nil)
+		return nil
+	}
+}
+
 // verifyTargetSize returns a verification function that checks if the node group's target size
 // matches the expected value.
 func verifyTargetSize(expectedTargetSize int) func(*integration.FakeSet) error {
+	return verifyNodeGroupTargetSize(ngName, expectedTargetSize)
+}
+
+// verifyNodeGroupTargetSize returns a verification function that checks if the target size of
+// the nodeGroup node group matches the expected value.
+func verifyNodeGroupTargetSize(nodeGroup string, expectedTargetSize int) func(*integration.FakeSet) error {
 	return func(clusterFakes *integration.FakeSet) error {
-		ng := clusterFakes.CloudProvider.GetNodeGroup(ngName)
+		ng := clusterFakes.CloudProvider.GetNodeGroup(nodeGroup)
 		if ng == nil {
-			return fmt.Errorf("nodegroup %s not found", ngName)
+			return fmt.Errorf("nodegroup %s not found", nodeGroup)
 		}
 		targetSize, err := ng.TargetSize(context.Background())
 		if err != nil {
 			return err
 		}
 		if targetSize != expectedTargetSize {
-			return fmt.Errorf("expected target size %d, got %d", expectedTargetSize, targetSize)
+			return fmt.Errorf("expected target size %d for nodegroup %s, got %d", expectedTargetSize, nodeGroup, targetSize)
 		}
 		return nil
 	}
+}
+
+// verifyExcludedNodeGroupsNotScaledUp returns a verification function that checks that the
+// excludedNodeGroups node groups of setupScaleUpExcludedNodeGroups exist and still have a target
+// size of 0.
+func verifyExcludedNodeGroupsNotScaledUp(excludedNodeGroups int) func(*integration.FakeSet) error {
+	verifiers := make([]func(*integration.FakeSet) error, excludedNodeGroups)
+	for i := range excludedNodeGroups {
+		verifiers[i] = verifyNodeGroupTargetSize(excludedNodeGroupName(i), 0)
+	}
+	return verifyAll(verifiers...)
 }
 
 // verifyToBeDeleted returns a verification function that checks if the number of nodes
@@ -907,6 +1027,19 @@ func verifyToBeDeleted(expectedDeletedSize int) func(*integration.FakeSet) error
 		}
 
 		return fmt.Errorf("invalid number of deleted nodes, got: %v, expected: %v", toBeDeleted, expectedDeletedSize)
+	}
+}
+
+// verifyAll returns a verification function that runs each of verifiers in turn and returns the
+// first error.
+func verifyAll(verifiers ...func(*integration.FakeSet) error) func(*integration.FakeSet) error {
+	return func(clusterFakes *integration.FakeSet) error {
+		for _, verify := range verifiers {
+			if err := verify(clusterFakes); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 }
 
@@ -1002,6 +1135,42 @@ func BenchmarkRunOnceScaleDownDRA(b *testing.B) {
 			opts.ScaleDownDelayAfterAdd = 0
 			opts.ScaleDownNonEmptyCandidatesCount = 2000
 			opts.ScaleDownSimulationTimeout = 60 * time.Second
+		},
+	}
+	s.run(b)
+}
+
+// BenchmarkRunOnceScaleUpExcludedNodeGroups measures a scale-up where 100 node groups can't be
+// used by the pending pods because of their node affinity, with the InterPodAffinityHostnameFastPath
+// gate off.
+func BenchmarkRunOnceScaleUpExcludedNodeGroups(b *testing.B) {
+	const nodes, excludedNodeGroups, pendingApps, replicasPerApp = 500, 100, 10, 20
+	s := scenario{
+		setup:  setupScaleUpExcludedNodeGroups(nodes, excludedNodeGroups, pendingApps, replicasPerApp),
+		verify: verifyAll(verifyTargetSize(nodes+replicasPerApp), verifyExcludedNodeGroupsNotScaledUp(excludedNodeGroups)),
+		config: func(opts *config.AutoscalingOptions) {
+			// Disable scaledown to isolate scaleup behavior in
+			// BenchmarkRunOnceScaleUp* benchmarks for more accurate results.
+			opts.ScaleDownEnabled = false
+			opts.MaxNodesPerScaleUp = maxNGSize
+			// Most of the cost is in InterPodAffinity's PreFilter, which the fast path removes.
+			opts.InterPodAffinityHostnameFastPath = false
+		},
+	}
+	s.run(b)
+}
+
+// BenchmarkRunOnceSteadyState measures a loop with nothing to do, after a first loop on the
+// same autoscaler: the fixed cost paid on every loop.
+func BenchmarkRunOnceSteadyState(b *testing.B) {
+	s := scenario{
+		setup:       setupSteadyState(2000),
+		verify:      verifyToBeDeleted(0),
+		warmupLoops: 1,
+		config: func(opts *config.AutoscalingOptions) {
+			opts.ScaleDownEnabled = true
+			opts.ScaleDownDelayAfterAdd = 0
+			opts.NodeGroupDefaults.ScaleDownUnneededTime = 0
 		},
 	}
 	s.run(b)
