@@ -20,10 +20,16 @@ import (
 	"context"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	podutils "sigs.k8s.io/cluster-autoscaler/pkg/utils/pod"
+)
+
+const (
+	dryRunPodName         = "capacity-buffer-fake-pod"
+	dryRunPodGenerateName = dryRunPodName + "-"
 )
 
 // DryRunResolver creates a fully defaulted and validated Pod using server-side dry-run.
@@ -44,14 +50,24 @@ func NewDryRunResolver(client kubernetes.Interface) *DryRunResolver {
 // the Pod defaulting logic, mutation webhooks and validation webhooks. Resulting Pod
 // should be identical to a real Pod created with the same spec.
 func (r *DryRunResolver) Resolve(ctx context.Context, namespace string, template *corev1.PodTemplateSpec) (*corev1.Pod, error) {
-	pod := podutils.GetPodFromTemplate(template)
-	pod.GenerateName = "fake-pod-"
-
-	createdPod, err := r.client.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{
+	createOpts := metav1.CreateOptions{
 		DryRun: []string{metav1.DryRunAll},
-	})
+	}
+
+	pod := podutils.GetPodFromTemplate(template)
+	pod.Namespace = namespace
+	// Use a deterministic name so API validation and admission errors stay identical across retries.
+	pod.Name = dryRunPodName
+
+	createdPod, err := r.client.CoreV1().Pods(namespace).Create(ctx, pod, createOpts)
+	if apierrors.IsAlreadyExists(err) {
+		klog.V(4).InfoS("Dry-run pod already exists, retrying with generated name", "pod", klog.KRef(namespace, dryRunPodName))
+		pod.Name = ""
+		pod.GenerateName = dryRunPodGenerateName
+		createdPod, err = r.client.CoreV1().Pods(namespace).Create(ctx, pod, createOpts)
+	}
 	if err != nil {
-		klog.ErrorS(err, "Failed to create dry-run pod for template", "podTemplate", klog.KObj(template))
+		klog.ErrorS(err, "Failed to create dry-run pod", "namespace", namespace)
 		return nil, err
 	}
 
