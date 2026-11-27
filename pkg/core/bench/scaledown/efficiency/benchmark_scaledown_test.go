@@ -60,16 +60,12 @@ type scaleDownDependencies struct {
 }
 
 func defaultAutoscalingOptions() config.AutoscalingOptions {
-	return config.AutoscalingOptions{
-		ScaleDownEnabled:           true,
-		MaxScaleDownParallelism:    1,
-		MaxDrainParallelism:        1,
-		ScaleDownSimulationTimeout: 10 * time.Second,
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUtilizationThreshold: 1.0,
-			ScaleDownUnneededTime:         0,
-		},
-	}
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.ScaleDownUnneededTime = 0
+	opts.NodeGroupDefaults.ScaleDownUtilizationThreshold = 1.0
+	opts.MaxScaleDownParallelism = 1
+	opts.ScaleDownSimulationTimeout = 10 * time.Second
+	return opts
 }
 
 func buildScaleDownDependencies(b *testing.B, cs *initialClusterState, autoscalingOpts config.AutoscalingOptions) scaleDownDependencies {
