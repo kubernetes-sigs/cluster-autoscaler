@@ -147,7 +147,7 @@ func (t *ScalableObjectsTranslator) resolveSpecAndReplicas(ctx context.Context, 
 }
 
 func (t *ScalableObjectsTranslator) ensureManagedPodTemplate(ctx context.Context, buffer *apiv1.CapacityBuffer, spec *corev1.PodTemplateSpec) (*corev1.PodTemplate, error) {
-	targetPodTemplate := getPodTemplateFromSpec(spec, buffer)
+	targetPodTemplate := podTemplateFromSpec(spec, buffer)
 
 	return t.client.EnsurePodTemplate(ctx, targetPodTemplate)
 }

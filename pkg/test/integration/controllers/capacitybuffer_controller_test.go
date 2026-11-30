@@ -17,6 +17,8 @@ limitations under the License.
 package controllers
 
 import (
+	"fmt"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -324,7 +326,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(meta.IsStatusConditionTrue(b.Status.Conditions, cbapi.ReadyForProvisioningCondition)).To(BeTrue())
 				g.Expect(b.Status.PodTemplateRef).NotTo(BeNil())
-				g.Expect(b.Status.PodTemplateRef.Name).NotTo(BeEmpty())
+				g.Expect(b.Status.PodTemplateRef.Name).To(Equal(fmt.Sprintf("capacitybuffer-%s-managed-pod-template", createdBuf.UID)))
 				g.Expect(b.Status.PodTemplateGeneration).To(Equal(new(int64(1))))
 				managedPTName = b.Status.PodTemplateRef.Name
 			}).Should(Succeed())
@@ -470,6 +472,85 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				b, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, "b-scalable", metav1.GetOptions{})
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(b.Status.PodTemplateGeneration).To(Equal(&revertedGen))
+			}).Should(Succeed())
+		})
+
+		It("should isolate managed PodTemplates across 253-char names, pre-existing name-based templates, and same-name recreation", func() {
+			sourcePT := testutil.NewPodTemplate(
+				testutil.WithPodTemplateName("source-pt"),
+				testutil.WithNamespace[*corev1.PodTemplate](namespace),
+				testutil.WithPodTemplateResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, nil),
+			)
+			_, err := k8sClient.CoreV1().PodTemplates(namespace).Create(ctx, sourcePT, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("pre-creating an unowned PodTemplate with the legacy name-based pattern")
+			legacyUserPT := testutil.NewPodTemplate(
+				testutil.WithPodTemplateName("capacitybuffer-recreate-buf-pod-template"),
+				testutil.WithNamespace[*corev1.PodTemplate](namespace),
+				func(pt *corev1.PodTemplate) {
+					pt.Template.Spec.Containers[0].Image = "user-kept-image"
+				},
+			)
+			_, err = k8sClient.CoreV1().PodTemplates(namespace).Create(ctx, legacyUserPT, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("creating a 253-char CapacityBuffer and a recreate-buf CapacityBuffer")
+			longName := strings.Repeat("x", 253)
+			longBuf, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, testutil.NewBuffer(
+				testutil.WithName(longName),
+				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithPodTemplateRef("source-pt"),
+				testutil.WithReplicas(1),
+				testutil.WithActiveProvisioningStrategy(),
+			), metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			firstBuf, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, testutil.NewBuffer(
+				testutil.WithName("recreate-buf"),
+				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithPodTemplateRef("source-pt"),
+				testutil.WithReplicas(1),
+				testutil.WithActiveProvisioningStrategy(),
+			), metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			Eventually(func(g Gomega) {
+				bLong, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, longName, metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(meta.IsStatusConditionTrue(bLong.Status.Conditions, cbapi.ReadyForProvisioningCondition)).To(BeTrue())
+				g.Expect(bLong.Status.PodTemplateRef).To(Equal(&v1beta1.LocalObjectRef{Name: fmt.Sprintf("capacitybuffer-%s-managed-pod-template", longBuf.UID)}))
+
+				bFirst, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, "recreate-buf", metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(meta.IsStatusConditionTrue(bFirst.Status.Conditions, cbapi.ReadyForProvisioningCondition)).To(BeTrue())
+				g.Expect(bFirst.Status.PodTemplateRef).To(Equal(&v1beta1.LocalObjectRef{Name: fmt.Sprintf("capacitybuffer-%s-managed-pod-template", firstBuf.UID)}))
+			}).Should(Succeed())
+
+			By("verifying the pre-existing legacy-named PodTemplate was not overwritten")
+			untouchedPT, err := k8sClient.CoreV1().PodTemplates(namespace).Get(ctx, "capacitybuffer-recreate-buf-pod-template", metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(untouchedPT.OwnerReferences).To(BeEmpty())
+			Expect(untouchedPT.Template.Spec.Containers[0].Image).To(Equal("user-kept-image"))
+
+			By("deleting recreate-buf and recreating it with the same name while the first managed PodTemplate remains in the namespace")
+			Expect(buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Delete(ctx, "recreate-buf", metav1.DeleteOptions{})).To(Succeed())
+
+			secondBuf, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, testutil.NewBuffer(
+				testutil.WithName("recreate-buf"),
+				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithPodTemplateRef("source-pt"),
+				testutil.WithReplicas(2),
+				testutil.WithActiveProvisioningStrategy(),
+			), metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(secondBuf.UID).NotTo(Equal(firstBuf.UID))
+
+			Eventually(func(g Gomega) {
+				bSecond, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, "recreate-buf", metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(meta.IsStatusConditionTrue(bSecond.Status.Conditions, cbapi.ReadyForProvisioningCondition)).To(BeTrue())
+				g.Expect(bSecond.Status.PodTemplateRef).To(Equal(&v1beta1.LocalObjectRef{Name: fmt.Sprintf("capacitybuffer-%s-managed-pod-template", secondBuf.UID)}))
 			}).Should(Succeed())
 		})
 	})

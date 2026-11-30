@@ -83,7 +83,7 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -94,8 +94,8 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: anotherRegisteredPodTemplate.Name}, &testutil.AnotherNumberOfReplicas),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.AnotherNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, &testutil.AnotherNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -106,7 +106,7 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: "randomRef"}, &testutil.AnotherNumberOfReplicas),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
 				testutil.GetBufferStatus(nil, nil, nil, &testutil.ProvisioningStrategy, testutil.GetConditionNotReadyWithMessage(fmt.Sprintf(podTemplateNotFoundMsg, "randomRef"))),
 			},
 			expectedNumberOfErrors: 1,
@@ -118,8 +118,8 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: anotherRegisteredPodTemplate.Name}, nil),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, nil, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionNotReadyWithMessage(noReplicasMsg)),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, nil, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionNotReadyWithMessage(noReplicasMsg)),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -130,7 +130,7 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 				testutil.GetPodTemplateRefBuffer(nil, &testutil.AnotherNumberOfReplicas),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
 				testutil.GetBufferStatus(nil, nil, nil, nil, nil),
 			},
 			expectedNumberOfErrors: 0,
@@ -145,7 +145,7 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
 
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 1),
+				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, 1),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -158,7 +158,7 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 				}),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 2),
+				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, 2),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -171,7 +171,7 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 				}),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 1),
+				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, 1),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -185,7 +185,7 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 				}),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 2),
+				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, 2),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -202,8 +202,8 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 				}),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 0),
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 0),
+				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, 0),
+				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, 0),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -216,7 +216,7 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
 				testutil.GetBufferStatus(
-					&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, nil, ptr.To[int64](0), &testutil.ProvisioningStrategy, testutil.GetConditionNotReadyWithMessage(resourcesNotFoundMsg)),
+					&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, nil, ptr.To[int64](0), &testutil.ProvisioningStrategy, testutil.GetConditionNotReadyWithMessage(resourcesNotFoundMsg)),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -227,7 +227,7 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
 				testutil.GetBufferStatus(
-					&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, ptr.To[int32](math.MaxInt32), ptr.To[int64](0), &testutil.ProvisioningStrategy, testutil.GetConditionReady(),
+					&v1.LocalObjectRef{Name: "capacitybuffer-default-buffer-uid-managed-pod-template"}, ptr.To[int32](math.MaxInt32), ptr.To[int64](0), &testutil.ProvisioningStrategy, testutil.GetConditionReady(),
 				),
 			},
 			expectedNumberOfErrors: 0,
@@ -258,11 +258,12 @@ func TestPodTemplateBufferTranslator_ManagedPodTemplate(t *testing.T) {
 	)
 	buffer := testutil.NewBuffer(
 		testutil.WithName("test-buffer"),
+		testutil.WithUID[*v1.CapacityBuffer]("test-buffer-uid"),
 		testutil.WithPodTemplateRef("test-pod-template"),
 	)
 
 	wantManagedTemplate := testutil.NewPodTemplate(
-		testutil.WithPodTemplateName("capacitybuffer-test-buffer-pod-template"),
+		testutil.WithPodTemplateName("capacitybuffer-test-buffer-uid-managed-pod-template"),
 		withResources(
 			corev1.ResourceList{
 				"cpu": resource.MustParse("1000m"),
@@ -291,7 +292,7 @@ func TestPodTemplateBufferTranslator_ManagedPodTemplate(t *testing.T) {
 	errors := podTemplateBufferTranslator.Translate(buffers)
 	assert.Equal(t, 0, len(errors))
 
-	gotManagedPodTemplate, err := fakeClient.CoreV1().PodTemplates("default").Get(t.Context(), "capacitybuffer-test-buffer-pod-template", metav1.GetOptions{})
+	gotManagedPodTemplate, err := fakeClient.CoreV1().PodTemplates("default").Get(t.Context(), "capacitybuffer-test-buffer-uid-managed-pod-template", metav1.GetOptions{})
 	assert.NoError(t, err)
 	if diff := cmp.Diff(wantManagedTemplate, gotManagedPodTemplate, cmpopts.EquateEmpty()); diff != "" {
 		t.Errorf("managed pod template mismatch (-want +got):\n%s", diff)
@@ -314,7 +315,10 @@ func withResources(requests, limits corev1.ResourceList) func(*corev1.PodTemplat
 }
 
 func getTestBufferWithLimits(podTemplateRef *v1.LocalObjectRef, replicas *int32, limits *v1.ResourceList) *v1.CapacityBuffer {
-	opts := []testutil.BufferOption{testutil.WithActiveProvisioningStrategy()}
+	opts := []testutil.BufferOption{
+		testutil.WithActiveProvisioningStrategy(),
+		testutil.WithUID[*v1.CapacityBuffer]("default-buffer-uid"),
+	}
 	if podTemplateRef != nil {
 		opts = append(opts, testutil.WithPodTemplateRef(podTemplateRef.Name))
 	}

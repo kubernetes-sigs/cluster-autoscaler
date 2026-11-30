@@ -85,7 +85,7 @@ func (t *podTemplateBufferTranslator) ensureManagedPodTemplate(ctx context.Conte
 	}
 
 	newSpec := getPodTemplateSpecFromPod(fakePod)
-	targetPodTemplate := getPodTemplateFromSpec(newSpec, buffer)
+	targetPodTemplate := podTemplateFromSpec(newSpec, buffer)
 	managedPodTemplate, err := t.client.EnsurePodTemplate(ctx, targetPodTemplate)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create or update managed pod template: %v", err)

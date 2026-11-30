@@ -47,6 +47,7 @@ import (
 	scaleclient "k8s.io/client-go/scale"
 	"k8s.io/client-go/tools/cache"
 	klog "k8s.io/klog/v2"
+	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/common"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
@@ -383,10 +384,18 @@ func (c *CapacityBufferClient) UpdatePodTemplate(podTemplate *corev1.PodTemplate
 	return nil, err
 }
 
-// EnsurePodTemplate upserts a pod template.
+// EnsurePodTemplate creates or updates a UID-named managed PodTemplate.
 func (c *CapacityBufferClient) EnsurePodTemplate(ctx context.Context, podTemplate *corev1.PodTemplate) (*corev1.PodTemplate, error) {
 	if c.kubernetesClient == nil {
 		return nil, fmt.Errorf("capacity buffer client is not configured for applying pod template")
+	}
+	desiredController := metav1.GetControllerOfNoCopy(podTemplate)
+	if desiredController == nil || desiredController.UID == "" {
+		return nil, fmt.Errorf("desired pod template %s/%s is missing a controller owner reference UID", podTemplate.Namespace, podTemplate.Name)
+	}
+	expectedName := common.ManagedPodTemplateName(desiredController.UID)
+	if podTemplate.Name != expectedName {
+		return nil, fmt.Errorf("pod template %s/%s does not match expected UID name %s", podTemplate.Namespace, podTemplate.Name, expectedName)
 	}
 
 	// Try to use the lister first to avoid unnecessary API calls.
@@ -397,6 +406,7 @@ func (c *CapacityBufferClient) EnsurePodTemplate(ctx context.Context, podTemplat
 		}
 		return nil, err
 	}
+
 	if equality.Semantic.DeepEqual(existing.Template, podTemplate.Template) &&
 		equality.Semantic.DeepEqual(existing.OwnerReferences, podTemplate.OwnerReferences) {
 		return existing, nil
