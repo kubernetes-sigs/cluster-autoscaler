@@ -33,61 +33,61 @@ import (
 func TestIsAzureNodeInfoSimilar(t *testing.T) {
 	comparator := CreateAzureNodeInfoComparator([]string{"example.com/ready"}, config.NodeGroupDifferenceRatios{})
 	n1 := BuildTestNode("node1", 1000, 2000)
-	n1.ObjectMeta.Labels["test-label"] = "test-value"
-	n1.ObjectMeta.Labels["character"] = "thing"
+	n1.Labels["test-label"] = "test-value"
+	n1.Labels["character"] = "thing"
 	n2 := BuildTestNode("node2", 1000, 2000)
-	n2.ObjectMeta.Labels["test-label"] = "test-value"
+	n2.Labels["test-label"] = "test-value"
 	// No node-pool labels.
 	checkNodesSimilar(t, n1, n2, comparator, false)
 	// Empty agentpool labels
-	n1.ObjectMeta.Labels["agentpool"] = ""
-	n2.ObjectMeta.Labels["agentpool"] = ""
+	n1.Labels["agentpool"] = ""
+	n2.Labels["agentpool"] = ""
 	checkNodesSimilar(t, n1, n2, comparator, false)
 	// AKS agentpool labels
-	n1.ObjectMeta.Labels["kubernetes.azure.com/agentpool"] = "foo"
-	n2.ObjectMeta.Labels["kubernetes.azure.com/agentpool"] = "bar"
+	n1.Labels["kubernetes.azure.com/agentpool"] = "foo"
+	n2.Labels["kubernetes.azure.com/agentpool"] = "bar"
 	checkNodesSimilar(t, n1, n2, comparator, false)
 	// Only one non empty
-	n1.ObjectMeta.Labels["agentpool"] = ""
-	n2.ObjectMeta.Labels["agentpool"] = "foo"
+	n1.Labels["agentpool"] = ""
+	n2.Labels["agentpool"] = "foo"
 	checkNodesSimilar(t, n1, n2, comparator, false)
 	// Only one present
-	delete(n1.ObjectMeta.Labels, "agentpool")
-	n2.ObjectMeta.Labels["agentpool"] = "foo"
+	delete(n1.Labels, "agentpool")
+	n2.Labels["agentpool"] = "foo"
 	checkNodesSimilar(t, n1, n2, comparator, false)
 	// Different vales
-	n1.ObjectMeta.Labels["agentpool"] = "foo1"
-	n2.ObjectMeta.Labels["agentpool"] = "foo2"
+	n1.Labels["agentpool"] = "foo1"
+	n2.Labels["agentpool"] = "foo2"
 	checkNodesSimilar(t, n1, n2, comparator, false)
 	// Same values
-	n1.ObjectMeta.Labels["agentpool"] = "foo"
-	n2.ObjectMeta.Labels["agentpool"] = "foo"
+	n1.Labels["agentpool"] = "foo"
+	n2.Labels["agentpool"] = "foo"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 	// Same labels except for agentpool
-	delete(n1.ObjectMeta.Labels, "character")
-	n1.ObjectMeta.Labels["agentpool"] = "foo"
-	n2.ObjectMeta.Labels["agentpool"] = "bar"
+	delete(n1.Labels, "character")
+	n1.Labels["agentpool"] = "foo"
+	n2.Labels["agentpool"] = "bar"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 	// Different creationSource
-	n1.ObjectMeta.Labels["creationSource"] = "aks-aks-nodepool2-vmss"
-	n2.ObjectMeta.Labels["creationSource"] = "aks-aks-nodepool3-vmss"
+	n1.Labels["creationSource"] = "aks-aks-nodepool2-vmss"
+	n2.Labels["creationSource"] = "aks-aks-nodepool3-vmss"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 	// Different node image version
-	n1.ObjectMeta.Labels["kubernetes.azure.com/node-image-version"] = "AKSUbuntu-1804gen2-2021.01.28"
-	n2.ObjectMeta.Labels["kubernetes.azure.com/node-image-version"] = "AKSUbuntu-1804gen2-2022.01.30"
+	n1.Labels["kubernetes.azure.com/node-image-version"] = "AKSUbuntu-1804gen2-2021.01.28"
+	n2.Labels["kubernetes.azure.com/node-image-version"] = "AKSUbuntu-1804gen2-2022.01.30"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 	// Custom label
-	n1.ObjectMeta.Labels["example.com/ready"] = "true"
-	n2.ObjectMeta.Labels["example.com/ready"] = "false"
+	n1.Labels["example.com/ready"] = "true"
+	n2.Labels["example.com/ready"] = "false"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 	// One node with aksConsolidatedAdditionalProperties label
-	n1.ObjectMeta.Labels[aksConsolidatedAdditionalProperties] = "foo"
+	n1.Labels[aksConsolidatedAdditionalProperties] = "foo"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 	// Same aksConsolidatedAdditionalProperties
-	n2.ObjectMeta.Labels[aksConsolidatedAdditionalProperties] = "foo"
+	n2.Labels[aksConsolidatedAdditionalProperties] = "foo"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 	// Different aksConsolidatedAdditionalProperties label
-	n2.ObjectMeta.Labels[aksConsolidatedAdditionalProperties] = "bar"
+	n2.Labels[aksConsolidatedAdditionalProperties] = "bar"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 }
 
@@ -128,10 +128,10 @@ func TestFindSimilarNodeGroupsAzureByLabel(t *testing.T) {
 	assert.Equal(t, similar, []cloudprovider.NodeGroup{})
 
 	// Unless we give them nodepool label.
-	n1.ObjectMeta.Labels["agentpool"] = "foobar"
-	n2.ObjectMeta.Labels["agentpool"] = "foobar"
-	n1.ObjectMeta.Labels["kubernetes.azure.com/agentpool"] = "foobar"
-	n2.ObjectMeta.Labels["kubernetes.azure.com/agentpool"] = "foobar"
+	n1.Labels["agentpool"] = "foobar"
+	n2.Labels["agentpool"] = "foobar"
+	n1.Labels["kubernetes.azure.com/agentpool"] = "foobar"
+	n2.Labels["kubernetes.azure.com/agentpool"] = "foobar"
 	similar, err = processor.FindSimilarNodeGroups(context.Background(), autoscalingCtx, ng1, nodeInfosForGroups)
 	assert.NoError(t, err)
 	assert.Equal(t, similar, []cloudprovider.NodeGroup{ng2})
@@ -144,12 +144,12 @@ func TestFindSimilarNodeGroupsAzureByLabel(t *testing.T) {
 	nodeInfosForGroups["ng3"] = ni3
 	ng3, _ := provider.NodeGroupForNode(context.Background(), n3)
 
-	n1.ObjectMeta.Labels["agentpool"] = "foobar1"
-	n2.ObjectMeta.Labels["agentpool"] = "foobar2"
-	n3.ObjectMeta.Labels["agentpool"] = "foobar3"
-	n1.ObjectMeta.Labels["kubernetes.azure.com/agentpool"] = "foobar1"
-	n2.ObjectMeta.Labels["kubernetes.azure.com/agentpool"] = "foobar2"
-	n3.ObjectMeta.Labels["kubernetes.azure.com/agentpool"] = "foobar3"
+	n1.Labels["agentpool"] = "foobar1"
+	n2.Labels["agentpool"] = "foobar2"
+	n3.Labels["agentpool"] = "foobar3"
+	n1.Labels["kubernetes.azure.com/agentpool"] = "foobar1"
+	n2.Labels["kubernetes.azure.com/agentpool"] = "foobar2"
+	n3.Labels["kubernetes.azure.com/agentpool"] = "foobar3"
 
 	similar, err = processor.FindSimilarNodeGroups(context.Background(), autoscalingCtx, ng1, nodeInfosForGroups)
 	assert.NoError(t, err)

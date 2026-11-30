@@ -143,7 +143,7 @@ func (ds *GroupDeletionScheduler) prepareNodeForDeletion(ctx context.Context, no
 			logger.Info("Error while evicting DS pods from an empty node", "node", klog.KObj(node), "err", err)
 		}
 	}
-	if err := WaitForDelayDeletion(ctx, node, ds.autoscalingCtx.ListerRegistry.AllNodeLister(), ds.autoscalingCtx.AutoscalingOptions.NodeDeletionDelayTimeout); err != nil {
+	if err := WaitForDelayDeletion(ctx, node, ds.autoscalingCtx.AllNodeLister(), ds.autoscalingCtx.NodeDeletionDelayTimeout); err != nil {
 		return status.NodeDeleteResult{ResultType: status.NodeDeleteErrorFailedToDelete, Err: err}
 	}
 	return status.NodeDeleteResult{ResultType: status.NodeDeleteOk}

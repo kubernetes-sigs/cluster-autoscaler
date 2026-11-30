@@ -308,7 +308,7 @@ func (p *AutoscalingFlags) Options() (config.AutoscalingOptions, error) {
 		return config.AutoscalingOptions{}, fmt.Errorf("Invalid value for --max-concurrent-nodes-tainting flag: %d", p.o.MaxConcurrentNodesTainting)
 	}
 
-	if p.o.DynamicResourceAllocationEnabled == false {
+	if !p.o.DynamicResourceAllocationEnabled {
 		return config.AutoscalingOptions{}, fmt.Errorf("--enable-dynamic-resource-allocation flag must be true: %t", p.o.DynamicResourceAllocationEnabled)
 	}
 

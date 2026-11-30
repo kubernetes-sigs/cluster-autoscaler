@@ -40,7 +40,7 @@ import (
 func TestNodeGroups(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	var nodesFrom string
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -124,7 +124,7 @@ func TestNodeGroups(t *testing.T) {
 			"kind-worker": fakeNode,
 		})
 
-		fakeClient.Fake.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+		fakeClient.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 			getAction := action.(core.ListAction)
 
 			if getAction == nil {
@@ -160,7 +160,7 @@ func TestNodeGroups(t *testing.T) {
 func TestRefresh(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	var nodesFrom string
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -263,7 +263,7 @@ func TestRefresh(t *testing.T) {
 
 func TestGetResourceLimiter(t *testing.T) {
 	fakeClient := &fake.Clientset{}
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -289,7 +289,7 @@ func TestGetResourceLimiter(t *testing.T) {
 		return true, nil, errors.NewNotFound(apiv1.Resource("configmaps"), "whatever")
 	})
 
-	fakeClient.Fake.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -337,7 +337,7 @@ func TestGetResourceLimiter(t *testing.T) {
 
 func TestGetAvailableGPUTypes(t *testing.T) {
 	fakeClient := &fake.Clientset{}
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -363,7 +363,7 @@ func TestGetAvailableGPUTypes(t *testing.T) {
 		return true, nil, errors.NewNotFound(apiv1.Resource("configmaps"), "whatever")
 	})
 
-	fakeClient.Fake.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -416,7 +416,7 @@ func TestGetAvailableGPUTypes(t *testing.T) {
 
 func TestGetNodeGpuConfig(t *testing.T) {
 	fakeClient := &fake.Clientset{}
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -442,7 +442,7 @@ func TestGetNodeGpuConfig(t *testing.T) {
 		return true, nil, errors.NewNotFound(apiv1.Resource("configmaps"), "whatever")
 	})
 
-	fakeClient.Fake.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -522,7 +522,7 @@ func TestGetNodeGpuConfig(t *testing.T) {
 
 func TestGPULabel(t *testing.T) {
 	fakeClient := &fake.Clientset{}
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -548,7 +548,7 @@ func TestGPULabel(t *testing.T) {
 		return true, nil, errors.NewNotFound(apiv1.Resource("configmaps"), "whatever")
 	})
 
-	fakeClient.Fake.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -600,7 +600,7 @@ func TestGPULabel(t *testing.T) {
 func TestNodeGroupForNode(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	var nodesFrom string
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -698,7 +698,7 @@ func TestNodeGroupForNode(t *testing.T) {
 			"kind-worker": fakeNode,
 		})
 
-		fakeClient.Fake.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+		fakeClient.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 			getAction := action.(core.ListAction)
 
 			if getAction == nil {
@@ -783,7 +783,7 @@ func TestNodeGroupForNode(t *testing.T) {
 func TestBuildKwokProvider(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -877,7 +877,7 @@ func TestBuildKwokProvider(t *testing.T) {
 	fakeNodes := make(map[string]*apiv1.Node)
 	fakeNodeLister := newTestAllNodeLister(fakeNodes)
 
-	fakeClient.Fake.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		listAction := action.(core.ListAction)
 		if listAction == nil {
 			return false, nil, nil
@@ -1010,7 +1010,7 @@ func TestBuildKwokProvider(t *testing.T) {
 
 func TestCleanup(t *testing.T) {
 	fakeClient := &fake.Clientset{}
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -1091,7 +1091,7 @@ func TestCleanup(t *testing.T) {
 	fakeNodes := make(map[string]*apiv1.Node)
 	fakeNodeLister := newTestAllNodeLister(fakeNodes)
 
-	fakeClient.Fake.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		listAction := action.(core.ListAction)
 		if listAction == nil {
 			return false, nil, nil
@@ -1104,7 +1104,7 @@ func TestCleanup(t *testing.T) {
 		return true, &apiv1.NodeList{Items: nodes}, nil
 	})
 
-	fakeClient.Fake.AddReactor("delete", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("delete", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		deleteAction := action.(core.DeleteAction)
 
 		if deleteAction == nil {

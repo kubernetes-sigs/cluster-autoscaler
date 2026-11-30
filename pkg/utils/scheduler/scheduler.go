@@ -79,7 +79,7 @@ func ConfigFromPath(path string) (*scheduler_config.KubeSchedulerConfiguration, 
 
 	// this needs to be set explicitly because config's api version is empty after decoding
 	// check kubernetes/cmd/kube-scheduler/app/options/configfile.go for more info
-	cfgObj.TypeMeta.APIVersion = gvk.GroupVersion().String()
+	cfgObj.APIVersion = gvk.GroupVersion().String()
 
 	if err := scheduler_validation.ValidateKubeSchedulerConfiguration(cfgObj); err != nil {
 		return nil, fmt.Errorf("%s: %v", schedulerConfigInvalidErr, err)

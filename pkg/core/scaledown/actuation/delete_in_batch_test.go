@@ -152,7 +152,7 @@ func TestRemove(t *testing.T) {
 				return nil
 			}).Build()
 
-			fakeClient.Fake.AddReactor("update", "nodes",
+			fakeClient.AddReactor("update", "nodes",
 				func(action core.Action) (bool, runtime.Object, error) {
 					update := action.(core.UpdateAction)
 					obj := update.GetObject().(*apiv1.Node)

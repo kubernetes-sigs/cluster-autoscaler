@@ -96,7 +96,7 @@ func TestStatusUpdater(t *testing.T) {
 			assert.NoError(t, err)
 
 			updateCallsCount := 0
-			fakeClient.Fake.PrependReactor("update", "capacitybuffers",
+			fakeClient.PrependReactor("update", "capacitybuffers",
 				func(action ctesting.Action) (handled bool, ret runtime.Object, err error) {
 					updateCallsCount++
 					return false, nil, nil

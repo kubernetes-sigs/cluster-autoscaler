@@ -513,7 +513,7 @@ func TestUpdateClusterState(t *testing.T) {
 			p := New(&autoscalingCtx, processors, deleteOptions, nil, factory)
 			p.eligibilityChecker = &fakeEligibilityChecker{eligible: asMap(tc.eligible)}
 			if tc.isSimulationTimeout {
-				autoscalingCtx.AutoscalingOptions.ScaleDownSimulationTimeout = 1 * time.Second
+				autoscalingCtx.ScaleDownSimulationTimeout = 1 * time.Second
 				rs := &fakeRemovalSimulator{
 					nodes: tc.nodes,
 					sleep: 2 * time.Second,

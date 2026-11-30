@@ -260,6 +260,6 @@ func makePodsWithLabel(label string, amount int) []*apiv1.Pod {
 
 func addLabelToPods(pods []*apiv1.Pod, label string) {
 	for _, pod := range pods {
-		pod.ObjectMeta.Labels[label] = "true"
+		pod.Labels[label] = "true"
 	}
 }

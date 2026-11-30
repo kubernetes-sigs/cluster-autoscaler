@@ -70,7 +70,7 @@ func (p *CapacityBufferAutoscalingStatusProcessor) Process(_ context.Context, au
 			continue
 		}
 		for _, podInfo := range nodeInfo.Pods() {
-			if buffer := p.buffersRegistry.GetCapacityBuffer(podInfo.Pod.UID); buffer != nil {
+			if buffer := p.buffersRegistry.GetCapacityBuffer(podInfo.UID); buffer != nil {
 				readyReplicasMap[buffer.UID]++
 			}
 		}

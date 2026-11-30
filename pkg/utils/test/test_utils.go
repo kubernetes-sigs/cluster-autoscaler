@@ -154,14 +154,14 @@ func WithNodeName(nodeName string) func(*apiv1.Pod) {
 // WithNamespace sets a namespace to the pod.
 func WithNamespace(namespace string) func(*apiv1.Pod) {
 	return func(pod *apiv1.Pod) {
-		pod.ObjectMeta.Namespace = namespace
+		pod.Namespace = namespace
 	}
 }
 
 // WithLabels sets a Labels to the pod.
 func WithLabels(labels map[string]string) func(*apiv1.Pod) {
 	return func(pod *apiv1.Pod) {
-		pod.ObjectMeta.Labels = maps.Clone(labels)
+		pod.Labels = maps.Clone(labels)
 	}
 }
 
@@ -353,7 +353,7 @@ func SetStaticPodSpec(pod *apiv1.Pod) *apiv1.Pod {
 
 // SetMirrorPodSpec sets pod spec to make it a mirror pod
 func SetMirrorPodSpec(pod *apiv1.Pod) *apiv1.Pod {
-	pod.ObjectMeta.Annotations[kube_types.ConfigMirrorAnnotationKey] = "mirror"
+	pod.Annotations[kube_types.ConfigMirrorAnnotationKey] = "mirror"
 	return pod
 }
 

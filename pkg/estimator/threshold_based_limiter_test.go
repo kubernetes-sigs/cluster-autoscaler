@@ -209,9 +209,9 @@ func TestMinLimit(t *testing.T) {
 		})
 	}
 	testsTime := []testCase[time.Duration]{
-		{name: "At least one negative duration", baseLimit: time.Now().Sub(time.Now().Add(5 * time.Minute)), targetLimit: time.Duration(10), want: -1},
-		{name: "Negative and not set durations", baseLimit: time.Now().Sub(time.Now().Add(5 * time.Minute)), targetLimit: time.Duration(0), want: -1},
-		{name: "Both negative durations", baseLimit: time.Now().Sub(time.Now().Add(5 * time.Minute)), targetLimit: time.Duration(-10), want: -1},
+		{name: "At least one negative duration", baseLimit: time.Since(time.Now().Add(5 * time.Minute)), targetLimit: time.Duration(10), want: -1},
+		{name: "Negative and not set durations", baseLimit: time.Since(time.Now().Add(5 * time.Minute)), targetLimit: time.Duration(0), want: -1},
+		{name: "Both negative durations", baseLimit: time.Since(time.Now().Add(5 * time.Minute)), targetLimit: time.Duration(-10), want: -1},
 		{name: "Both not set durations", baseLimit: time.Duration(0), targetLimit: time.Duration(0)},
 		{name: "At least one not set duration", baseLimit: time.Duration(0), targetLimit: time.Duration(10), want: 10},
 		{name: "Both set durations", baseLimit: time.Duration(5), targetLimit: time.Duration(10), want: 5},

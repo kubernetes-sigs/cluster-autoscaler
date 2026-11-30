@@ -79,7 +79,7 @@ func TestProvReqFullLifecycle(t *testing.T) {
 		n2 := test.BuildTestNode("ng1-node-1", 1000, 1000, test.IsReady(true))
 		fakes.K8s.AddNode(n2)
 
-		err = fakes.PRClient.AutoscalingV1().ProvisioningRequests(wrapper.ProvisioningRequest.Namespace).Delete(ctx, wrapper.ProvisioningRequest.Name, metav1.DeleteOptions{})
+		err = fakes.PRClient.AutoscalingV1().ProvisioningRequests(wrapper.ProvisioningRequest.Namespace).Delete(ctx, wrapper.Name, metav1.DeleteOptions{})
 		assert.NoError(t, err)
 
 		// Run CA once to trigger the unneeded evaluation

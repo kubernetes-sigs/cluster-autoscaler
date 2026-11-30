@@ -162,9 +162,7 @@ func startSnapshot(t *testing.T, snapshotFactory func() (clustersnapshot.Cluster
 	assert.NoError(t, err)
 	var pods []*apiv1.Pod
 	for _, nodePods := range state.podsByNode {
-		for _, pod := range nodePods {
-			pods = append(pods, pod)
-		}
+		pods = append(pods, nodePods...)
 	}
 
 	draSnapshot := drasnapshot.CloneTestSnapshot(state.draSnapshot)

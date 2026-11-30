@@ -44,17 +44,17 @@ func IsDaemonSetPod(pod *apiv1.Pod) bool {
 
 // IsMirrorPod checks whether the pod is a mirror pod.
 func IsMirrorPod(pod *apiv1.Pod) bool {
-	if pod.ObjectMeta.Annotations == nil {
+	if pod.Annotations == nil {
 		return false
 	}
-	_, found := pod.ObjectMeta.Annotations[types.ConfigMirrorAnnotationKey]
+	_, found := pod.Annotations[types.ConfigMirrorAnnotationKey]
 	return found
 }
 
 // IsStaticPod returns true if the pod is a static pod.
 func IsStaticPod(pod *apiv1.Pod) bool {
 	if pod.Annotations != nil {
-		if source, ok := pod.Annotations[types.ConfigSourceAnnotationKey]; ok == true {
+		if source, ok := pod.Annotations[types.ConfigSourceAnnotationKey]; ok {
 			return source != types.ApiserverSource
 		}
 	}

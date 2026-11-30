@@ -207,7 +207,7 @@ func NewStaticAutoscaler(
 	// TODO: Populate the ScaleDownActuator/Planner fields in AutoscalingContext
 	// during the struct creation rather than here.
 	var ndlt *latencytracker.NodeLatencyTracker
-	if autoscalingCtx.AutoscalingOptions.NodeRemovalLatencyTrackingEnabled {
+	if autoscalingCtx.NodeRemovalLatencyTrackingEnabled {
 		ndlt = latencytracker.NewNodeLatencyTracker(processors.ScaleDownStatusProcessor)
 		processors.ScaleDownCandidatesNotifier.Register(ndlt)
 		processors.ScaleDownStatusProcessor = ndlt
@@ -277,11 +277,11 @@ func (a *StaticAutoscaler) cleanUpIfRequired(ctx context.Context) {
 		// Make sure we are only cleaning taints from selected node groups.
 		selectedNodes := filterNodesFromSelectedGroups(ctx, a.CloudProvider, allNodes...)
 		taints.CleanAllToBeDeleted(ctx, selectedNodes,
-			a.AutoscalingContext.ClientSet, a.Recorder, a.CordonNodeBeforeTerminate)
-		if a.AutoscalingContext.AutoscalingOptions.MaxBulkSoftTaintCount == 0 {
+			a.ClientSet, a.Recorder, a.CordonNodeBeforeTerminate)
+		if a.MaxBulkSoftTaintCount == 0 {
 			// Clean old taints if soft taints handling is disabled
 			taints.CleanStaleDeletionCandidates(ctx, allNodes,
-				a.AutoscalingContext.ClientSet, a.Recorder, a.NodeDeletionCandidateTTL)
+				a.ClientSet, a.Recorder, a.NodeDeletionCandidateTTL)
 		}
 	}
 	a.initialized = true
@@ -392,18 +392,18 @@ func (a *StaticAutoscaler) initializeLoopState(ctx context.Context, state *loopS
 	stateUpdateStart := time.Now()
 
 	var draSnapshot *drasnapshot.Snapshot
-	if a.AutoscalingContext.DynamicResourceAllocationEnabled && a.AutoscalingContext.DraProvider != nil {
+	if a.DynamicResourceAllocationEnabled && a.DraProvider != nil {
 		var err error
-		draSnapshot, err = a.AutoscalingContext.DraProvider.Snapshot()
+		draSnapshot, err = a.DraProvider.Snapshot()
 		if err != nil {
 			return false, caerrors.ToAutoscalerError(caerrors.ApiCallError, err)
 		}
 	}
 
 	var csiSnapshot *csisnapshot.Snapshot
-	if a.AutoscalingContext.CsiProvider != nil {
+	if a.CsiProvider != nil {
 		var err error
-		csiSnapshot, err = a.AutoscalingContext.CsiProvider.Snapshot()
+		csiSnapshot, err = a.CsiProvider.Snapshot()
 		if err != nil {
 			return false, caerrors.ToAutoscalerError(caerrors.ApiCallError, err)
 		}
@@ -439,8 +439,8 @@ func (a *StaticAutoscaler) initializeLoopState(ctx context.Context, state *loopS
 	scaleDownActuationStatus := a.scaleDownActuator.CheckStatus()
 	// Call CloudProvider.Refresh before any other calls to cloud provider.
 	refreshStart := time.Now()
-	err = a.AutoscalingContext.CloudProvider.Refresh(ctx)
-	if a.AutoscalingOptions.AsyncNodeGroupsEnabled {
+	err = a.CloudProvider.Refresh(ctx)
+	if a.AsyncNodeGroupsEnabled {
 		// Some node groups might have been created asynchronously, without registering in CSR.
 		a.clusterStateRegistry.Recalculate(ctx)
 	}
@@ -453,7 +453,7 @@ func (a *StaticAutoscaler) initializeLoopState(ctx context.Context, state *loopS
 
 	// Update node groups min/max and maximum number of nodes being set for all node groups after cloud provider refresh
 	maxNodesCount := 0
-	for _, nodeGroup := range a.AutoscalingContext.CloudProvider.NodeGroups(ctx) {
+	for _, nodeGroup := range a.CloudProvider.NodeGroups(ctx) {
 		// Don't report non-existing or upcoming node groups
 		if nodeGroup.Exist(ctx) {
 			metrics.UpdateNodeGroupMin(nodeGroup.Id(), nodeGroup.MinSize(ctx))
@@ -477,7 +477,7 @@ func (a *StaticAutoscaler) initializeLoopState(ctx context.Context, state *loopS
 		return false, typedErr.AddPrefix("failed to initialize RemainingPdbTracker: ")
 	}
 
-	if autoscalerError := a.AutoscalingContext.TemplateNodeInfoRegistry.Recompute(ctx, a.AutoscalingContext, allNodes, daemonsets, a.taintConfig, state.currentTime); autoscalerError != nil {
+	if autoscalerError := a.TemplateNodeInfoRegistry.Recompute(ctx, a.AutoscalingContext, allNodes, daemonsets, a.taintConfig, state.currentTime); autoscalerError != nil {
 		logger.Error(autoscalerError, "Failed to recompute template node infos")
 		return false, autoscalerError.AddPrefix("failed to recompute template node infos: ")
 	}
@@ -561,7 +561,7 @@ func (a *StaticAutoscaler) handleUpcomingNodes(ctx context.Context, state *loopS
 	// them and not trigger another scale-up.
 	// The fake nodes are intentionally not added to the all nodes list, so that they are not considered as candidates for scale-down (which
 	// doesn't make sense as they're not real).
-	templateNodeInfos := a.AutoscalingContext.TemplateNodeInfoRegistry.GetNodeInfos()
+	templateNodeInfos := a.TemplateNodeInfoRegistry.GetNodeInfos()
 	upcomingNodes, err := a.addUpcomingNodesToClusterSnapshot(ctx, upcomingCounts, templateNodeInfos, "upcoming-%d")
 	if err != nil {
 		logger.Error(err, "Failed adding upcoming nodes to cluster snapshot")
@@ -593,7 +593,7 @@ func (a *StaticAutoscaler) handleUpcomingNodes(ctx context.Context, state *loopS
 	if err != nil {
 		logger.Error(err, "Unable to fetch ClusterNode List for Debugging Snapshot")
 	} else {
-		a.AutoscalingContext.DebuggingSnapshotter.SetClusterNodes(ctx, state.allNodeInfos)
+		a.DebuggingSnapshotter.SetClusterNodes(ctx, state.allNodeInfos)
 	}
 
 	return nil
@@ -646,9 +646,9 @@ func (a *StaticAutoscaler) scaleUp(ctx context.Context, state *loopState) caerro
 	// fetched once here and shared by every iteration of a scale-up salvo:
 	// some Orchestrator implementations modify this map during ScaleUp and
 	// later iterations rely on seeing those modifications.
-	templateNodeInfos := a.AutoscalingContext.TemplateNodeInfoRegistry.GetNodeInfos()
+	templateNodeInfos := a.TemplateNodeInfoRegistry.GetNodeInfos()
 
-	if a.AutoscalingContext.AutoscalingOptions.SalvoScaleUp {
+	if a.SalvoScaleUp {
 		_, err := a.runScaleUpSalvo(ctx, state, nodes, templateNodeInfos)
 		return err
 	}
@@ -669,7 +669,7 @@ func (a *StaticAutoscaler) scaleUpMinNodes(ctx context.Context, state *loopState
 			nodes[i] = nodeInfo.Node()
 		}
 
-		templateNodeInfos := a.AutoscalingContext.TemplateNodeInfoRegistry.GetNodeInfos()
+		templateNodeInfos := a.TemplateNodeInfoRegistry.GetNodeInfos()
 		scaleUpFn := func() (*status.ScaleUpStatus, caerrors.AutoscalerError) {
 			return a.scaleUpOrchestrator.ScaleUpToNodeGroupMinSize(ctx, nodes, templateNodeInfos)
 		}
@@ -691,7 +691,7 @@ func (a *StaticAutoscaler) statusUpdate(ctx context.Context, state *loopState) {
 		status := a.clusterStateRegistry.GetStatus(ctx, state.currentTime)
 		// WriteStatusConfigMap logs a failed write, and the status is written again in the next loop.
 		_, _ = utils.WriteStatusConfigMap(ctx, autoscalingCtx.ClientSet, autoscalingCtx.ConfigNamespace,
-			*status, a.AutoscalingContext.LogRecorder, a.AutoscalingContext.StatusConfigMapName, state.currentTime)
+			*status, a.LogRecorder, a.StatusConfigMapName, state.currentTime)
 	}
 
 	if a.processors.AutoscalingStatusProcessor != nil {
@@ -839,7 +839,7 @@ func (a *StaticAutoscaler) runScaleUpSalvo(ctx context.Context, state *loopState
 		podsMap[pod.UID] = pod
 	}
 
-	budget := a.AutoscalingContext.AutoscalingOptions.SalvoScaleUpBudget
+	budget := a.SalvoScaleUpBudget
 	salvoCtx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	logger.Info("Starting scale up salvo", "podsCount", len(podsMap), "budget", budget)
@@ -891,7 +891,7 @@ func (a *StaticAutoscaler) runScaleUpSalvo(ctx context.Context, state *loopState
 }
 
 func (a *StaticAutoscaler) updateSoftDeletionTaints(ctx context.Context, allNodes []*apiv1.Node) {
-	if a.AutoscalingContext.AutoscalingOptions.MaxBulkSoftTaintCount != 0 {
+	if a.MaxBulkSoftTaintCount != 0 {
 		taintableNodes := retrieveNodes(a.scaleDownPlanner.UnneededNodes())
 
 		// Make sure we are only cleaning taints from selected node groups.
@@ -1363,7 +1363,7 @@ func (a *StaticAutoscaler) nodeGroupsById(ctx context.Context) map[string]cloudp
 func (a *StaticAutoscaler) filterOutYoungPods(ctx context.Context, allUnschedulablePods []*apiv1.Pod, currentTime time.Time) []*apiv1.Pod {
 	logger := klog.FromContext(ctx)
 	var oldUnschedulablePods []*apiv1.Pod
-	newPodScaleUpDelay := a.AutoscalingOptions.NewPodScaleUpDelay
+	newPodScaleUpDelay := a.NewPodScaleUpDelay
 	for _, pod := range allUnschedulablePods {
 		podAge := currentTime.Sub(pod.CreationTimestamp.Time)
 		podScaleUpDelay := newPodScaleUpDelay
@@ -1395,11 +1395,11 @@ func (a *StaticAutoscaler) ExitCleanUp() {
 	a.processors.CleanUp()
 	a.DebuggingSnapshotter.Cleanup()
 
-	if !a.AutoscalingContext.WriteStatusConfigMap {
+	if !a.WriteStatusConfigMap {
 		return
 	}
 	// DeleteStatusConfigMap logs a failed delete.
-	_ = utils.DeleteStatusConfigMap(a.AutoscalingContext.ClientSet, a.AutoscalingContext.ConfigNamespace, a.AutoscalingContext.StatusConfigMapName)
+	_ = utils.DeleteStatusConfigMap(a.ClientSet, a.ConfigNamespace, a.StatusConfigMapName)
 
 	if err := a.CloudProvider.Cleanup(context.TODO()); err != nil {
 		klog.ErrorS(err, "Failed to clean up the cloud provider")
@@ -1612,5 +1612,5 @@ func (a *StaticAutoscaler) shouldScaleDown() bool {
 		return false
 	}
 	// When GracefulDegradationMode is active, autoscaler does scale down only on every 4th(gracefulDegradationCycle th) loop.
-	return !(a.AutoscalingContext.GracefulDegradationEnabled && a.AutoscalingContext.GracefulDegradationLoopCount > 0 && a.AutoscalingContext.GracefulDegradationLoopCount%gracefulDegradationCycle != 0)
+	return !a.GracefulDegradationEnabled || a.GracefulDegradationLoopCount <= 0 || a.GracefulDegradationLoopCount%gracefulDegradationCycle == 0
 }

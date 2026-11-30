@@ -867,7 +867,7 @@ func buildDSPod(ds *appsv1.DaemonSet, nodeName string) *apiv1.Pod {
 	pod := daemon.NewPod(ds, nodeName)
 	pod.Name = fmt.Sprintf("%s-pod-%d", ds.Name, rand.Int63())
 	ptrVal := true
-	pod.ObjectMeta.OwnerReferences = []metav1.OwnerReference{
+	pod.OwnerReferences = []metav1.OwnerReference{
 		{Kind: "DaemonSet", UID: ds.UID, Name: ds.Name, Controller: &ptrVal},
 	}
 	return pod

@@ -682,9 +682,7 @@ func (o *ScaleUpOrchestrator) balanceScaleUps(
 	similarNodeGroups = quotaValidGroups
 
 	targetNodeGroups := []cloudprovider.NodeGroup{nodeGroup}
-	for _, ng := range similarNodeGroups {
-		targetNodeGroups = append(targetNodeGroups, ng)
-	}
+	targetNodeGroups = append(targetNodeGroups, similarNodeGroups...)
 
 	if len(targetNodeGroups) > 1 {
 		var names []string

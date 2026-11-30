@@ -138,10 +138,10 @@ func WriteStatusConfigMap(ctx context.Context, kubeClient kube_client.Interface,
 			configMap.Data = make(map[string]string)
 		}
 		configMap.Data["status"] = statusMsg
-		if configMap.ObjectMeta.Annotations == nil {
-			configMap.ObjectMeta.Annotations = make(map[string]string)
+		if configMap.Annotations == nil {
+			configMap.Annotations = make(map[string]string)
 		}
-		configMap.ObjectMeta.Annotations[ConfigMapLastUpdatedKey] = statusUpdateTime
+		configMap.Annotations[ConfigMapLastUpdatedKey] = statusUpdateTime
 		configMap, writeStatusError = maps.Update(ctx, configMap, metav1.UpdateOptions{})
 	} else if kube_errors.IsNotFound(getStatusError) {
 		configMap = &apiv1.ConfigMap{

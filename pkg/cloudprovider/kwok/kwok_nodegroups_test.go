@@ -39,7 +39,7 @@ func TestIncreaseSize(t *testing.T) {
 
 	nodes := []*apiv1.Node{}
 
-	fakeClient.Fake.AddReactor("create", "nodes",
+	fakeClient.AddReactor("create", "nodes",
 		func(action core.Action) (bool, runtime.Object, error) {
 			createAction := action.(core.CreateAction)
 			if createAction == nil {
@@ -96,7 +96,7 @@ func TestIncreaseSizeDoesNotMutateTemplate(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 
 	nodes := []*apiv1.Node{}
-	fakeClient.Fake.AddReactor("create", "nodes",
+	fakeClient.AddReactor("create", "nodes",
 		func(action core.Action) (bool, runtime.Object, error) {
 			nodes = append(nodes, action.(core.CreateAction).GetObject().(*apiv1.Node))
 			return true, nil, nil
@@ -155,7 +155,7 @@ func TestDeleteNodes(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 
 	deletedNodes := make(map[string]bool)
-	fakeClient.Fake.AddReactor("delete", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("delete", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		deleteAction := action.(core.DeleteAction)
 
 		if deleteAction == nil {
@@ -241,10 +241,10 @@ func TestDeleteNodes(t *testing.T) {
 func TestNodeGroupConcurrentSizeChanges(t *testing.T) {
 	newFakeClient := func() *fake.Clientset {
 		fakeClient := &fake.Clientset{}
-		fakeClient.Fake.AddReactor("create", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+		fakeClient.AddReactor("create", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 			return true, nil, nil
 		})
-		fakeClient.Fake.AddReactor("delete", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+		fakeClient.AddReactor("delete", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 			return true, nil, nil
 		})
 		return fakeClient
@@ -520,7 +520,7 @@ func TestTemplateNodeInfo(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, ti)
 	assert.Len(t, ti.Pods(), 1)
-	assert.Contains(t, ti.Pods()[0].Pod.Name, fmt.Sprintf("kube-proxy-%s", ng.name))
+	assert.Contains(t, ti.Pods()[0].Name, fmt.Sprintf("kube-proxy-%s", ng.name))
 	assert.Equal(t, ng.nodeTemplate, ti.Node())
 	assert.NotSame(t, ng.nodeTemplate, ti.Node())
 

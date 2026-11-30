@@ -140,7 +140,7 @@ func (p *MixedTemplateNodeInfoProvider) Process(ctx context.Context, autoscaling
 				if p.isCacheItemExpired(now, cacheItem.added) {
 					delete(p.nodeInfoCache, id)
 				} else {
-					result[id] = cacheItem.NodeInfo.DeepCopy()
+					result[id] = cacheItem.DeepCopy()
 					continue
 				}
 			}

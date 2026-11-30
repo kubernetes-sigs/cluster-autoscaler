@@ -692,7 +692,7 @@ func (m *caMetrics) InitMetrics() {
 // UpdateDurationFromStart records the duration of the step identified by the
 // label using start time
 func (m *caMetrics) UpdateDurationFromStart(ctx context.Context, label FunctionLabel, start time.Time) {
-	duration := time.Now().Sub(start)
+	duration := time.Since(start)
 	m.UpdateDuration(ctx, label, duration)
 }
 

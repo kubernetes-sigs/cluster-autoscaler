@@ -94,7 +94,7 @@ func (p *EmptySorting) getNodeEmptyInfo(node *apiv1.Node) emptyInfo {
 }
 
 func (p *EmptySorting) isNodeEmptyNoCache(node *apiv1.Node) emptyInfo {
-	nodeInfo, err := p.nodeInfoGetter.GetNodeInfo(node.Name)
+	nodeInfo, err := p.GetNodeInfo(node.Name)
 	if err != nil {
 		return emptyInfo{IsEmpty: false}
 	}

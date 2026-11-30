@@ -30,12 +30,12 @@ func CreateLabelNodeInfoComparator(labels []string) NodeInfoComparator {
 
 func areLabelsSame(n1, n2 *framework.NodeInfo, labels []string) bool {
 	for _, label := range labels {
-		val1, exists := n1.Node().ObjectMeta.Labels[label]
+		val1, exists := n1.Node().Labels[label]
 		if !exists {
 			klog.V(8).Infof("%s label not present on %s", label, n1.Node().Name)
 			return false
 		}
-		val2, exists := n2.Node().ObjectMeta.Labels[label]
+		val2, exists := n2.Node().Labels[label]
 		if !exists {
 			klog.V(8).Infof("%s label not present on %s", label, n1.Node().Name)
 			return false

@@ -39,7 +39,7 @@ func isVirtualKubeletNode(node *apiv1.Node) bool {
 	if node == nil {
 		return false
 	}
-	return node.ObjectMeta.Labels["type"] == VirtualKubeletNodeLabelValue
+	return node.Labels["type"] == VirtualKubeletNodeLabelValue
 }
 
 // VirtualKubeletNodeFilter excludes virtual kubelet nodes from quota tracking.

@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -118,7 +119,7 @@ func TestConfigFromPath(t *testing.T) {
 		{
 			name:           "Empty scheduler config file path",
 			path:           "",
-			expectedErr:    fmt.Errorf(schedulerConfigLoadErr),
+			expectedErr:    errors.New(schedulerConfigLoadErr),
 			expectedConfig: nil,
 		},
 		{
@@ -130,13 +131,13 @@ func TestConfigFromPath(t *testing.T) {
 		{
 			name:           "Scheduler config with decode error",
 			path:           decodeErrConfigFile,
-			expectedErr:    fmt.Errorf(schedulerConfigDecodeErr),
+			expectedErr:    errors.New(schedulerConfigDecodeErr),
 			expectedConfig: nil,
 		},
 		{
 			name:           "Invalid scheduler config",
 			path:           validationErrConfigFile,
-			expectedErr:    fmt.Errorf(schedulerConfigInvalidErr),
+			expectedErr:    errors.New(schedulerConfigInvalidErr),
 			expectedConfig: nil,
 		},
 	}

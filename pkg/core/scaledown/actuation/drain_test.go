@@ -120,7 +120,7 @@ func TestDaemonSetEvictionForEmptyNodes(t *testing.T) {
 				dsPods[i] = ds
 			}
 
-			fakeClient.Fake.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+			fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
 				createAction := action.(core.CreateAction)
 				if createAction == nil {
 					return false, nil, nil
@@ -189,10 +189,10 @@ func TestDrainNodeWithPods(t *testing.T) {
 
 	SetNodeReadyState(n1, true, time.Time{})
 
-	fakeClient.Fake.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.NewNotFound(apiv1.Resource("pod"), "whatever")
 	})
-	fakeClient.Fake.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		createAction := action.(core.CreateAction)
 		if createAction == nil {
 			return false, nil, nil
@@ -247,7 +247,7 @@ func TestDrainNodeWithPodsWithRescheduled(t *testing.T) {
 
 	SetNodeReadyState(n1, true, time.Time{})
 
-	fakeClient.Fake.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 		if getAction == nil {
 			return false, nil, nil
@@ -257,7 +257,7 @@ func TestDrainNodeWithPodsWithRescheduled(t *testing.T) {
 		}
 		return true, nil, errors.NewNotFound(apiv1.Resource("pod"), "whatever")
 	})
-	fakeClient.Fake.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		createAction := action.(core.CreateAction)
 		if createAction == nil {
 			return false, nil, nil
@@ -313,10 +313,10 @@ func TestDrainNodeWithPodsWithRetries(t *testing.T) {
 
 	SetNodeReadyState(n1, true, time.Time{})
 
-	fakeClient.Fake.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.NewNotFound(apiv1.Resource("pod"), "whatever")
 	})
-	fakeClient.Fake.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		createAction := action.(core.CreateAction)
 		if createAction == nil {
 			return false, nil, nil
@@ -393,10 +393,10 @@ func TestDrainNodeWithPodsDaemonSetEvictionFailure(t *testing.T) {
 		"p2": {Pod: p2, Error: nil, TimedOut: false, Evicted: true},
 	}
 
-	fakeClient.Fake.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.NewNotFound(apiv1.Resource("pod"), "whatever")
 	})
-	fakeClient.Fake.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		createAction := action.(core.CreateAction)
 		if createAction == nil {
 			return false, nil, nil
@@ -457,7 +457,7 @@ func TestDrainNodeWithPodsEvictionFailure(t *testing.T) {
 
 	SetNodeReadyState(n1, true, time.Time{})
 
-	fakeClient.Fake.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		createAction := action.(core.CreateAction)
 		if createAction == nil {
 			return false, nil, nil
@@ -522,7 +522,7 @@ func TestDrainForceNodeWithPodsEvictionFailure(t *testing.T) {
 
 	SetNodeReadyState(n1, true, time.Time{})
 
-	fakeClient.Fake.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		createAction := action.(core.CreateAction)
 		if createAction == nil {
 			return false, nil, nil
@@ -541,7 +541,7 @@ func TestDrainForceNodeWithPodsEvictionFailure(t *testing.T) {
 		return true, nil, nil
 	})
 
-	fakeClient.Fake.AddReactor("delete", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("delete", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		deleteAction := action.(core.DeleteAction)
 		if deleteAction == nil {
 			return false, nil, nil
@@ -602,7 +602,7 @@ func TestDrainWithPodsNodeDisappearanceFailure(t *testing.T) {
 
 	SetNodeReadyState(n1, true, time.Time{})
 
-	fakeClient.Fake.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 		if getAction == nil {
 			return false, nil, nil
@@ -615,7 +615,7 @@ func TestDrainWithPodsNodeDisappearanceFailure(t *testing.T) {
 		}
 		return true, nil, errors.NewNotFound(apiv1.Resource("pod"), "whatever")
 	})
-	fakeClient.Fake.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		return true, nil, nil
 	})
 

@@ -60,6 +60,6 @@ func isBlockingSystemPod(drainCtx *drainability.DrainContext, pod *apiv1.Pod) bo
 }
 
 func (r *Rule) isBspPassedDisruptionTimeout(pod *apiv1.Pod, drainTime time.Time) bool {
-	return !pod.ObjectMeta.CreationTimestamp.IsZero() &&
-		drainTime.After(pod.ObjectMeta.CreationTimestamp.Add(r.BspDisruptionTimeout))
+	return !pod.CreationTimestamp.IsZero() &&
+		drainTime.After(pod.CreationTimestamp.Add(r.BspDisruptionTimeout))
 }

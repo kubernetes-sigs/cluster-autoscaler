@@ -95,7 +95,7 @@ func (f *fakeActuator) startDeletion(empty, needDrain []*apiv1.Node) (status.Sca
 
 		var podsToReschedule []*apiv1.Pod
 		for _, podInfo := range nodeInfo.Pods() {
-			podInfo.Pod.Spec.NodeName = ""
+			podInfo.Spec.NodeName = ""
 			podsToReschedule = append(podsToReschedule, podInfo.Pod)
 		}
 

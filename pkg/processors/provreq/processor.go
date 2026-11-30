@@ -156,7 +156,7 @@ func (p *provReqProcessor) bookCapacity(ctx context.Context, autoscalingCtx *ca_
 	for _, nodeInfo := range nodeInfos {
 		for _, podInfo := range nodeInfo.Pods() {
 			if name, ok := provisioningRequestName(podInfo.Pod); ok {
-				scheduledPods[podInfo.Pod.Namespace+"/"+name]++
+				scheduledPods[podInfo.Namespace+"/"+name]++
 			}
 		}
 	}

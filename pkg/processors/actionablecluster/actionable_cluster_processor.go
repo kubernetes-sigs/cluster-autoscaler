@@ -48,7 +48,7 @@ type EmptyClusterProcessor struct {
 
 // ShouldAbort give the decision on whether CA can act on the cluster
 func (e *EmptyClusterProcessor) ShouldAbort(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, allNodes []*apiv1.Node, readyNodes []*apiv1.Node, currentTime time.Time) (bool, errors.AutoscalerError) {
-	if autoscalingCtx.AutoscalingOptions.ScaleUpFromZero {
+	if autoscalingCtx.ScaleUpFromZero {
 		return false, nil
 	}
 	if len(allNodes) == 0 {
