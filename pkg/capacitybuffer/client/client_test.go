@@ -18,6 +18,7 @@ package client
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
@@ -232,9 +233,47 @@ func TestEnsurePodTemplate_OwnerReferences(t *testing.T) {
 			t.Errorf("EnsurePodTemplate() OwnerReferences diff (-want +got):\n%s", diff)
 		}
 	})
+
+	t.Run("adopts_when_live_buffer_is_active_and_preserves_metadata", func(t *testing.T) {
+		existing := testutil.NewPodTemplate(
+			testutil.WithPodTemplateName("capacitybuffer-uid-1-managed-pod-template"),
+			func(pt *corev1.PodTemplate) {
+				pt.Labels = map[string]string{"env": "prod"}
+				pt.Annotations = map[string]string{"note": "keep"}
+				pt.Template.Spec.Containers[0].Image = "stale-image"
+				pt.OwnerReferences = []metav1.OwnerReference{
+					{APIVersion: "apps/v1", Kind: "Deployment", Name: "foreign", UID: "foreign-uid", Controller: ptr.To(true)},
+				}
+			},
+		)
+		fakeBuffers := buffersfake.NewSimpleClientset(activeBuf.DeepCopy())
+		fakeK8s := fakeclient.NewSimpleClientset(existing)
+		cbClient, err := NewCapacityBufferClientFromClients(fakeBuffers, fakeK8s, nil, nil)
+		if err != nil {
+			t.Fatalf("NewCapacityBufferClientFromClients() unexpected error: %v", err)
+		}
+
+		got, err := cbClient.EnsurePodTemplate(t.Context(), desired.DeepCopy())
+		if err != nil {
+			t.Fatalf("EnsurePodTemplate() unexpected error: %v", err)
+		}
+		if diff := cmp.Diff(ownerRefs, got.OwnerReferences); diff != "" {
+			t.Errorf("EnsurePodTemplate() OwnerReferences diff (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(desired.Template, got.Template); diff != "" {
+			t.Errorf("EnsurePodTemplate() Template diff (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(map[string]string{"env": "prod"}, got.Labels); diff != "" {
+			t.Errorf("EnsurePodTemplate() Labels diff (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(map[string]string{"note": "keep"}, got.Annotations); diff != "" {
+			t.Errorf("EnsurePodTemplate() Annotations diff (-want +got):\n%s", diff)
+		}
+	})
 }
 
 func TestEnsurePodTemplate_ValidationErrors(t *testing.T) {
+	now := metav1.NewTime(time.Unix(1700000000, 0))
 	ownerRefs := []metav1.OwnerReference{
 		{
 			APIVersion: "autoscaling.x-k8s.io/v1beta1",
@@ -259,9 +298,18 @@ func TestEnsurePodTemplate_ValidationErrors(t *testing.T) {
 	legacyDesired := legacyUnowned.DeepCopy()
 	legacyDesired.OwnerReferences = ownerRefs
 
+	unownedUIDPT := desired.DeepCopy()
+	unownedUIDPT.OwnerReferences = nil
+	terminatingBuf := testutil.NewBuffer(
+		testutil.WithName("b1"),
+		testutil.WithUID[*v1.CapacityBuffer]("uid-1"),
+		func(b *v1.CapacityBuffer) { b.DeletionTimestamp = &now },
+	)
+
 	testCases := []struct {
 		name      string
 		k8sObjs   []runtime.Object
+		bufObjs   []runtime.Object
 		desiredPT *corev1.PodTemplate
 	}{
 		{
@@ -273,12 +321,28 @@ func TestEnsurePodTemplate_ValidationErrors(t *testing.T) {
 			k8sObjs:   []runtime.Object{legacyUnowned},
 			desiredPT: legacyDesired,
 		},
+		{
+			name:      "rejects_adoption_when_owning_buffer_is_terminating",
+			k8sObjs:   []runtime.Object{unownedUIDPT},
+			bufObjs:   []runtime.Object{terminatingBuf},
+			desiredPT: desired,
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeK8s := fakeclient.NewSimpleClientset(tc.k8sObjs...)
-			cbClient, err := NewCapacityBufferClient(nil, fakeK8s, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			var fakeBufs *buffersfake.Clientset
+			if len(tc.bufObjs) > 0 {
+				fakeBufs = buffersfake.NewSimpleClientset(tc.bufObjs...)
+			}
+			var cbClient *CapacityBufferClient
+			var err error
+			if fakeBufs != nil {
+				cbClient, err = NewCapacityBufferClientFromClients(fakeBufs, fakeK8s, nil, nil)
+			} else {
+				cbClient, err = NewCapacityBufferClient(nil, fakeK8s, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			}
 			if err != nil {
 				t.Fatalf("creating CapacityBufferClient: %v", err)
 			}

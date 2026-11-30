@@ -175,4 +175,24 @@ func TestManagedPodTemplateName(t *testing.T) {
 	if got, want := ManagedPodTemplateName(types.UID("uid-1")), "capacitybuffer-uid-1-managed-pod-template"; got != want {
 		t.Errorf("ManagedPodTemplateName() = %q, want %q", got, want)
 	}
+
+	testCases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{name: "uid_named", in: "capacitybuffer-uid-1-managed-pod-template", want: true},
+		{name: "empty_middle", in: "capacitybuffer--managed-pod-template", want: true},
+		{name: "overlapping_prefix_suffix_too_short", in: "capacitybuffer-managed-pod-template", want: false},
+		{name: "legacy_named", in: "capacitybuffer-b1-pod-template", want: false},
+		{name: "user_named", in: "my-source-pt", want: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasManagedPodTemplateName(tc.in); got != tc.want {
+				t.Errorf("HasManagedPodTemplateName(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
 }

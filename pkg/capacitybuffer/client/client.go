@@ -407,8 +407,19 @@ func (c *CapacityBufferClient) EnsurePodTemplate(ctx context.Context, podTemplat
 		return nil, err
 	}
 
-	if equality.Semantic.DeepEqual(existing.Template, podTemplate.Template) &&
-		equality.Semantic.DeepEqual(existing.OwnerReferences, podTemplate.OwnerReferences) {
+	// During --cascade=orphan, GC clears PodTemplate ownerReferences while the CapacityBuffer still
+	// holds the "orphan" finalizer, which can arrive on podTemplateInformer before bufferInformer sees DeletionTimestamp.
+	existingController := metav1.GetControllerOfNoCopy(existing)
+	if (existingController == nil || existingController.UID != desiredController.UID) && c.buffersClient != nil {
+		liveBuf, err := c.buffersClient.AutoscalingV1beta1().CapacityBuffers(podTemplate.Namespace).Get(ctx, desiredController.Name, metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("verifying owning CapacityBuffer %s/%s before adopting pod template %s: %w", podTemplate.Namespace, desiredController.Name, podTemplate.Name, err)
+		}
+		if liveBuf.UID != desiredController.UID || liveBuf.DeletionTimestamp != nil {
+			return nil, fmt.Errorf("skipping adoption of pod template %s/%s: CapacityBuffer %s (%s) is deleting", podTemplate.Namespace, podTemplate.Name, desiredController.Name, desiredController.UID)
+		}
+	}
+	if equality.Semantic.DeepEqual(existing.Template, podTemplate.Template) && equality.Semantic.DeepEqual(existing.OwnerReferences, podTemplate.OwnerReferences) {
 		return existing, nil
 	}
 	existing.OwnerReferences = podTemplate.OwnerReferences

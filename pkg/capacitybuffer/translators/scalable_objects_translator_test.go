@@ -18,6 +18,7 @@ package translator
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -256,6 +257,25 @@ func TestScalableObjectsTranslator(t *testing.T) {
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
 				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			},
+			expectedNumberOfErrors: 0,
+		},
+		{
+			name: "Skips terminating scalableRef buffer",
+			buffers: []*v1.CapacityBuffer{
+				func() *v1.CapacityBuffer {
+					now := metav1.NewTime(time.Unix(1700000000, 0))
+					b := getTestBufferWithScalableAttributes("terminating-scalable", &v1.ScalableRef{
+						Name:     "replicaSet1",
+						Kind:     "ReplicaSet",
+						APIGroup: "apps",
+					}, nil, ptr.To[int32](2))
+					b.DeletionTimestamp = &now
+					return b
+				}(),
+			},
+			expectedStatus: []*v1.CapacityBufferStatus{
+				testutil.GetBufferStatus(nil, nil, nil, nil, nil),
 			},
 			expectedNumberOfErrors: 0,
 		},

@@ -38,6 +38,12 @@ func ManagedPodTemplateName(bufferUID types.UID) string {
 	return podTemplateNamePrefix + string(bufferUID) + podTemplateNameSuffix
 }
 
+// HasManagedPodTemplateName reports whether name matches the reserved managed PodTemplate pattern.
+func HasManagedPodTemplateName(name string) bool {
+	minLen := len(podTemplateNamePrefix) + len(podTemplateNameSuffix)
+	return len(name) >= minLen && strings.HasPrefix(name, podTemplateNamePrefix) && strings.HasSuffix(name, podTemplateNameSuffix)
+}
+
 // SetBufferAsReadyForProvisioning updates the passed buffer object with the rest of the attributes and sets its condition to ready
 func SetBufferAsReadyForProvisioning(buffer *v1.CapacityBuffer, PodTemplateRef *v1.LocalObjectRef, podTemplateGeneration *int64, replicas *int32, provStrategy *string) {
 	buffer.Status.PodTemplateRef = PodTemplateRef

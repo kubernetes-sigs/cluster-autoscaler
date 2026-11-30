@@ -76,7 +76,7 @@ func (t *ScalableObjectsTranslator) useScaleResolver(buffer *apiv1.CapacityBuffe
 func (t *ScalableObjectsTranslator) Translate(buffers []*apiv1.CapacityBuffer) []error {
 	errors := []error{}
 	for _, buffer := range buffers {
-		if !isScalableObjectBuffer(buffer) {
+		if !isScalableObjectBuffer(buffer) || buffer.DeletionTimestamp != nil {
 			continue
 		}
 		if err := t.translateBuffer(context.TODO(), buffer); err != nil {
