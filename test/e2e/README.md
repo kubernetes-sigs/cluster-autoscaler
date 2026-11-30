@@ -2,6 +2,13 @@
 
 This directory contains end-to-end (E2E) tests for Cluster Autoscaler built on [`sigs.k8s.io/e2e-framework`](https://github.com/kubernetes-sigs/e2e-framework).
 
+## Division of Responsibilities
+
+Test setup is split along the cloud-provider boundary so the E2E suite stays portable across providers:
+
+- **Cloud-provider specific (`Makefile` / external harness)**: Provisioning the Kubernetes cluster, installing provider-specific infrastructure (e.g., Kind + KWOK), deploying Cluster Autoscaler, and tearing down the cluster.
+- **Cloud-provider agnostic (`test/e2e/` via `e2e-framework`)**: Bootstrapping shared Cluster Autoscaler prerequisites (such as installing the embedded CA CRDs from `k8s.io/autoscaler/cluster-autoscaler/apis` and creating test namespaces), managing per-feature state, and running test assertions.
+
 ## Provider Configuration (`TestConfig`)
 
 Test environment parameters (node group name and label key, single-node CPU and memory capacities, taint tolerations, and operation timeouts) are parameterized in [`config.go`](./config.go) via `TestConfig`.

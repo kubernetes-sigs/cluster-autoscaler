@@ -25,6 +25,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"k8s.io/autoscaler/cluster-autoscaler/apis"
+	capacitybuffer "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	clockutil "k8s.io/utils/clock"
@@ -35,7 +37,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	capacitybuffer "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned"
 	"sigs.k8s.io/cluster-autoscaler/pkg/builder"
 	cbapi "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
 	cbclient "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/client"
@@ -71,8 +72,8 @@ var _ = BeforeSuite(func() {
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
+		CRDs: apis.CRDs(),
 		CRDDirectoryPaths: []string{
-			filepath.Join("..", "..", "..", "apis", "config", "crd"),
 			// Test only kinds, e.g. a custom scalable resource for dynamic watches.
 			filepath.Join("testdata", "crd"),
 		},

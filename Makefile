@@ -80,7 +80,6 @@ e2e-kwok-cluster:
 	@$(HELM) repo add kwok-charts $(KWOK_REPO_URL)
 	@$(HELM) upgrade --install kwok --namespace kube-system kwok-charts/kwok --set hostNetwork=true --wait
 	@$(HELM) upgrade --install kwok-stage-fast --namespace kube-system kwok-charts/stage-fast --wait
-	@kubectl apply -f pkg/apis/config/crd/
 
 .PHONY: e2e-install-ca
 e2e-install-ca: image-kwok
