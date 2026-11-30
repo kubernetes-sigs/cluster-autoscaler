@@ -17,6 +17,7 @@ limitations under the License.
 package controllers
 
 import (
+	"fmt"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -324,7 +325,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(meta.IsStatusConditionTrue(b.Status.Conditions, cbapi.ReadyForProvisioningCondition)).To(BeTrue())
 				g.Expect(b.Status.PodTemplateRef).NotTo(BeNil())
-				g.Expect(b.Status.PodTemplateRef.Name).NotTo(BeEmpty())
+				g.Expect(b.Status.PodTemplateRef.Name).To(Equal(fmt.Sprintf("capacitybuffer-%s-managed-pod-template", createdBuf.UID)))
 				g.Expect(b.Status.PodTemplateGeneration).To(Equal(new(int64(1))))
 				managedPTName = b.Status.PodTemplateRef.Name
 			}).Should(Succeed())

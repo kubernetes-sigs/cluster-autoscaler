@@ -24,6 +24,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
@@ -167,5 +168,12 @@ func TestConditionUpdates(t *testing.T) {
 				t.Errorf("Conditions mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestManagedPodTemplateName(t *testing.T) {
+	uid := types.UID("uid-1")
+	if got, want := ManagedPodTemplateName(uid), "capacitybuffer-uid-1-managed-pod-template"; got != want {
+		t.Errorf("ManagedPodTemplateName(%q) = %q, want %q", uid, got, want)
 	}
 }
