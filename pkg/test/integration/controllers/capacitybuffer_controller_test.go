@@ -201,6 +201,73 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				g.Expect(meta.IsStatusConditionFalse(b.Status.Conditions, cbapi.LimitedByQuotasCondition)).To(BeTrue())
 			}).Should(Succeed())
 		})
+
+		It("should keep LimitedByQuotas status stable across reconciles when multiple quotas limit a buffer", func() {
+			By("creating additional limiting ResourceQuotas in unsorted order")
+			for _, name := range []string{"quota-d", "quota-b", "quota-e", "quota-a"} {
+				rq := testutil.NewResourceQuota(
+					testutil.WithResourceQuotaName(name),
+					testutil.WithResourceQuotaHard(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5")}),
+					testutil.WithNamespace[*corev1.ResourceQuota](namespace),
+				)
+				created, err := k8sClient.CoreV1().ResourceQuotas(namespace).Create(ctx, rq, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				created.Status.Hard = created.Spec.Hard
+				created.Status.Used = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}
+				_, err = k8sClient.CoreV1().ResourceQuotas(namespace).UpdateStatus(ctx, created, metav1.UpdateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			By("creating a buffer limited by all five quotas")
+			buf := testutil.NewBuffer(
+				testutil.WithName("b-multi-quota"),
+				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithPodTemplateRef("pod-temp"),
+				testutil.WithReplicas(6),
+				testutil.WithActiveProvisioningStrategy(),
+			)
+			_, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, buf, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			const wantMsg = "Buffer replicas limited from 6 to 2 due to quotas: quota, quota-a, quota-b, quota-d, quota-e"
+			var initialBuf *v1beta1.CapacityBuffer
+			var initialCond *metav1.Condition
+			Eventually(func(g Gomega) {
+				b, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, "b-multi-quota", metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(b.Status.Replicas).To(Equal(new(int32(2))))
+				cond := meta.FindStatusCondition(b.Status.Conditions, cbapi.LimitedByQuotasCondition)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(cond.Message).To(Equal(wantMsg))
+				initialBuf = b
+				initialCond = cond.DeepCopy()
+			}).Should(Succeed())
+
+			By("forcing repeated reconciliations and verifying LimitedByQuotas status stays unchanged")
+			waitForNextSecond(initialCond.LastTransitionTime)
+			for range 3 {
+				trigger := createReconcileTrigger()
+				Eventually(func(g Gomega) {
+					snap := reconciliationCache.Snapshot()
+					triggerTS, ok := snap[trigger.UID]
+					g.Expect(ok).To(BeTrue())
+					g.Expect(snap[initialBuf.UID]).To(BeTemporally(">=", triggerTS))
+				}).Should(Succeed())
+				Expect(buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Delete(ctx, trigger.Name, metav1.DeleteOptions{})).To(Succeed())
+			}
+
+			Consistently(func(g Gomega) {
+				b, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, "b-multi-quota", metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				cond := meta.FindStatusCondition(b.Status.Conditions, cbapi.LimitedByQuotasCondition)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(cond.LastTransitionTime).To(Equal(initialCond.LastTransitionTime))
+				g.Expect(cond.Message).To(Equal(wantMsg))
+				g.Expect(b.ResourceVersion).To(Equal(initialBuf.ResourceVersion))
+			}, 1*time.Second, 100*time.Millisecond).Should(Succeed())
+		})
 	})
 
 	Context("ScalableRef buffers", func() {

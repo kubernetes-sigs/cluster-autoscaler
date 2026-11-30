@@ -18,11 +18,13 @@ package common
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/utils/ptr"
@@ -167,5 +169,25 @@ func TestConditionUpdates(t *testing.T) {
 				t.Errorf("Conditions mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestMarkBufferAsLimitedByQuotaSortsQuotas(t *testing.T) {
+	input := []string{"quota-c", "quota-a", "quota-b"}
+	wantInput := slices.Clone(input)
+	buf := testutil.NewBuffer()
+
+	MarkBufferAsLimitedByQuota(buf, 10, 5, input)
+
+	cond := meta.FindStatusCondition(buf.Status.Conditions, capacitybuffer.LimitedByQuotasCondition)
+	if cond == nil {
+		t.Fatalf("MarkBufferAsLimitedByQuota() missing %q condition", capacitybuffer.LimitedByQuotasCondition)
+	}
+	const wantMsg = "Buffer replicas limited from 10 to 5 due to quotas: quota-a, quota-b, quota-c"
+	if cond.Message != wantMsg {
+		t.Errorf("MarkBufferAsLimitedByQuota() message = %q, want %q", cond.Message, wantMsg)
+	}
+	if diff := cmp.Diff(wantInput, input); diff != "" {
+		t.Errorf("MarkBufferAsLimitedByQuota() mutated input slice (-want +got):\n%s", diff)
 	}
 }
