@@ -212,7 +212,6 @@ func BuildKwok(opts *coreoptions.AutoscalerOptions,
 
 	p, err := BuildKwokProvider(&kwokOptions{
 		kubeClient:      kubeClient,
-		autoscalingOpts: &opts.AutoscalingOptions,
 		discoveryOpts:   &do,
 		resourceLimiter: rl,
 		ngNodeListerFn:  kube_util.NewNodeLister,
