@@ -73,6 +73,9 @@ type ScaleUpRequest struct {
 }
 
 // ScaleDownRequest contains information about the requested node deletion.
+//
+// Deprecated: ScaleDownRequest is no longer used by ClusterStateRegistry and
+// will be removed in a future release.
 type ScaleDownRequest struct {
 	// NodeName is the name of the node to be deleted.
 	NodeName string
@@ -124,13 +127,12 @@ type ClusterStateRegistry struct {
 	sync.Mutex
 	config                             ClusterStateRegistryConfig
 	scaleUpRequests                    map[string]*ScaleUpRequest // nodeGroupName -> ScaleUpRequest
-	scaleDownRequests                  []*ScaleDownRequest
 	nodes                              []*apiv1.Node
 	cloudProvider                      cloudprovider.CloudProvider
 	perNodeGroupReadiness              map[string]Readiness
 	totalReadiness                     Readiness
-	acceptableRanges                   map[string]AcceptableRange
-	unknownTargetSizes                 map[string]bool // Running node groups whose target size couldn't be determined in the last update.
+	acceptableRanges                   map[string]AcceptableRange // Internally, CSR does not use AcceptableRange.MaxNodes (always set to CurrentTarget).
+	unknownTargetSizes                 map[string]bool            // Running node groups whose target size couldn't be determined in the last update.
 	incorrectNodeGroupSizes            map[string]IncorrectNodeGroupSize
 	unregisteredNodes                  map[string]UnregisteredNode
 	deletedNodes                       map[string]struct{}
@@ -218,7 +220,6 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 
 	return &ClusterStateRegistry{
 		scaleUpRequests:                 make(map[string]*ScaleUpRequest),
-		scaleDownRequests:               make([]*ScaleDownRequest, 0),
 		nodes:                           make([]*apiv1.Node, 0),
 		templateNodeInfoRegistry:        templateNodeInfoRegistry,
 		cloudProvider:                   cloudProvider,
@@ -243,7 +244,7 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 
 // NewNotifiedClusterStateRegistry creates a new ClusterStateRegistry and registers it with scaleStateNotifier.
 // This registers the newly created ClusterStateRegistry as new NodeGroupChangeObserver to scaleStateNotifier,
-// enabling it to receive notifications about scale up and scale down events (e.g., failed scale ups).
+// enabling it to receive notifications about scale-up events (e.g., failed scale-ups).
 func NewNotifiedClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecorder *utils.LogEventRecorder, backoff backoff.Backoff, nodeGroupConfigProcessor nodegroupconfig.NodeGroupConfigProcessor, templateNodeInfoRegistry TemplateNodeInfoRegistry, opts ...Option) *ClusterStateRegistry {
 	csr := NewClusterStateRegistry(cloudProvider, logRecorder, backoff, nodeGroupConfigProcessor, templateNodeInfoRegistry, opts...)
 	csr.scaleStateNotifier.Register(csr)
@@ -327,18 +328,9 @@ func (csr *ClusterStateRegistry) registerOrUpdateScaleUpNoLock(ctx context.Conte
 	}
 }
 
-// RegisterScaleDown registers node scale down.
-func (csr *ClusterStateRegistry) RegisterScaleDown(nodeGroup cloudprovider.NodeGroup,
-	nodeName string, currentTime time.Time, expectedDeleteTime time.Time) {
-	request := &ScaleDownRequest{
-		NodeGroup:          nodeGroup,
-		NodeName:           nodeName,
-		Time:               currentTime,
-		ExpectedDeleteTime: expectedDeleteTime,
-	}
-	csr.Lock()
-	defer csr.Unlock()
-	csr.scaleDownRequests = append(csr.scaleDownRequests, request)
+// RegisterScaleDown is a no-op retained to satisfy nodegroupchange.NodeGroupChangeObserver.
+// ClusterStateRegistry does not track individual scale-down requests.
+func (csr *ClusterStateRegistry) RegisterScaleDown(_ cloudprovider.NodeGroup, _ string, _ time.Time, _ time.Time) {
 }
 
 type failedScaleUp struct {
@@ -397,13 +389,6 @@ func (csr *ClusterStateRegistry) updateScaleRequests(ctx context.Context, curren
 		}
 	}
 
-	newScaleDownRequests := make([]*ScaleDownRequest, 0)
-	for _, scaleDownRequest := range csr.scaleDownRequests {
-		if scaleDownRequest.ExpectedDeleteTime.After(currentTime) {
-			newScaleDownRequests = append(newScaleDownRequests, scaleDownRequest)
-		}
-	}
-	csr.scaleDownRequests = newScaleDownRequests
 	return failedScaleUps
 }
 
@@ -508,7 +493,7 @@ func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context,
 	return failedScaleUps
 }
 
-// Recalculate cluster state after scale-ups or scale-downs were registered.
+// Recalculate recalculates cluster state after scale-ups or scale-downs.
 func (csr *ClusterStateRegistry) Recalculate(ctx context.Context) {
 	logger := klog.FromContext(ctx)
 	targetSizes, err := getTargetSizes(ctx, csr.cloudProvider)
@@ -580,7 +565,6 @@ func (csr *ClusterStateRegistry) IsNodeGroupHealthy(ctx context.Context, nodeGro
 	if len(readiness.Ready)+len(readiness.Suspended) < acceptable.MinNodes {
 		unjustifiedUnready += acceptable.MinNodes - len(readiness.Ready) - len(readiness.Suspended)
 	}
-	// TODO: verify against max nodes as well.
 	if unjustifiedUnready > csr.config.OkTotalUnreadyCount &&
 		float64(unjustifiedUnready) > csr.config.MaxTotalUnreadyPercentage/100.0*
 			float64(len(readiness.Ready)+len(readiness.Unready)+len(readiness.NotStarted)+len(readiness.Suspended)) {
@@ -721,9 +705,8 @@ type AcceptableRange struct {
 
 // updateAcceptableRanges updates cluster state registry with how many nodes can be in a cluster.
 // The function assumes that the nodeGroup.TargetSize() is the desired number of nodes.
-// So if there has been a recent scale up of size 5 then there should be between targetSize-5 and targetSize
-// nodes in ready state. In the same way, if there have been 3 nodes removed recently then
-// the expected number of ready nodes is between targetSize and targetSize + 3.
+// So if there has been a recent scale up of size 5 then there should be at least targetSize-5
+// nodes in ready state.
 func (csr *ClusterStateRegistry) updateAcceptableRanges(ctx context.Context, targetSize map[string]int) {
 	result := make(map[string]AcceptableRange)
 	// The target size of node groups for which it couldn't be determined must not be assumed to be 0, otherwise
@@ -749,14 +732,6 @@ func (csr *ClusterStateRegistry) updateAcceptableRanges(ctx context.Context, tar
 		acceptableRange := result[nodeGroupName]
 		acceptableRange.MinNodes -= scaleUpRequest.Increase
 		result[nodeGroupName] = acceptableRange
-	}
-	for _, scaleDownRequest := range csr.scaleDownRequests {
-		if unknownTargetSizes[scaleDownRequest.NodeGroup.Id()] {
-			continue
-		}
-		acceptableRange := result[scaleDownRequest.NodeGroup.Id()]
-		acceptableRange.MaxNodes++
-		result[scaleDownRequest.NodeGroup.Id()] = acceptableRange
 	}
 	csr.acceptableRanges = result
 	csr.unknownTargetSizes = unknownTargetSizes

@@ -920,28 +920,6 @@ func TestRegisterRemovedUnregisteredNodes(t *testing.T) {
 	}
 }
 
-func TestRegisterScaleDown(t *testing.T) {
-	ng1_1 := BuildTestNode("ng1-1", 1000, 1000)
-	provider := testprovider.NewTestCloudProviderBuilder().Build()
-	provider.AddNodeGroup("ng1", 1, 10, 1)
-	provider.AddNode("ng1", ng1_1)
-	assert.NotNil(t, provider)
-
-	fakeClient := &fake.Clientset{}
-	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
-	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 35 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
-		MaxTotalUnreadyPercentage: 10,
-		OkTotalUnreadyCount:       1,
-	}), withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
-	now := time.Now()
-	clusterstate.RegisterScaleDown(provider.GetNodeGroup("ng1"), "ng1-1", now.Add(time.Minute), now)
-	assert.Equal(t, 1, len(clusterstate.scaleDownRequests))
-	clusterstate.updateScaleRequests(context.Background(), now.Add(5*time.Minute))
-	assert.Equal(t, 0, len(clusterstate.scaleDownRequests))
-	assert.Empty(t, clusterstate.GetScaleUpFailures())
-}
-
 func TestNodeGroupScaleUpTime(t *testing.T) {
 	provider := testprovider.NewTestCloudProviderBuilder().Build()
 	assert.NotNil(t, provider)
@@ -1553,15 +1531,14 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 	testCases := []struct {
 		name string
 
-		targetSizes      map[string]int
-		readiness        map[string]Readiness
-		scaleUpRequests  map[string]*ScaleUpRequest
-		scaledDownGroups []string
+		targetSizes     map[string]int
+		readiness       map[string]Readiness
+		scaleUpRequests map[string]*ScaleUpRequest
 
 		wantAcceptableRanges map[string]AcceptableRange
 	}{
 		{
-			name: "No scale-ups/scale-downs",
+			name: "No scale-ups",
 			targetSizes: map[string]int{
 				"ng1": 10,
 				"ng2": 20,
@@ -1592,22 +1569,6 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 			wantAcceptableRanges: map[string]AcceptableRange{
 				"ng1": {MinNodes: 7, MaxNodes: 10, CurrentTarget: 10},
 				"ng2": {MinNodes: 15, MaxNodes: 20, CurrentTarget: 20},
-			},
-		},
-		{
-			name: "Ongoing scale-downs",
-			targetSizes: map[string]int{
-				"ng1": 10,
-				"ng2": 20,
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Ready: make([]string, 10)},
-				"ng2": {Ready: make([]string, 20)},
-			},
-			scaledDownGroups: []string{"ng1", "ng1", "ng2", "ng2", "ng2"},
-			wantAcceptableRanges: map[string]AcceptableRange{
-				"ng1": {MinNodes: 10, MaxNodes: 12, CurrentTarget: 10},
-				"ng2": {MinNodes: 20, MaxNodes: 23, CurrentTarget: 20},
 			},
 		},
 		{
@@ -1654,10 +1615,9 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 				"ng1": {Increase: 3},
 				"ng2": {Increase: 5},
 			},
-			scaledDownGroups: []string{"ng1", "ng1", "ng2", "ng2", "ng2"},
 			wantAcceptableRanges: map[string]AcceptableRange{
-				"ng1": {MinNodes: 5, MaxNodes: 12, CurrentTarget: 10},
-				"ng2": {MinNodes: 11, MaxNodes: 23, CurrentTarget: 20},
+				"ng1": {MinNodes: 5, MaxNodes: 10, CurrentTarget: 10},
+				"ng2": {MinNodes: 11, MaxNodes: 20, CurrentTarget: 20},
 			},
 		},
 	}
@@ -1668,18 +1628,11 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 			for nodeGroupName, targetSize := range tc.targetSizes {
 				provider.AddNodeGroup(nodeGroupName, 0, 1000, targetSize)
 			}
-			var scaleDownRequests []*ScaleDownRequest
-			for _, nodeGroupName := range tc.scaledDownGroups {
-				scaleDownRequests = append(scaleDownRequests, &ScaleDownRequest{
-					NodeGroup: provider.GetNodeGroup(nodeGroupName),
-				})
-			}
 
 			clusterState := &ClusterStateRegistry{
 				cloudProvider:              provider,
 				perNodeGroupReadiness:      tc.readiness,
 				scaleUpRequests:            tc.scaleUpRequests,
-				scaleDownRequests:          scaleDownRequests,
 				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
 			}
 
