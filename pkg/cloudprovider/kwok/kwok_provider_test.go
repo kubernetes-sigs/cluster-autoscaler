@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
-	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/gpu"
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 
@@ -84,9 +83,8 @@ func TestNodeGroups(t *testing.T) {
 		fakeNodeLister := newTestAllNodeLister(map[string]*apiv1.Node{})
 
 		ko := &kwokOptions{
-			kubeClient:      fakeClient,
-			autoscalingOpts: &config.AutoscalingOptions{},
-			discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+			kubeClient:    fakeClient,
+			discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 			resourceLimiter: cloudprovider.NewResourceLimiter(
 				map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 				map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -135,9 +133,8 @@ func TestNodeGroups(t *testing.T) {
 		})
 
 		ko := &kwokOptions{
-			kubeClient:      fakeClient,
-			autoscalingOpts: &config.AutoscalingOptions{},
-			discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+			kubeClient:    fakeClient,
+			discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 			resourceLimiter: cloudprovider.NewResourceLimiter(
 				map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 				map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -235,9 +232,8 @@ func TestRefresh(t *testing.T) {
 		})
 
 		ko := &kwokOptions{
-			kubeClient:      fakeClient,
-			autoscalingOpts: &config.AutoscalingOptions{},
-			discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+			kubeClient:    fakeClient,
+			discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 			resourceLimiter: cloudprovider.NewResourceLimiter(
 				map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 				map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -304,9 +300,8 @@ func TestGetResourceLimiter(t *testing.T) {
 	fakeNodeLister := newTestAllNodeLister(map[string]*apiv1.Node{})
 
 	ko := &kwokOptions{
-		kubeClient:      fakeClient,
-		autoscalingOpts: &config.AutoscalingOptions{},
-		discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+		kubeClient:    fakeClient,
+		discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 		resourceLimiter: cloudprovider.NewResourceLimiter(
 			map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 			map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -378,9 +373,8 @@ func TestGetAvailableGPUTypes(t *testing.T) {
 	fakeNodeLister := newTestAllNodeLister(map[string]*apiv1.Node{})
 
 	ko := &kwokOptions{
-		kubeClient:      fakeClient,
-		autoscalingOpts: &config.AutoscalingOptions{},
-		discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+		kubeClient:    fakeClient,
+		discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 		resourceLimiter: cloudprovider.NewResourceLimiter(
 			map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 			map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -457,9 +451,8 @@ func TestGetNodeGpuConfig(t *testing.T) {
 	fakeNodeLister := newTestAllNodeLister(map[string]*apiv1.Node{})
 
 	ko := &kwokOptions{
-		kubeClient:      fakeClient,
-		autoscalingOpts: &config.AutoscalingOptions{},
-		discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+		kubeClient:    fakeClient,
+		discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 		resourceLimiter: cloudprovider.NewResourceLimiter(
 			map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 			map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -563,9 +556,8 @@ func TestGPULabel(t *testing.T) {
 	fakeNodeLister := newTestAllNodeLister(map[string]*apiv1.Node{})
 
 	ko := &kwokOptions{
-		kubeClient:      fakeClient,
-		autoscalingOpts: &config.AutoscalingOptions{},
-		discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+		kubeClient:    fakeClient,
+		discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 		resourceLimiter: cloudprovider.NewResourceLimiter(
 			map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 			map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -644,9 +636,8 @@ func TestNodeGroupForNode(t *testing.T) {
 		fakeNodeLister := newTestAllNodeLister(map[string]*apiv1.Node{})
 
 		ko := &kwokOptions{
-			kubeClient:      fakeClient,
-			autoscalingOpts: &config.AutoscalingOptions{},
-			discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+			kubeClient:    fakeClient,
+			discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 			resourceLimiter: cloudprovider.NewResourceLimiter(
 				map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 				map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -709,9 +700,8 @@ func TestNodeGroupForNode(t *testing.T) {
 		})
 
 		ko := &kwokOptions{
-			kubeClient:      fakeClient,
-			autoscalingOpts: &config.AutoscalingOptions{},
-			discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+			kubeClient:    fakeClient,
+			discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 			resourceLimiter: cloudprovider.NewResourceLimiter(
 				map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 				map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -749,9 +739,8 @@ func TestNodeGroupForNode(t *testing.T) {
 		fakeNodeLister := newTestAllNodeLister(map[string]*apiv1.Node{})
 
 		ko := &kwokOptions{
-			kubeClient:      fakeClient,
-			autoscalingOpts: &config.AutoscalingOptions{},
-			discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+			kubeClient:    fakeClient,
+			discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 			resourceLimiter: cloudprovider.NewResourceLimiter(
 				map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 				map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -891,9 +880,8 @@ func TestBuildKwokProvider(t *testing.T) {
 	})
 
 	ko := &kwokOptions{
-		kubeClient:      fakeClient,
-		autoscalingOpts: &config.AutoscalingOptions{},
-		discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+		kubeClient:    fakeClient,
+		discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 		resourceLimiter: cloudprovider.NewResourceLimiter(
 			map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 			map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -1130,9 +1118,8 @@ func TestCleanup(t *testing.T) {
 		t.Setenv("KWOK_PROVIDER_CONFIGMAP", "testConfigDynamicTemplates")
 
 		ko := &kwokOptions{
-			kubeClient:      fakeClient,
-			autoscalingOpts: &config.AutoscalingOptions{},
-			discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+			kubeClient:    fakeClient,
+			discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 			resourceLimiter: cloudprovider.NewResourceLimiter(
 				map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 				map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),
@@ -1170,9 +1157,8 @@ func TestCleanup(t *testing.T) {
 		fakeNodeLister = newTestAllNodeLister(fakeNodes)
 
 		ko := &kwokOptions{
-			kubeClient:      fakeClient,
-			autoscalingOpts: &config.AutoscalingOptions{},
-			discoveryOpts:   &cloudprovider.NodeGroupDiscoveryOptions{},
+			kubeClient:    fakeClient,
+			discoveryOpts: &cloudprovider.NodeGroupDiscoveryOptions{},
 			resourceLimiter: cloudprovider.NewResourceLimiter(
 				map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 				map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000}),

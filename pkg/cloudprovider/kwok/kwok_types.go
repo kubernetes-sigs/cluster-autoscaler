@@ -24,7 +24,6 @@ import (
 	listersv1 "k8s.io/client-go/listers/core/v1"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
-	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 )
 
@@ -41,7 +40,6 @@ type KwokCloudProvider struct {
 
 type kwokOptions struct {
 	kubeClient      kubernetes.Interface
-	autoscalingOpts *config.AutoscalingOptions
 	discoveryOpts   *cloudprovider.NodeGroupDiscoveryOptions
 	resourceLimiter *cloudprovider.ResourceLimiter
 	// TODO(vadasambar): look into abstracting kubeClient
