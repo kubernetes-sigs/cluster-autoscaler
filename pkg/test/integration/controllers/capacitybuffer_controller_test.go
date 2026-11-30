@@ -17,20 +17,29 @@ limitations under the License.
 package controllers
 
 import (
+	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"text/template"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	cbapi "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/testutil"
@@ -698,6 +707,236 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				_, err = buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Update(ctx, b, metav1.UpdateOptions{})
 				g.Expect(err).NotTo(HaveOccurred())
 			}).Should(Succeed())
+		})
+	})
+
+	Context("Managed PodTemplate ValidatingAdmissionPolicy", func() {
+		const (
+			caSAUser    = "system:serviceaccount:kube-system:cluster-autoscaler"
+			gcSAUser    = "system:serviceaccount:kube-system:generic-garbage-collector"
+			nsSAUser    = "system:serviceaccount:kube-system:namespace-controller"
+			svmSAUser   = "system:serviceaccount:kube-system:storage-version-migrator-controller"
+			regularUser = "jane@example.com"
+			vapName     = "cluster-autoscaler-capacitybuffer-managed-podtemplate-protection"
+			vapBindName = "cluster-autoscaler-capacitybuffer-managed-podtemplate-protection-binding"
+			podTempRole = "podtemplate-full-access"
+		)
+
+		var (
+			caClient   *kubernetes.Clientset
+			gcClient   *kubernetes.Clientset
+			nsClient   *kubernetes.Clientset
+			svmClient  *kubernetes.Clientset
+			userClient *kubernetes.Clientset
+		)
+
+		impersonatedClientset := func(username string) *kubernetes.Clientset {
+			c := rest.CopyConfig(cfg)
+			c.Impersonate = rest.ImpersonationConfig{
+				UserName: username,
+				Groups:   []string{"system:authenticated"},
+			}
+			cs, err := kubernetes.NewForConfig(c)
+			Expect(err).NotTo(HaveOccurred())
+			return cs
+		}
+
+		BeforeEach(func() {
+			SetDefaultEventuallyTimeout(10 * time.Second)
+			SetDefaultEventuallyPollingInterval(100 * time.Millisecond)
+
+			caClient = impersonatedClientset(caSAUser)
+			gcClient = impersonatedClientset(gcSAUser)
+			nsClient = impersonatedClientset(nsSAUser)
+			svmClient = impersonatedClientset(svmSAUser)
+			userClient = impersonatedClientset(regularUser)
+
+			By("granting full RBAC on podtemplates in the test namespace so denials come solely from ValidatingAdmissionPolicy")
+			_, err := k8sClient.RbacV1().Roles(namespace).Create(ctx, &rbacv1.Role{
+				ObjectMeta: metav1.ObjectMeta{Name: podTempRole, Namespace: namespace},
+				Rules: []rbacv1.PolicyRule{
+					{
+						APIGroups: []string{""},
+						Resources: []string{"podtemplates"},
+						Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"},
+					},
+				},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			_, err = k8sClient.RbacV1().RoleBindings(namespace).Create(ctx, &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: podTempRole, Namespace: namespace},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: podTempRole},
+				Subjects: []rbacv1.Subject{
+					{Kind: rbacv1.UserKind, Name: caSAUser},
+					{Kind: rbacv1.UserKind, Name: gcSAUser},
+					{Kind: rbacv1.UserKind, Name: nsSAUser},
+					{Kind: rbacv1.UserKind, Name: svmSAUser},
+					{Kind: rbacv1.UserKind, Name: regularUser},
+				},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("rendering and installing kwok/charts/templates/validatingadmissionpolicy.yaml")
+			vapChartPath := filepath.Join("..", "..", "..", "..", "kwok", "charts", "templates", "validatingadmissionpolicy.yaml")
+			rawChart, err := os.ReadFile(vapChartPath)
+			Expect(err).NotTo(HaveOccurred())
+
+			tpl, err := template.New("vap").Funcs(template.FuncMap{
+				"toYaml": func(v any) string { return "app: cluster-autoscaler" },
+				"nindent": func(spaces int, s string) string {
+					return "\n" + strings.Repeat(" ", spaces) + s
+				},
+			}).Parse(string(rawChart))
+			Expect(err).NotTo(HaveOccurred())
+
+			var rendered bytes.Buffer
+			Expect(tpl.Execute(&rendered, map[string]any{
+				"Release": map[string]any{
+					"Name":      "cluster-autoscaler",
+					"Namespace": "kube-system",
+				},
+				"Values": map[string]any{
+					"commonLabels": map[string]any{"app": "cluster-autoscaler"},
+				},
+			})).To(Succeed())
+
+			decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(rendered.Bytes()), 4096)
+			var vap admissionregistrationv1.ValidatingAdmissionPolicy
+			Expect(decoder.Decode(&vap)).To(Succeed())
+			var binding admissionregistrationv1.ValidatingAdmissionPolicyBinding
+			Expect(decoder.Decode(&binding)).To(Succeed())
+
+			_, err = k8sClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, &vap, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = k8sClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &binding, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("waiting until the ValidatingAdmissionPolicy is active in kube-apiserver")
+			Eventually(func(g Gomega) {
+				probe := testutil.NewPodTemplate(
+					testutil.WithPodTemplateName("capacitybuffer-vap-probe-managed-pod-template"),
+					testutil.WithNamespace[*corev1.PodTemplate](namespace),
+				)
+				_, err := userClient.CoreV1().PodTemplates(namespace).Create(ctx, probe, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+				g.Expect(k8serrors.IsForbidden(err)).To(BeTrue())
+				g.Expect(err.Error()).To(ContainSubstring("ValidatingAdmissionPolicy"))
+			}).Should(Succeed())
+		})
+
+		AfterEach(func() {
+			By("cleaning up ValidatingAdmissionPolicy and test resources")
+			_ = k8sClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, vapBindName, metav1.DeleteOptions{})
+			_ = k8sClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, vapName, metav1.DeleteOptions{})
+			Eventually(func() bool {
+				_, err1 := k8sClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, vapBindName, metav1.GetOptions{})
+				_, err2 := k8sClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName, metav1.GetOptions{})
+				return k8serrors.IsNotFound(err1) && k8serrors.IsNotFound(err2)
+			}).Should(BeTrue())
+			_ = buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})
+			_ = k8sClient.CoreV1().PodTemplates(namespace).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})
+		})
+
+		It("enforces CREATE, UPDATE, DELETE, and orphan cleanup rules across user and system identities", func() {
+			By("allowing a regular user to create, update, and delete normal and legacy-named PodTemplates, even with a CapacityBuffer ownerReference")
+			userOwnedPT := testutil.NewPodTemplate(
+				testutil.WithPodTemplateName("capacitybuffer-user-legacy-pod-template"),
+				testutil.WithNamespace[*corev1.PodTemplate](namespace),
+				func(pt *corev1.PodTemplate) {
+					pt.OwnerReferences = []metav1.OwnerReference{
+						{
+							APIVersion: cbapi.CapacityBufferApiVersion,
+							Kind:       cbapi.CapacityBufferKind,
+							Name:       "some-buffer",
+							UID:        "11111111-1111-1111-1111-111111111111",
+							Controller: ptr.To(true),
+						},
+					}
+				},
+			)
+			createdUserPT, err := userClient.CoreV1().PodTemplates(namespace).Create(ctx, userOwnedPT, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			createdUserPT.Template.Spec.Containers[0].Image = "updated-user-image"
+			_, err = userClient.CoreV1().PodTemplates(namespace).Update(ctx, createdUserPT, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(userClient.CoreV1().PodTemplates(namespace).Delete(ctx, createdUserPT.Name, metav1.DeleteOptions{})).To(Succeed())
+
+			By("blocking a regular user from creating a PodTemplate matching ^capacitybuffer-.*-managed-pod-template$")
+			spoofPT := testutil.NewPodTemplate(
+				testutil.WithPodTemplateName("capacitybuffer-spoof-managed-pod-template"),
+				testutil.WithNamespace[*corev1.PodTemplate](namespace),
+			)
+			_, err = userClient.CoreV1().PodTemplates(namespace).Create(ctx, spoofPT, metav1.CreateOptions{})
+			Expect(k8serrors.IsForbidden(err)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("ValidatingAdmissionPolicy"))
+
+			By("allowing CA ServiceAccount to create and update a CapacityBuffer-managed PodTemplate")
+			managedName := "capacitybuffer-22222222-2222-2222-2222-222222222222-managed-pod-template"
+			managedPT := testutil.NewPodTemplate(
+				testutil.WithPodTemplateName(managedName),
+				testutil.WithNamespace[*corev1.PodTemplate](namespace),
+				func(pt *corev1.PodTemplate) {
+					pt.OwnerReferences = []metav1.OwnerReference{
+						{
+							APIVersion: cbapi.CapacityBufferApiVersion,
+							Kind:       cbapi.CapacityBufferKind,
+							Name:       "buf-a",
+							UID:        "22222222-2222-2222-2222-222222222222",
+							Controller: ptr.To(true),
+						},
+					}
+				},
+			)
+			createdManagedPT, err := caClient.CoreV1().PodTemplates(namespace).Create(ctx, managedPT, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			createdManagedPT.Template.Spec.Containers[0].Image = "ca-updated-image"
+			createdManagedPT, err = caClient.CoreV1().PodTemplates(namespace).Update(ctx, createdManagedPT, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("allowing storage-version-migrator-controller to patch but blocking it from deleting an active managed PodTemplate")
+			createdManagedPT, err = svmClient.CoreV1().PodTemplates(namespace).Patch(ctx, managedName, types.MergePatchType, []byte("{}"), metav1.PatchOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			err = svmClient.CoreV1().PodTemplates(namespace).Delete(ctx, managedName, metav1.DeleteOptions{})
+			Expect(k8serrors.IsForbidden(err)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("ValidatingAdmissionPolicy"))
+
+			By("blocking namespace-controller from updating while allowing it to delete an active managed PodTemplate")
+			nsUpdate := createdManagedPT.DeepCopy()
+			nsUpdate.OwnerReferences = nil
+			_, err = nsClient.CoreV1().PodTemplates(namespace).Update(ctx, nsUpdate, metav1.UpdateOptions{})
+			Expect(k8serrors.IsForbidden(err)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("ValidatingAdmissionPolicy"))
+			Expect(nsClient.CoreV1().PodTemplates(namespace).Delete(ctx, managedName, metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}})).To(Succeed())
+
+			By("blocking a regular user from updating, deleting, or delete-collecting the active managed PodTemplate")
+			tampered := createdManagedPT.DeepCopy()
+			tampered.OwnerReferences = nil
+			_, err = userClient.CoreV1().PodTemplates(namespace).Update(ctx, tampered, metav1.UpdateOptions{})
+			Expect(k8serrors.IsForbidden(err)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("ValidatingAdmissionPolicy"))
+
+			err = userClient.CoreV1().PodTemplates(namespace).Delete(ctx, managedName, metav1.DeleteOptions{})
+			Expect(k8serrors.IsForbidden(err)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("ValidatingAdmissionPolicy"))
+
+			err = userClient.CoreV1().PodTemplates(namespace).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})
+			Expect(k8serrors.IsForbidden(err)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("ValidatingAdmissionPolicy"))
+
+			By("allowing generic-garbage-collector to clear ownerReferences (--cascade=orphan), keeping user UPDATE blocked, and allowing user DELETE")
+			orphaning := createdManagedPT.DeepCopy()
+			orphaning.OwnerReferences = nil
+			orphanedPT, err := gcClient.CoreV1().PodTemplates(namespace).Update(ctx, orphaning, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			reattachAttempt := orphanedPT.DeepCopy()
+			reattachAttempt.OwnerReferences = createdManagedPT.OwnerReferences
+			reattachAttempt.Finalizers = []string{"testing.x-k8s.io/self-lock"}
+			_, err = userClient.CoreV1().PodTemplates(namespace).Update(ctx, reattachAttempt, metav1.UpdateOptions{})
+			Expect(k8serrors.IsForbidden(err)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("ValidatingAdmissionPolicy"))
+
+			Expect(userClient.CoreV1().PodTemplates(namespace).Delete(ctx, managedName, metav1.DeleteOptions{})).To(Succeed())
 		})
 	})
 
