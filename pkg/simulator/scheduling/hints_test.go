@@ -45,10 +45,7 @@ func TestDropOld(t *testing.T) {
 			return false
 		}
 		s.DropOld()
-		if incorrectKeys(s, final, all) {
-			return false
-		}
-		return true
+		return !incorrectKeys(s, final, all)
 	}
 	if err := quick.Check(f, nil); err != nil {
 		t.Error(err)

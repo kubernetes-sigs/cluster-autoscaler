@@ -1997,13 +1997,14 @@ func TestStartDeletionInBatchBasic(t *testing.T) {
 				"test-ng-2": 0,
 				"test-ng-3": 0,
 			}
+		waitForDeletions:
 			for i := 0; i < wantDeletedNodes; i++ {
 				select {
 				case ngId := <-deletedResult:
 					gotDeletedNodes[ngId]++
 				case <-time.After(1 * time.Second):
 					t.Errorf("Timeout while waiting for deleted nodes.")
-					break
+					break waitForDeletions
 				}
 			}
 			if diff := cmp.Diff(test.wantSuccessfulDeletion, gotDeletedNodes); diff != "" {

@@ -165,7 +165,7 @@ func TestCalculate(t *testing.T) {
 	gpuConfig = getGpuConfigFromNode(nodeInfo.Node(), false)
 	utilInfo, err = Calculate(context.Background(), nodeInfo, false, false, false, gpuConfig, testTime)
 	assert.NoError(t, err)
-	assert.InEpsilon(t, 1/1, utilInfo.Utilization, 0.01)
+	assert.InEpsilon(t, 1.0, utilInfo.Utilization, 0.01)
 
 	// Node with Unready GPU
 	gpuNode = BuildTestNode("gpu_node", 2000, 2000000)

@@ -51,7 +51,6 @@ func (m *mockCustomResourcesProcessor) GetNodeResourceTargets(ctx gocontext.Cont
 }
 
 func (m *mockCustomResourcesProcessor) CleanUp() {
-	return
 }
 
 // withCapacity sets the given resources in the node's capacity and returns the node.

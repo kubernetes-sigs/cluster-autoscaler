@@ -207,11 +207,9 @@ func TestRemove(t *testing.T) {
 				t.Errorf("remove() return error, but shouldn't")
 			}
 			if test.failedDeletion == 0 {
-				gotDeletedNodes := []string{}
 				for i := 0; i < test.numNodes; i++ {
 					select {
-					case deletedNode := <-deletedNodes:
-						gotDeletedNodes = append(gotDeletedNodes, deletedNode)
+					case <-deletedNodes:
 					case <-time.After(4 * time.Second):
 						t.Errorf("Timeout while waiting for deleted nodes.")
 					}

@@ -264,16 +264,16 @@ func BenchmarkFilterOutSchedulable(b *testing.B) {
 	for snapshotName, snapshotFactory := range snapshots {
 		for _, tc := range tests {
 			b.Run(fmt.Sprintf("%s: %d nodes %d scheduled %d pending", snapshotName, tc.nodes, tc.scheduledPods, tc.pendingPods), func(b *testing.B) {
-				pendingPods := make([]*apiv1.Pod, tc.pendingPods, tc.pendingPods)
+				pendingPods := make([]*apiv1.Pod, tc.pendingPods)
 				for i := 0; i < tc.pendingPods; i++ {
 					pendingPods[i] = BuildTestPod(fmt.Sprintf("p-%d", i), 1000, 2000000)
 				}
-				nodes := make([]*apiv1.Node, tc.nodes, tc.nodes)
+				nodes := make([]*apiv1.Node, tc.nodes)
 				for i := 0; i < tc.nodes; i++ {
 					nodes[i] = BuildTestNode(fmt.Sprintf("n-%d", i), 2000, 200000)
 					SetNodeReadyState(nodes[i], true, time.Time{})
 				}
-				scheduledPods := make([]*apiv1.Pod, tc.scheduledPods, tc.scheduledPods)
+				scheduledPods := make([]*apiv1.Pod, tc.scheduledPods)
 				j := 0
 				for i := 0; i < tc.scheduledPods; i++ {
 					scheduledPods[i] = BuildTestPod(fmt.Sprintf("s-%d", i), 1000, 200000)

@@ -61,7 +61,7 @@ func InitializeClusterSnapshotOrDie(
 
 // CreateTestNodesWithPrefix creates n test Nodes with the given name prefix.
 func CreateTestNodesWithPrefix(prefix string, n int) []*apiv1.Node {
-	nodes := make([]*apiv1.Node, n, n)
+	nodes := make([]*apiv1.Node, n)
 	for i := 0; i < n; i++ {
 		nodes[i] = test.BuildTestNode(fmt.Sprintf("%s-%d", prefix, i), math.MaxInt, math.MaxInt)
 		test.SetNodeReadyState(nodes[i], true, time.Time{})
@@ -76,7 +76,7 @@ func CreateTestNodes(n int) []*apiv1.Node {
 
 // CreateTestPodsWithPrefix creates n test Pods with the given name prefix.
 func CreateTestPodsWithPrefix(prefix string, n int) []*apiv1.Pod {
-	pods := make([]*apiv1.Pod, n, n)
+	pods := make([]*apiv1.Pod, n)
 	for i := 0; i < n; i++ {
 		pods[i] = test.BuildTestPod(fmt.Sprintf("%s-%d", prefix, i), 1, 1)
 	}

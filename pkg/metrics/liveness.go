@@ -87,7 +87,7 @@ func (hc *HealthCheck) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if timedOut {
 		w.WriteHeader(500)
-		if _, err := w.Write([]byte(fmt.Sprintf("Error: last activity more %v ago, last success more than %v ago", time.Now().Sub(lastActivity).String(), time.Now().Sub(lastSuccessfulRun).String()))); err != nil {
+		if _, err := fmt.Fprintf(w, "Error: last activity more %v ago, last success more than %v ago", time.Since(lastActivity).String(), time.Since(lastSuccessfulRun).String()); err != nil {
 			klog.ErrorS(err, "Failed to write the health check response")
 		}
 	} else {

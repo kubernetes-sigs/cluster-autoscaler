@@ -73,7 +73,7 @@ func TestProvisioningRequestPodsFilter(t *testing.T) {
 		filter := NewProvisioningRequestPodsFilter(NewDefautlEventManager())
 		got, _ := filter.Process(context.Background(), autoscalingCtx, test.unschedulableCandidates)
 		assert.ElementsMatch(t, got, test.expectedUnscheduledPods)
-		if len(test.expectedUnscheduledPods) < len(test.expectedUnscheduledPods) {
+		if len(test.expectedUnscheduledPods) < len(test.unschedulableCandidates) {
 			select {
 			case event := <-eventRecorder.Events:
 				assert.Contains(t, event, "Unschedulable pod didn't trigger scale-up, because it's consuming ProvisioningRequest default/pr-class")

@@ -107,6 +107,7 @@ func (p *filterOutSchedulablePodListProcessor) filterOutSchedulableByPacking(ctx
 	})
 
 	var cancel context.CancelFunc
+	//nolint:staticcheck // SA1029: SimulationRequestorName is an exported string constant; giving it a key type would be an API change.
 	ctx = context.WithValue(ctx, scheduling.SimulationRequestorName, requestor)
 	if autoscalingCtx.GracefulDegradationEnabled {
 		ctx, cancel = context.WithTimeout(ctx, autoscalingCtx.PendingPodsBatchingTimeout)
