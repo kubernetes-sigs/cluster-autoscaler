@@ -17,7 +17,6 @@ limitations under the License.
 package orchestrator
 
 import (
-	"context"
 	gocontext "context"
 	"fmt"
 	"net/http"
@@ -32,7 +31,6 @@ import (
 	"github.com/stretchr/testify/mock"
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
-	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/client-go/kubernetes/fake"
@@ -1231,7 +1229,7 @@ func runSimpleScaleUpTest(t *testing.T, testConfig *ScaleUpTestConfig) *ScaleUpT
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(options.NodeGroupDefaults), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 	processors.ScaleStateNotifier.Register(nodegroupchange.NewNodeGroupChangeMetricsProducer(provider, metrics.DefaultMetrics, autoscalingCtx.TemplateNodeInfoRegistry))
-	assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
+	assert.NoError(t, clusterState.UpdateNodes(gocontext.Background(), nodes, time.Now()))
 	processors.NodeGroupSetProcessor = nodegroupset.NewDefaultNodeGroupSetProcessor([]string{nodeGroupLabel}, config.NodeGroupDifferenceRatios{})
 	if testConfig.EnableAutoprovisioning {
 		processors.NodeGroupListProcessor = &MockAutoprovisioningNodeGroupListProcessor{T: t}
@@ -1492,20 +1490,20 @@ type constNodeGroupSetProcessor struct {
 	similarNodeGroups []cloudprovider.NodeGroup
 }
 
-func (p *constNodeGroupSetProcessor) FindSimilarNodeGroups(ctx context.Context, _ *ca_context.AutoscalingContext, _ cloudprovider.NodeGroup, _ map[string]*framework.NodeInfo) ([]cloudprovider.NodeGroup, errors.AutoscalerError) {
+func (p *constNodeGroupSetProcessor) FindSimilarNodeGroups(ctx gocontext.Context, _ *ca_context.AutoscalingContext, _ cloudprovider.NodeGroup, _ map[string]*framework.NodeInfo) ([]cloudprovider.NodeGroup, errors.AutoscalerError) {
 	return p.similarNodeGroups, nil
 }
 
-func (p *constNodeGroupSetProcessor) BalanceScaleUpBetweenGroups(ctx context.Context, _ *ca_context.AutoscalingContext, _ []cloudprovider.NodeGroup, _ int) ([]nodegroupset.ScaleUpInfo, errors.AutoscalerError) {
+func (p *constNodeGroupSetProcessor) BalanceScaleUpBetweenGroups(ctx gocontext.Context, _ *ca_context.AutoscalingContext, _ []cloudprovider.NodeGroup, _ int) ([]nodegroupset.ScaleUpInfo, errors.AutoscalerError) {
 	return nil, nil
 }
 
 func (p *constNodeGroupSetProcessor) CleanUp() {}
 
 func TestComputeSimilarNodeGroups(t *testing.T) {
-	podGroup1 := estimator.PodEquivalenceGroup{Pods: []*v1.Pod{BuildTestPod("p1", 100, 1000)}}
-	podGroup2 := estimator.PodEquivalenceGroup{Pods: []*v1.Pod{BuildTestPod("p2", 100, 1000)}}
-	podGroup3 := estimator.PodEquivalenceGroup{Pods: []*v1.Pod{BuildTestPod("p3", 100, 1000)}}
+	podGroup1 := estimator.PodEquivalenceGroup{Pods: []*apiv1.Pod{BuildTestPod("p1", 100, 1000)}}
+	podGroup2 := estimator.PodEquivalenceGroup{Pods: []*apiv1.Pod{BuildTestPod("p2", 100, 1000)}}
+	podGroup3 := estimator.PodEquivalenceGroup{Pods: []*apiv1.Pod{BuildTestPod("p3", 100, 1000)}}
 
 	testCases := []struct {
 		name                  string
@@ -2119,7 +2117,7 @@ func TestScaleupAsyncNodeGroupsEnabled(t *testing.T) {
 
 	testCases := []struct {
 		upcomingNodeGroupsNames []string
-		podsToAdd               []*v1.Pod
+		podsToAdd               []*apiv1.Pod
 		isUpcomingMockMap       map[string]bool
 		machineTypes            []string
 		machineTemplates        map[string]*framework.NodeInfo
@@ -2128,7 +2126,7 @@ func TestScaleupAsyncNodeGroupsEnabled(t *testing.T) {
 	}{
 		{
 			upcomingNodeGroupsNames: []string{"T1"},
-			podsToAdd:               []*v1.Pod{BuildTestPod("p1", 80, 0), BuildTestPod("p2", 80, 0)},
+			podsToAdd:               []*apiv1.Pod{BuildTestPod("p1", 80, 0), BuildTestPod("p2", 80, 0)},
 			isUpcomingMockMap:       map[string]bool{"autoprovisioned-T1": true},
 			machineTypes:            []string{"T1"},
 			machineTemplates:        map[string]*framework.NodeInfo{"T1": ti1},
@@ -2137,7 +2135,7 @@ func TestScaleupAsyncNodeGroupsEnabled(t *testing.T) {
 		},
 		{
 			upcomingNodeGroupsNames: []string{},
-			podsToAdd:               []*v1.Pod{BuildTestPod("p1", 80, 0)},
+			podsToAdd:               []*apiv1.Pod{BuildTestPod("p1", 80, 0)},
 			isUpcomingMockMap:       map[string]bool{},
 			machineTypes:            []string{"T1"},
 			machineTemplates:        map[string]*framework.NodeInfo{"T1": ti1},
@@ -2146,7 +2144,7 @@ func TestScaleupAsyncNodeGroupsEnabled(t *testing.T) {
 		},
 		{
 			upcomingNodeGroupsNames: []string{"T1"},
-			podsToAdd:               []*v1.Pod{BuildTestPod("p3", 0, 100), BuildTestPod("p2", 0, 100)},
+			podsToAdd:               []*apiv1.Pod{BuildTestPod("p3", 0, 100), BuildTestPod("p2", 0, 100)},
 			isUpcomingMockMap:       map[string]bool{"autoprovisioned-T1": true},
 			machineTypes:            []string{"T1", "T2"},
 			machineTemplates:        map[string]*framework.NodeInfo{"T1": ti1, "T2": ti2},
@@ -2647,7 +2645,7 @@ func TestScaleUpMetricsEmission(t *testing.T) {
 
 	nodeGroup := provider.GetNodeGroup("ng1")
 
-	err = executor.executeScaleUp(context.Background(), nodegroupset.ScaleUpInfo{
+	err = executor.executeScaleUp(gocontext.Background(), nodegroupset.ScaleUpInfo{
 		Group:       nodeGroup,
 		CurrentSize: 0,
 		NewSize:     2,

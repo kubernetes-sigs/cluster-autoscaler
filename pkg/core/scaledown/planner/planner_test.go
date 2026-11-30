@@ -48,7 +48,6 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/options"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/utilization"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/drain"
-	"sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/taints"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
@@ -800,8 +799,8 @@ func TestNewPlannerWithExistingDeletionCandidateNodes(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			readyNodeLister := kubernetes.NewTestNodeLister(nil)
-			allNodeLister := kubernetes.NewTestNodeLister(nil)
+			readyNodeLister := kube_util.NewTestNodeLister(nil)
+			allNodeLister := kube_util.NewTestNodeLister(nil)
 
 			readyNodeLister.SetNodes(tc.allNodes)
 			allNodeLister.SetNodes(tc.allNodes)

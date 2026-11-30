@@ -17,7 +17,6 @@ limitations under the License.
 package orchestrator
 
 import (
-	"context"
 	gocontext "context"
 	"fmt"
 	"testing"
@@ -71,7 +70,7 @@ func TestNodePoolAsyncInitialization(t *testing.T) {
 						Group:       successfulNodeGroup,
 						CurrentSize: 0,
 						NewSize:     scaleUpSize,
-						MaxSize:     successfulNodeGroup.MaxSize(context.Background()),
+						MaxSize:     successfulNodeGroup.MaxSize(gocontext.Background()),
 					},
 				},
 				CreateNodeGroupResults: []nodegroups.CreateNodeGroupResult{

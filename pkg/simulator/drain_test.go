@@ -35,7 +35,6 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/options"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/drain"
-	"sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 
@@ -813,7 +812,7 @@ func TestGetPodsToMove(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.desc, func(t *testing.T) {
-			var registry kubernetes.ListerRegistry
+			var registry kube_util.ListerRegistry
 			if tc.rcs != nil || tc.replicaSets != nil {
 				rcLister, err := kube_util.NewTestReplicationControllerLister(tc.rcs)
 				assert.NoError(t, err)

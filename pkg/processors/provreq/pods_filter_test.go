@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	apiv1 "k8s.io/api/core/v1"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"k8s.io/client-go/tools/record"
@@ -43,8 +42,8 @@ func TestProvisioningRequestPodsFilter(t *testing.T) {
 	pod2 := BuildTestPod("pod-2", 500, 10)
 
 	testCases := map[string]struct {
-		unschedulableCandidates []*apiv1.Pod
-		expectedUnscheduledPods []*apiv1.Pod
+		unschedulableCandidates []*corev1.Pod
+		expectedUnscheduledPods []*corev1.Pod
 	}{
 		"ProvisioningRequest consumer is filtered out": {
 			unschedulableCandidates: []*corev1.Pod{prPod1, pod1},

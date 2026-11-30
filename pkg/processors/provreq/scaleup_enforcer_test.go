@@ -20,7 +20,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	apiv1 "k8s.io/api/core/v1"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"sigs.k8s.io/cluster-autoscaler/pkg/provisioningrequest/pods"
@@ -38,7 +37,7 @@ func TestProvisioningRequestScaleUpEnforcer(t *testing.T) {
 	pod2 := testutils.BuildTestPod("pod-2", 500, 10)
 
 	testCases := map[string]struct {
-		unschedulablePods []*apiv1.Pod
+		unschedulablePods []*corev1.Pod
 		want              bool
 	}{
 		"Any pod with ProvisioningRequest annotation key forces scale up": {

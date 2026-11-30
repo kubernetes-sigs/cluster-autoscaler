@@ -24,7 +24,6 @@ import (
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator"
 
-	"k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
 	_ "k8s.io/component-base/metrics/prometheus/restclient" // for client-go metrics registration
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/errors"
@@ -165,7 +164,7 @@ const (
 )
 
 type caMetrics struct {
-	registry metrics.KubeRegistry
+	registry k8smetrics.KubeRegistry
 
 	clusterSafeToAutoscale *k8smetrics.Gauge
 	nodesCount             *k8smetrics.GaugeVec

@@ -22,7 +22,6 @@ import (
 	"time"
 
 	apiv1 "k8s.io/api/core/v1"
-	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/pods"
@@ -98,7 +97,7 @@ func NewProvisioningRequestPodsFilter(e EventManager) pods.PodListProcessor {
 	return &ProvisioningRequestPodsFilter{e}
 }
 
-func provisioningRequestName(pod *corev1.Pod) (string, bool) {
+func provisioningRequestName(pod *apiv1.Pod) (string, bool) {
 	if pod == nil || pod.Annotations == nil {
 		return "", false
 	}
