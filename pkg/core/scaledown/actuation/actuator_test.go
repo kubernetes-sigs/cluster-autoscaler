@@ -2115,7 +2115,6 @@ func generateDaemonSet() *appsv1.DaemonSet {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "ds",
 			Namespace: "default",
-			SelfLink:  "/apiv1s/apps/v1/namespaces/default/daemonsets/ds",
 		},
 	}
 }

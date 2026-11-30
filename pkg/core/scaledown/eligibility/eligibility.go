@@ -149,8 +149,8 @@ func (c *Checker) unremovableReasonAndNodeUtilization(ctx context.Context, autos
 
 	// If scale down of unready nodes is disabled, skip the node if it is unready
 	if !autoscalingCtx.ScaleDownUnreadyEnabled {
-		ready, _, _ := kube_util.GetReadinessState(node)
-		if !ready {
+		readiness, _ := kube_util.GetNodeReadiness(node)
+		if !readiness.Ready {
 			logger.V(4).Info("Skipping unready node from delete consideration - scale-down of unready nodes is disabled", "node", klog.KObj(node))
 			return simulator.ScaleDownUnreadyDisabled, nil
 		}

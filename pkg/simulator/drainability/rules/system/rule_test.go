@@ -45,7 +45,6 @@ func TestDrainable(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rc",
 				Namespace: "default",
-				SelfLink:  "api/v1/namespaces/default/replicationcontrollers/rc",
 			},
 			Spec: apiv1.ReplicationControllerSpec{
 				Replicas: &replicas,
@@ -67,7 +66,6 @@ func TestDrainable(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rc",
 				Namespace: "kube-system",
-				SelfLink:  "api/v1/namespaces/kube-system/replicationcontrollers/rc",
 			},
 			Spec: apiv1.ReplicationControllerSpec{
 				Replicas: &replicas,

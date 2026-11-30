@@ -42,6 +42,7 @@ func WaitForDelayDeletion(ctx context.Context, node *apiv1.Node, nodeLister kube
 	logger := klog.FromContext(ctx)
 	if timeout != 0 && hasDelayDeletionAnnotation(node) {
 		logger.V(1).Info("Wait for removing annotations on node", "annotationPrefix", DelayDeletionAnnotationPrefix, "node", klog.KObj(node))
+		//nolint:staticcheck // SA1019: PollUntilContextTimeout also stops when ctx is done and skips the last check at the timeout.
 		err := wait.Poll(5*time.Second, timeout, func() (bool, error) {
 			logger.V(5).Info("Waiting for removing annotations on node", "annotationPrefix", DelayDeletionAnnotationPrefix, "node", klog.KObj(node))
 			freshNode, err := nodeLister.Get(node.Name)
@@ -50,10 +51,10 @@ func WaitForDelayDeletion(ctx context.Context, node *apiv1.Node, nodeLister kube
 			}
 			return !hasDelayDeletionAnnotation(freshNode), nil
 		})
-		if err != nil && err != wait.ErrWaitTimeout {
+		if err != nil && !wait.Interrupted(err) {
 			return errors.ToAutoscalerError(errors.ApiCallError, err)
 		}
-		if err == wait.ErrWaitTimeout {
+		if wait.Interrupted(err) {
 			logger.Info("Delay node deletion timed out for node, delay deletion annotation wasn't removed within timeout period, this might slow down scale down.", "node", klog.KObj(node), "timeout", timeout)
 		} else {
 			logger.V(2).Info("Annotation removed from node", "annotationPrefix", DelayDeletionAnnotationPrefix, "node", klog.KObj(node))

@@ -36,7 +36,6 @@ func TestGroupSchedulablePodsForNode(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "rc1",
 			Namespace: "default",
-			SelfLink:  "api/v1/namespaces/default/replicationcontrollers/rc1",
 			UID:       "12345678-1234-1234-1234-123456789012",
 		},
 	}
@@ -45,7 +44,6 @@ func TestGroupSchedulablePodsForNode(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "rc2",
 			Namespace: "default",
-			SelfLink:  "api/v1/namespaces/default/replicationcontrollers/rc2",
 			UID:       "12345678-1234-1234-1234-12345678901a",
 		},
 	}
@@ -54,7 +52,6 @@ func TestGroupSchedulablePodsForNode(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "rc3",
 			Namespace: "default",
-			SelfLink:  "api/v1/namespaces/default/replicationcontrollers/rc3",
 			UID:       "12345678-1234-1234-1234-12345678901e",
 		},
 	}
@@ -63,7 +60,6 @@ func TestGroupSchedulablePodsForNode(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "rc4",
 			Namespace: "default",
-			SelfLink:  "api/v1/namespaces/default/replicationcontrollers/rc4",
 			UID:       "12345678-1234-1234-1234-12345678901f",
 		},
 	}
@@ -147,7 +143,6 @@ func TestEquivalenceGroupSizeLimiting(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "rc",
 			Namespace: "default",
-			SelfLink:  "api/v1/namespaces/default/replicationcontrollers/rc",
 			UID:       "12345678-1234-1234-1234-123456789012",
 		},
 	}
@@ -174,7 +169,6 @@ func TestEquivalenceGroupIgnoresDaemonSets(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "ds",
 			Namespace: "default",
-			SelfLink:  "api/v1/namespaces/default/daemonsets/ds",
 			UID:       "12345678-1234-1234-1234-123456789012",
 		},
 	}

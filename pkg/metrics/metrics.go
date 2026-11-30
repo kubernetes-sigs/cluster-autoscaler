@@ -186,7 +186,7 @@ type caMetrics struct {
 	// Metrics related to autoscaler execution
 	lastActivity            *k8smetrics.GaugeVec
 	functionDuration        *k8smetrics.HistogramVec
-	functionDurationSummary *k8smetrics.SummaryVec
+	functionDurationSummary *k8smetrics.SummaryVec //nolint:staticcheck // SA1019: function_duration_quantile_seconds is exported as a summary.
 	pendingNodeDeletions    *k8smetrics.Gauge
 
 	// Metrics related to autoscaler operations
@@ -360,6 +360,7 @@ func newCaMetrics() *caMetrics {
 			}, []string{"function"},
 		),
 
+		//nolint:staticcheck // SA1019: function_duration_quantile_seconds is exported as a summary.
 		functionDurationSummary: k8smetrics.NewSummaryVec(
 			&k8smetrics.SummaryOpts{
 				Namespace: caNamespace,

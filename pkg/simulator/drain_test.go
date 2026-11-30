@@ -195,7 +195,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rc",
 				Namespace: "default",
-				SelfLink:  "api/v1/namespaces/default/replicationcontrollers/rc",
 			},
 			Spec: apiv1.ReplicationControllerSpec{
 				Replicas: &replicas,
@@ -215,7 +214,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rc",
 				Namespace: "kube-system",
-				SelfLink:  "api/v1/namespaces/kube-system/replicationcontrollers/rc",
 			},
 			Spec: apiv1.ReplicationControllerSpec{
 				Replicas: &replicas,
@@ -238,7 +236,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "ds",
 				Namespace: "default",
-				SelfLink:  "/apiv1s/apps/v1/namespaces/default/daemonsets/ds",
 			},
 		}
 		dsPod = &apiv1.Pod{
@@ -268,7 +265,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "job",
 				Namespace: "default",
-				SelfLink:  "/apiv1s/batch/v1/namespaces/default/jobs/job",
 			},
 		}
 		jobPod = &apiv1.Pod{
@@ -282,7 +278,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "ss",
 				Namespace: "default",
-				SelfLink:  "/apiv1s/apps/v1/namespaces/default/statefulsets/ss",
 			},
 		}
 		ssPod = &apiv1.Pod{
@@ -296,7 +291,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rs",
 				Namespace: "default",
-				SelfLink:  "api/v1/namespaces/default/replicasets/rs",
 			},
 			Spec: appsv1.ReplicaSetSpec{
 				Replicas: &replicas,

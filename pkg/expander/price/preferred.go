@@ -17,7 +17,6 @@ limitations under the License.
 package price
 
 import (
-	"fmt"
 	"math"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -68,8 +67,7 @@ func buildNode(millicpu int64, mem int64) *apiv1.Node {
 	name := "CA-PreferredNode"
 	node := &apiv1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:     name,
-			SelfLink: fmt.Sprintf("/api/v1/nodes/%s", name),
+			Name: name,
 		},
 		Status: apiv1.NodeStatus{
 			Capacity: apiv1.ResourceList{

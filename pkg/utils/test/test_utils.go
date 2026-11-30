@@ -47,7 +47,6 @@ func BuildTestPod(name string, cpu int64, mem int64, options ...func(*apiv1.Pod)
 			UID:         types.UID(name),
 			Namespace:   "default",
 			Name:        name,
-			SelfLink:    fmt.Sprintf("/api/v1/namespaces/default/pods/%s", name),
 			Annotations: map[string]string{},
 		},
 		Spec: apiv1.PodSpec{
@@ -308,7 +307,6 @@ func BuildTestPodWithEphemeralStorage(name string, cpu, mem, ephemeralStorage in
 			UID:         types.UID(name),
 			Namespace:   "default",
 			Name:        name,
-			SelfLink:    fmt.Sprintf("/api/v1/namespaces/default/pods/%s", name),
 			Annotations: map[string]string{},
 		},
 		Spec: apiv1.PodSpec{
@@ -429,9 +427,8 @@ func WithNodeLabels(labels map[string]string) NodeOption {
 func BuildTestNode(name string, millicpuCapacity int64, memCapacity int64, opts ...NodeOption) *apiv1.Node {
 	node := &apiv1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:     name,
-			SelfLink: fmt.Sprintf("/api/v1/nodes/%s", name),
-			Labels:   map[string]string{},
+			Name:   name,
+			Labels: map[string]string{},
 		},
 		Spec: apiv1.NodeSpec{
 			ProviderID: name,

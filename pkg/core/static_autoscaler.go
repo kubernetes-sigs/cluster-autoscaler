@@ -1225,6 +1225,7 @@ func (a *StaticAutoscaler) removeOldUnregisteredNodes(ctx context.Context, allUn
 				"Removed unregistered node %v", node.Name)
 		}
 		metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonOldUnregistered, metrics.NodeDeletionSucceeded)
+		//nolint:staticcheck // SA1019: the deprecated metric is reported until its scheduled removal.
 		metrics.RegisterOldUnregisteredNodesRemoved(len(nodesToDelete))
 		removedAny = true
 	}

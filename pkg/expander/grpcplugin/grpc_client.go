@@ -64,6 +64,7 @@ func createGRPCClient(expanderCert string, expanderUrl string) protos.ExpanderCl
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(gRPCMaxRecvMsgSize)),
 	}
 	klog.V(2).Infof("Dialing: %s with dialopt: %v", expanderUrl, dialOpts)
+	//nolint:staticcheck // SA1019: grpc.NewClient defaults to the "dns" resolver instead of "passthrough" and connects lazily.
 	conn, err := grpc.Dial(expanderUrl, dialOpts...)
 	if err != nil {
 		log.Fatalf("Fail to dial server: %v", err)

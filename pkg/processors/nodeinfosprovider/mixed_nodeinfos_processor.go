@@ -185,8 +185,8 @@ func (p *MixedTemplateNodeInfoProvider) Process(ctx context.Context, autoscaling
 }
 
 func isNodeGoodTemplateCandidate(node *apiv1.Node, now time.Time) bool {
-	ready, lastTransitionTime, _ := kube_util.GetReadinessState(node)
-	stable := lastTransitionTime.Add(stabilizationDelay).Before(now)
+	readiness, _ := kube_util.GetNodeReadiness(node)
+	stable := readiness.LastTransitionTime.Add(stabilizationDelay).Before(now)
 	schedulable := !node.Spec.Unschedulable
 	toBeDeleted := false
 	for _, taint := range node.Spec.Taints {
@@ -195,5 +195,5 @@ func isNodeGoodTemplateCandidate(node *apiv1.Node, now time.Time) bool {
 			break
 		}
 	}
-	return ready && stable && schedulable && !toBeDeleted
+	return readiness.Ready && stable && schedulable && !toBeDeleted
 }

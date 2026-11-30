@@ -39,7 +39,6 @@ func TestDrainable(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rc",
 				Namespace: "default",
-				SelfLink:  "api/v1/namespaces/default/replicationcontrollers/rc",
 			},
 			Spec: apiv1.ReplicationControllerSpec{
 				Replicas: &replicas,
