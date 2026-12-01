@@ -61,8 +61,23 @@ func (p *AnnotationNodeInfoProvider) Process(ctx context.Context, autoscalingCtx
 			if err != nil {
 				continue
 			}
+			var cloned bool
 			for key, val := range template.Node().Annotations {
 				if _, ok := nodeInfo.Node().Annotations[key]; !ok {
+					if !cloned {
+						origNode := nodeInfo.Node()
+						nodeCopy := *origNode
+						anns := make(map[string]string, len(origNode.Annotations)+len(template.Node().Annotations))
+						for k, v := range origNode.Annotations {
+							anns[k] = v
+						}
+						nodeCopy.Annotations = anns
+						nodeInfoCopy := nodeInfo.Snapshot().(*framework.NodeInfo)
+						nodeInfoCopy.SetNode(&nodeCopy)
+						nodeInfo = nodeInfoCopy
+						nodeInfos[ng.Id()] = nodeInfoCopy
+						cloned = true
+					}
 					nodeInfo.Node().Annotations[key] = val
 				}
 			}

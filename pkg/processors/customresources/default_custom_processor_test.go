@@ -198,3 +198,61 @@ func (m *mockCustomResourcesProcessor) GetNodeResourceTargets(ctx context.Contex
 
 func (m *mockCustomResourcesProcessor) CleanUp() {
 }
+
+type stubCustomResourcesProcessor struct {
+	targets []CustomResourceTarget
+	err     errors.AutoscalerError
+}
+
+func (s *stubCustomResourcesProcessor) FilterOutNodesWithUnreadyResources(_ context.Context, _ *ca_context.AutoscalingContext, allNodes, readyNodes []*apiv1.Node, _ *drasnapshot.Snapshot, _ *csisnapshot.Snapshot) ([]*apiv1.Node, []*apiv1.Node) {
+	return allNodes, readyNodes
+}
+
+func (s *stubCustomResourcesProcessor) GetNodeResourceTargets(_ context.Context, _ *ca_context.AutoscalingContext, _ *apiv1.Node, _ cloudprovider.NodeGroup) ([]CustomResourceTarget, errors.AutoscalerError) {
+	return s.targets, s.err
+}
+
+func (s *stubCustomResourcesProcessor) CleanUp() {}
+
+func TestDefaultProcessorSingleDelegateContract(t *testing.T) {
+	node := utils.BuildTestNode("n1", 500, 100)
+
+	t.Run("error with non-nil delegate slice returns nil slice and err", func(t *testing.T) {
+		expectedErr := errors.NewAutoscalerError(errors.CloudProviderError, "boom")
+		p := DefaultCustomResourcesProcessor{
+			customResourcesProcessors: []CustomResourcesProcessor{
+				&stubCustomResourcesProcessor{
+					targets: []CustomResourceTarget{{ResourceType: "gpu", ResourceCount: 1}},
+					err:     expectedErr,
+				},
+			},
+		}
+		targets, err := p.GetNodeResourceTargets(context.Background(), nil, node, nil)
+		assert.Nil(t, targets)
+		assert.Equal(t, expectedErr, err)
+	})
+
+	t.Run("nil delegate slice without error returns non-nil empty slice", func(t *testing.T) {
+		p := DefaultCustomResourcesProcessor{
+			customResourcesProcessors: []CustomResourcesProcessor{
+				&stubCustomResourcesProcessor{targets: nil, err: nil},
+			},
+		}
+		targets, err := p.GetNodeResourceTargets(context.Background(), nil, node, nil)
+		assert.NoError(t, err)
+		assert.NotNil(t, targets)
+		assert.Empty(t, targets)
+	})
+
+	t.Run("non-empty delegate slice without error returns targets", func(t *testing.T) {
+		want := []CustomResourceTarget{{ResourceType: "gpu", ResourceCount: 4}}
+		p := DefaultCustomResourcesProcessor{
+			customResourcesProcessors: []CustomResourcesProcessor{
+				&stubCustomResourcesProcessor{targets: want, err: nil},
+			},
+		}
+		targets, err := p.GetNodeResourceTargets(context.Background(), nil, node, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, want, targets)
+	})
+}

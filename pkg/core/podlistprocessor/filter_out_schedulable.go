@@ -102,9 +102,11 @@ func (p *filterOutSchedulablePodListProcessor) CleanUp() {
 func (p *filterOutSchedulablePodListProcessor) filterOutSchedulableByPacking(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, unschedulableCandidates []*apiv1.Pod, clusterSnapshot clustersnapshot.ClusterSnapshot) ([]*apiv1.Pod, error) {
 	// Sort unschedulable pods by importance
 	logger := klog.FromContext(ctx)
-	sort.Slice(unschedulableCandidates, func(i, j int) bool {
-		return corev1helpers.PodPriority(unschedulableCandidates[i]) > corev1helpers.PodPriority(unschedulableCandidates[j])
-	})
+	if len(unschedulableCandidates) > 1 {
+		sort.Slice(unschedulableCandidates, func(i, j int) bool {
+			return corev1helpers.PodPriority(unschedulableCandidates[i]) > corev1helpers.PodPriority(unschedulableCandidates[j])
+		})
+	}
 
 	var cancel context.CancelFunc
 	//nolint:staticcheck // SA1029: SimulationRequestorName is an exported string constant; giving it a key type would be an API change.
@@ -122,21 +124,37 @@ func (p *filterOutSchedulablePodListProcessor) filterOutSchedulableByPacking(ctx
 		return nil, err
 	}
 
-	scheduledPods := make(map[types.UID]bool)
-	for _, status := range schedulingResult.Statuses {
-		scheduledPods[status.Pod.UID] = true
-	}
-
-	unprocessedPodsMap := make(map[types.UID]bool)
-	for _, pod := range schedulingResult.UnprocessedPods {
-		unprocessedPodsMap[pod.UID] = true
-	}
-
 	// Pods that remain unschedulable
 	var unschedulablePods []*apiv1.Pod
-	for _, pod := range unschedulableCandidates {
-		if !scheduledPods[pod.UID] && !unprocessedPodsMap[pod.UID] {
-			unschedulablePods = append(unschedulablePods, pod)
+	if len(schedulingResult.Statuses) == 0 && len(schedulingResult.UnprocessedPods) == 0 {
+		if len(unschedulableCandidates) > 0 {
+			unschedulablePods = make([]*apiv1.Pod, len(unschedulableCandidates))
+			copy(unschedulablePods, unschedulableCandidates)
+		}
+	} else {
+		var scheduledPods map[types.UID]bool
+		if len(schedulingResult.Statuses) > 0 {
+			scheduledPods = make(map[types.UID]bool, len(schedulingResult.Statuses))
+			for _, status := range schedulingResult.Statuses {
+				scheduledPods[status.Pod.UID] = true
+			}
+		}
+
+		var unprocessedPodsMap map[types.UID]bool
+		if len(schedulingResult.UnprocessedPods) > 0 {
+			unprocessedPodsMap = make(map[types.UID]bool, len(schedulingResult.UnprocessedPods))
+			for _, pod := range schedulingResult.UnprocessedPods {
+				unprocessedPodsMap[pod.UID] = true
+			}
+		}
+
+		if remaining := len(unschedulableCandidates) - len(schedulingResult.Statuses) - len(schedulingResult.UnprocessedPods); remaining > 0 {
+			unschedulablePods = make([]*apiv1.Pod, 0, remaining)
+		}
+		for _, pod := range unschedulableCandidates {
+			if !scheduledPods[pod.UID] && !unprocessedPodsMap[pod.UID] {
+				unschedulablePods = append(unschedulablePods, pod)
+			}
 		}
 	}
 

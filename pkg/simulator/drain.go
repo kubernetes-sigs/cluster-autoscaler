@@ -39,6 +39,8 @@ type PodMoveInfo struct {
 	BlockingPod      *drain.BlockingPod
 }
 
+var emptyPdbTracker pdb.RemainingPdbTracker = pdb.NewBasicRemainingPdbTracker()
+
 // GetPodsToMove returns a list of pods that should be moved elsewhere and a
 // list of DaemonSet pods that should be evicted if the node is drained.
 // Raises error if there is an unreplicated pod.
@@ -52,25 +54,36 @@ func GetPodsToMove(ctx context.Context, nodeInfo *framework.NodeInfo, deleteOpti
 		drainabilityRules = rules.Default(deleteOptions)
 	}
 	if remainingPdbTracker == nil {
-		remainingPdbTracker = pdb.NewBasicRemainingPdbTracker()
+		remainingPdbTracker = emptyPdbTracker
 	}
-	drainCtx := &drainability.DrainContext{
+	drainCtx := drainability.DrainContext{
 		RemainingPdbTracker: remainingPdbTracker,
 		Listers:             listers,
 		Timestamp:           timestamp,
 	}
 
 	podMoveInfo := PodMoveInfo{}
+	rawPods := nodeInfo.GetPods()
 
-	for _, podInfo := range nodeInfo.Pods() {
-		pod := podInfo.Pod
+	for i, rawPodInfo := range rawPods {
+		pod := rawPodInfo.GetPod()
 
-		status := drainabilityRules.Drainable(ctx, drainCtx, pod, nodeInfo)
+		status := drainabilityRules.Drainable(ctx, &drainCtx, pod, nodeInfo)
 		switch status.Outcome {
 		case drainability.UndefinedOutcome, drainability.DrainOk:
 			if pod_util.IsDaemonSetPod(pod) {
+				if podMoveInfo.DaemonSetPods == nil {
+					capHint := len(rawPods) - i
+					if capHint > 4 {
+						capHint = 4
+					}
+					podMoveInfo.DaemonSetPods = make([]*apiv1.Pod, 0, capHint)
+				}
 				podMoveInfo.DaemonSetPods = append(podMoveInfo.DaemonSetPods, pod)
 			} else {
+				if podMoveInfo.Pods == nil {
+					podMoveInfo.Pods = make([]*apiv1.Pod, 0, len(rawPods)-i)
+				}
 				podMoveInfo.Pods = append(podMoveInfo.Pods, pod)
 			}
 		case drainability.WaitForCompletion:
@@ -84,4 +97,27 @@ func GetPodsToMove(ctx context.Context, nodeInfo *framework.NodeInfo, deleteOpti
 		}
 	}
 	return podMoveInfo, nil
+}
+
+// CheckNodeEmpty reports whether the node would be empty for scale-down purposes, i.e. whether
+// GetPodsToMove would succeed while returning no pods to move, and whether it has any pods that
+// must run to completion. It evaluates drainability rules in the same order as GetPodsToMove but
+// stops at the first pod that makes the node non-empty and does not build any pod slices.
+// drainCtx must be non-nil; it is passed to drainability rules unchanged.
+func CheckNodeEmpty(ctx context.Context, nodeInfo *framework.NodeInfo, drainabilityRules rules.Rules, drainCtx *drainability.DrainContext) (isEmpty bool, hasOnCompletionPods bool) {
+	for _, rawPodInfo := range nodeInfo.GetPods() {
+		pod := rawPodInfo.GetPod()
+		status := drainabilityRules.Drainable(ctx, drainCtx, pod, nodeInfo)
+		switch status.Outcome {
+		case drainability.UndefinedOutcome, drainability.DrainOk:
+			if !pod_util.IsDaemonSetPod(pod) {
+				return false, false
+			}
+		case drainability.WaitForCompletion:
+			hasOnCompletionPods = true
+		case drainability.BlockDrain:
+			return false, false
+		}
+	}
+	return true, hasOnCompletionPods
 }

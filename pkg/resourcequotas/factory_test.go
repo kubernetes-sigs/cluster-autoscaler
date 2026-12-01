@@ -27,6 +27,9 @@ import (
 	cptest "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/context"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/customresources"
+	csisnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/csi/snapshot"
+	drasnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources/snapshot"
+	"sigs.k8s.io/cluster-autoscaler/pkg/utils/errors"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/units"
 )
@@ -448,4 +451,106 @@ func TestNewMinQuotasTracker(t *testing.T) {
 			}
 		})
 	}
+}
+
+type failingCustomResourcesProcessor struct {
+	failNode string
+	calls    int
+}
+
+func (f *failingCustomResourcesProcessor) FilterOutNodesWithUnreadyResources(_ gocontext.Context, _ *context.AutoscalingContext, allNodes, readyNodes []*apiv1.Node, _ *drasnapshot.Snapshot, _ *csisnapshot.Snapshot) ([]*apiv1.Node, []*apiv1.Node) {
+	return allNodes, readyNodes
+}
+
+func (f *failingCustomResourcesProcessor) GetNodeResourceTargets(_ gocontext.Context, _ *context.AutoscalingContext, node *apiv1.Node, _ cloudprovider.NodeGroup) ([]customresources.CustomResourceTarget, errors.AutoscalerError) {
+	f.calls++
+	if f.failNode == "" || node.Name == f.failNode {
+		return nil, errors.NewAutoscalerError(errors.CloudProviderError, "crp evaluation failed")
+	}
+	return nil, nil
+}
+
+func (f *failingCustomResourcesProcessor) CleanUp() {}
+
+func TestNewQuotasTrackerEmptyLimitsFailClosed(t *testing.T) {
+	t.Run("fails closed when CRP errors on existing non-excluded node", func(t *testing.T) {
+		cloudProvider := cptest.NewTestCloudProviderBuilder().Build()
+		autoscalingCtx := &context.AutoscalingContext{CloudProvider: cloudProvider}
+		crp := &failingCustomResourcesProcessor{failNode: "n1"}
+		factory := NewTrackerFactory(TrackerOptions{
+			CustomResourcesProcessor: crp,
+			QuotaProvider: NewFakeProvider([]Quota{
+				&FakeQuota{Name: "empty-quota", AppliesToFn: MatchEveryNode, LimitsVal: map[string]int64{}},
+			}),
+		})
+		nodes := []*apiv1.Node{test.BuildTestNode("n1", 1000, 2*units.GiB)}
+		tracker, err := factory.NewMaxQuotasTracker(gocontext.Background(), autoscalingCtx, nodes)
+		if err == nil {
+			t.Fatalf("expected error from NewMaxQuotasTracker when CRP fails on existing node, got tracker=%v", tracker)
+		}
+	})
+
+	t.Run("skips excluded nodes and caches CRP validation per node group", func(t *testing.T) {
+		cloudProvider := cptest.NewTestCloudProviderBuilder().Build()
+		cloudProvider.AddNodeGroup("ng1", 0, 10, 2)
+		cloudProvider.AddNode("ng1", test.BuildTestNode("n1", 1000, 2*units.GiB))
+		cloudProvider.AddNode("ng1", test.BuildTestNode("n2", 1000, 2*units.GiB))
+		autoscalingCtx := &context.AutoscalingContext{CloudProvider: cloudProvider}
+		crp := &failingCustomResourcesProcessor{failNode: "n-excluded"}
+		factory := NewTrackerFactory(TrackerOptions{
+			CustomResourcesProcessor: crp,
+			QuotaProvider:            NewFakeProvider(nil),
+			NodeFilter: nodeExcludeFn(func(node *apiv1.Node) bool {
+				return node.Name == "n-excluded"
+			}),
+		})
+		nodes := []*apiv1.Node{
+			test.BuildTestNode("n1", 1000, 2*units.GiB),
+			test.BuildTestNode("n2", 1000, 2*units.GiB),
+			test.BuildTestNode("n-excluded", 1000, 2*units.GiB),
+		}
+		tracker, err := factory.NewMaxQuotasTracker(gocontext.Background(), autoscalingCtx, nodes)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if crp.calls != 1 {
+			t.Fatalf("expected 1 cached CRP call for ng1, got %d", crp.calls)
+		}
+		ng := cloudProvider.GetNodeGroup("ng1")
+		res, err := tracker.CheckQuota(gocontext.Background(), autoscalingCtx, ng, nodes[0], 3)
+		if err != nil || res.AllowedDelta != 3 {
+			t.Fatalf("expected AllowedDelta=3, got res=%+v, err=%v", res, err)
+		}
+		if crp.calls != 1 {
+			t.Fatalf("expected CheckQuota to reuse cached ng1 validation (1 call total), got %d", crp.calls)
+		}
+	})
+
+	t.Run("totalNodeResources lazily initializes nil cache map on no-limits tracker", func(t *testing.T) {
+		cloudProvider := cptest.NewTestCloudProviderBuilder().Build()
+		cloudProvider.AddNodeGroup("ng1", 0, 10, 1)
+		n1 := test.BuildTestNode("n1", 2000, 4*units.GiB)
+		cloudProvider.AddNode("ng1", n1)
+		autoscalingCtx := &context.AutoscalingContext{CloudProvider: cloudProvider}
+		factory := NewTrackerFactory(TrackerOptions{
+			CustomResourcesProcessor: &fakeCustomResourcesProcessor{},
+			QuotaProvider:            NewFakeProvider(nil),
+		})
+		tracker, err := factory.NewMaxQuotasTracker(gocontext.Background(), autoscalingCtx, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		ng := cloudProvider.GetNodeGroup("ng1")
+		got, err := tracker.nodeCache.totalNodeResources(gocontext.Background(), autoscalingCtx, n1, ng)
+		if err != nil {
+			t.Fatalf("unexpected totalNodeResources error: %v", err)
+		}
+		if got[ResourceNodes] != 1 || got["cpu"] != 2 {
+			t.Fatalf("unexpected cached node resources: %+v", got)
+		}
+		cached, err := tracker.nodeCache.totalNodeResources(gocontext.Background(), autoscalingCtx, n1, ng)
+		if err != nil || cached["cpu"] != 2 {
+			t.Fatalf("expected cached lookup to succeed, got %+v, err=%v", cached, err)
+		}
+	})
 }
