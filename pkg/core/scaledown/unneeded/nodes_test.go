@@ -19,9 +19,11 @@ package unneeded
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -30,6 +32,7 @@ import (
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/status"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/core/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/metrics"
@@ -140,6 +143,18 @@ func TestUpdate(t *testing.T) {
 			wantTimestamps:       map[string]time.Time{"n1": initialTimestamp, "n2": finalTimestamp},
 			wantVersions:         map[string]string{"n1": "v2", "n2": "v2"},
 			wantThresholds:       map[string]time.Duration{"n1": defaultUnneededTime, "n2": defaultUnreadyTime},
+			wantScaleDownReasons: map[string]metrics.NodeScaleDownReason{"n1": metrics.Empty, "n2": metrics.Empty},
+		},
+		{
+			desc: "duplicate_in_same_update",
+			finalNodes: []simulator.NodeToBeRemoved{
+				makeNode("n1", "v1"),
+				makeNode("n2", "v1"),
+				makeNodeWithPods("n1", "v2"),
+			},
+			wantTimestamps:       map[string]time.Time{"n1": finalTimestamp, "n2": finalTimestamp},
+			wantVersions:         map[string]string{"n1": "v1", "n2": "v1"},
+			wantThresholds:       map[string]time.Duration{"n1": defaultUnreadyTime, "n2": defaultUnreadyTime},
 			wantScaleDownReasons: map[string]metrics.NodeScaleDownReason{"n1": metrics.Empty, "n2": metrics.Empty},
 		},
 	}
@@ -614,6 +629,279 @@ func TestNodeLoadFromExistingTaints(t *testing.T) {
 		})
 	}
 
+}
+
+func TestAsListPreservesOrder(t *testing.T) {
+	const nodeCount = 20
+	forward := make([]string, nodeCount)
+	reversed := make([]string, nodeCount)
+	for i := range nodeCount {
+		name := fmt.Sprintf("n-%02d", i)
+		forward[i] = name
+		reversed[nodeCount-1-i] = name
+	}
+
+	testCases := []struct {
+		name    string
+		updates [][]string
+		want    []string
+	}{
+		{
+			name:    "single_update",
+			updates: [][]string{forward},
+			want:    forward,
+		},
+		{
+			name:    "subsequent_update_replaces_order",
+			updates: [][]string{forward, reversed},
+			want:    reversed,
+		},
+		{
+			name:    "duplicate_node_keeps_first_position",
+			updates: [][]string{{"n-00", "n-01", "n-00", "n-02"}},
+			want:    []string{"n-00", "n-01", "n-02"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := testprovider.NewTestCloudProviderBuilder().Build()
+			provider.InsertNodeGroup(testprovider.NewTestNodeGroup("ng1", defaultNodeGroupMaxSize, 0, nodeCount, true, false, "", nil, nil))
+			for _, name := range forward {
+				provider.AddNode("ng1", BuildTestNode(name, defaultNodeCpu, defaultNodeMem))
+			}
+
+			n := NewNodes(&fakeScaleDownTimeGetter{unneededTime: defaultUnneededTime, unreadyTime: defaultUnreadyTime})
+			autoscalingCtx := &ca_context.AutoscalingContext{CloudProvider: provider}
+			ts := time.Now()
+			for i, names := range tc.updates {
+				batch := make([]simulator.NodeToBeRemoved, len(names))
+				for j, name := range names {
+					batch[j] = makeNode(name, fmt.Sprintf("v%d", i))
+				}
+				n.Update(t.Context(), autoscalingCtx, batch, ts.Add(time.Duration(i)*time.Minute))
+			}
+
+			if diff := cmp.Diff(tc.want, unneededNames(n.AsList())); diff != "" {
+				t.Errorf("Nodes.AsList() after updates %v diff (-want +got):\n%s", tc.updates, diff)
+			}
+		})
+	}
+}
+
+func TestDropPreservesOrder(t *testing.T) {
+	const (
+		nodeCount   = 20
+		droppedNode = "n-07"
+	)
+	now := time.Now()
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.InsertNodeGroup(testprovider.NewTestNodeGroup("ng1", defaultNodeGroupMaxSize, 0, nodeCount, true, false, "", nil, nil))
+	batch := make([]simulator.NodeToBeRemoved, nodeCount)
+	allNodes := make([]*apiv1.Node, nodeCount)
+	want := make([]string, 0, nodeCount-1)
+	for i := range nodeCount {
+		name := fmt.Sprintf("n-%02d", i)
+		nn := makeNode(name, "v1")
+		SetNodeReadyState(nn.Node, true, now.Add(-10*time.Minute))
+		provider.AddNode("ng1", nn.Node)
+		batch[i] = nn
+		allNodes[i] = nn.Node
+		if name != droppedNode {
+			want = append(want, name)
+		}
+	}
+
+	n := NewNodes(&fakeScaleDownTimeGetter{unneededTime: 5 * time.Minute, unreadyTime: 5 * time.Minute})
+	autoscalingCtx := &ca_context.AutoscalingContext{CloudProvider: provider}
+	n.Update(t.Context(), autoscalingCtx, batch, now.Add(-10*time.Minute))
+	_ = n.AsList()
+
+	n.Drop(droppedNode)
+	n.Drop("missing-node")
+
+	if n.Contains(droppedNode) {
+		t.Errorf("Nodes.Contains(%q) after Drop(%q) = true, want false", droppedNode, droppedNode)
+	}
+	if diff := cmp.Diff(want, unneededNames(n.AsList())); diff != "" {
+		t.Errorf("Nodes.AsList() after Drop(%q) diff (-want +got):\n%s", droppedNode, diff)
+	}
+
+	factory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{
+		QuotaProvider:            resourcequotas.NewFakeProvider(nil),
+		CustomResourcesProcessor: customresources.NewDefaultCustomResourcesProcessor(false, false),
+	})
+	tracker, err := factory.NewMinQuotasTracker(t.Context(), autoscalingCtx, allNodes)
+	if err != nil {
+		t.Fatalf("NewMinQuotasTracker() failed: %v", err)
+	}
+	gotEmpty, gotNeedDrain, gotUnremovable := n.RemovableAt(t.Context(), autoscalingCtx, nodeprocessors.ScaleDownContext{
+		ActuationStatus: &fakeActuationStatus{},
+		Tracker:         tracker,
+	}, now)
+	if diff := cmp.Diff(want, removableNames(gotEmpty)); diff != "" {
+		t.Errorf("Nodes.RemovableAt() after Drop(%q) empty diff (-want +got):\n%s", droppedNode, diff)
+	}
+	if got := removableNames(gotNeedDrain); len(got) != 0 {
+		t.Errorf("Nodes.RemovableAt() after Drop(%q) needDrain = %v, want empty", droppedNode, got)
+	}
+	if got := unremovableNames(gotUnremovable); len(got) != 0 {
+		t.Errorf("Nodes.RemovableAt() after Drop(%q) unremovable = %v, want empty", droppedNode, got)
+	}
+}
+
+func TestClearEmptiesList(t *testing.T) {
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.InsertNodeGroup(testprovider.NewTestNodeGroup("ng1", defaultNodeGroupMaxSize, 0, 2, true, false, "", nil, nil))
+	nn := makeNode("n-00", "v1")
+	provider.AddNode("ng1", nn.Node)
+
+	n := NewNodes(&fakeScaleDownTimeGetter{unneededTime: defaultUnneededTime, unreadyTime: defaultUnreadyTime})
+	n.Update(t.Context(), &ca_context.AutoscalingContext{CloudProvider: provider}, []simulator.NodeToBeRemoved{nn}, time.Now())
+	_ = n.AsList()
+
+	n.Clear(t.Context())
+
+	if got := len(n.AsList()); got != 0 {
+		t.Errorf("len(Nodes.AsList()) after Clear() = %d, want 0", got)
+	}
+	if n.Contains("n-00") {
+		t.Errorf("Nodes.Contains(%q) after Clear() = true, want false", "n-00")
+	}
+}
+
+func TestRemovableAtPreservesOrder(t *testing.T) {
+	const nodesPerBucket = 15
+	emptyNames := make([]string, nodesPerBucket)
+	drainNames := make([]string, nodesPerBucket)
+	for i := range nodesPerBucket {
+		emptyNames[i] = fmt.Sprintf("empty-%02d", i)
+		drainNames[i] = fmt.Sprintf("drain-%02d", i)
+	}
+
+	testCases := []struct {
+		name            string
+		allowedRemovals int
+		wantEmpty       []string
+		wantNeedDrain   []string
+		wantUnremovable []string
+	}{
+		{
+			name:            "all_removable",
+			allowedRemovals: 2 * nodesPerBucket,
+			wantEmpty:       emptyNames,
+			wantNeedDrain:   drainNames,
+			wantUnremovable: nil,
+		},
+		{
+			name:            "min_size_keeps_earlier_drain_nodes",
+			allowedRemovals: nodesPerBucket + 5,
+			wantEmpty:       emptyNames,
+			wantNeedDrain:   drainNames[:5],
+			wantUnremovable: drainNames[5:],
+		},
+		{
+			name:            "min_size_keeps_earlier_empty_nodes",
+			allowedRemovals: 10,
+			wantEmpty:       emptyNames[:10],
+			wantNeedDrain:   nil,
+			wantUnremovable: slices.Concat(emptyNames[10:], drainNames),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			provider := testprovider.NewTestCloudProviderBuilder().Build()
+			minSize := 2*nodesPerBucket - tc.allowedRemovals
+			provider.InsertNodeGroup(testprovider.NewTestNodeGroup("ng", defaultNodeGroupMaxSize, minSize, 2*nodesPerBucket, true, false, "", nil, nil))
+
+			// Interleave empty and drain candidates to verify each bucket keeps
+			// its Update order.
+			candidates := make([]simulator.NodeToBeRemoved, 0, 2*nodesPerBucket)
+			allNodes := make([]*apiv1.Node, 0, 2*nodesPerBucket)
+			addNode := func(name string, pods []*apiv1.Pod) {
+				node := BuildTestNode(name, defaultNodeCpu, defaultNodeMem)
+				SetNodeReadyState(node, true, now.Add(-10*time.Minute))
+				provider.AddNode("ng", node)
+				allNodes = append(allNodes, node)
+				candidates = append(candidates, simulator.NodeToBeRemoved{
+					Node:             node,
+					PodsToReschedule: pods,
+				})
+			}
+			for i := range nodesPerBucket {
+				addNode(emptyNames[i], nil)
+				addNode(drainNames[i], []*apiv1.Pod{BuildTestPod(fmt.Sprintf("pod-%02d", i), 1, 1)})
+			}
+
+			autoscalingCtx := ca_context.AutoscalingContext{
+				CloudProvider: provider,
+				AutoscalingOptions: config.AutoscalingOptions{
+					ScaleDownSimulationTimeout: testScaleDownTimeout,
+				},
+			}
+			n := NewNodes(&fakeScaleDownTimeGetter{unneededTime: 5 * time.Minute, unreadyTime: 5 * time.Minute})
+			n.Update(t.Context(), &autoscalingCtx, candidates, now.Add(-10*time.Minute))
+
+			factory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{
+				QuotaProvider:            resourcequotas.NewFakeProvider(nil),
+				CustomResourcesProcessor: customresources.NewDefaultCustomResourcesProcessor(false, false),
+			})
+			tracker, err := factory.NewMinQuotasTracker(t.Context(), &autoscalingCtx, allNodes)
+			if err != nil {
+				t.Fatalf("NewMinQuotasTracker() failed: %v", err)
+			}
+
+			gotEmpty, gotNeedDrain, gotUnremovable := n.RemovableAt(t.Context(), &autoscalingCtx, nodeprocessors.ScaleDownContext{
+				ActuationStatus: &fakeActuationStatus{},
+				Tracker:         tracker,
+			}, now)
+
+			if diff := cmp.Diff(tc.wantEmpty, removableNames(gotEmpty)); diff != "" {
+				t.Errorf("Nodes.RemovableAt() (allowedRemovals=%d) empty diff (-want +got):\n%s", tc.allowedRemovals, diff)
+			}
+			if diff := cmp.Diff(tc.wantNeedDrain, removableNames(gotNeedDrain)); diff != "" {
+				t.Errorf("Nodes.RemovableAt() (allowedRemovals=%d) needDrain diff (-want +got):\n%s", tc.allowedRemovals, diff)
+			}
+			if diff := cmp.Diff(tc.wantUnremovable, unremovableNames(gotUnremovable)); diff != "" {
+				t.Errorf("Nodes.RemovableAt() (allowedRemovals=%d) unremovable diff (-want +got):\n%s", tc.allowedRemovals, diff)
+			}
+		})
+	}
+}
+
+func unneededNames(nodes []*scaledown.UnneededNode) []string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	names := make([]string, len(nodes))
+	for i, n := range nodes {
+		names[i] = n.Node.Name
+	}
+	return names
+}
+
+func removableNames(nodes []simulator.NodeToBeRemoved) []string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	names := make([]string, len(nodes))
+	for i, n := range nodes {
+		names[i] = n.Node.Name
+	}
+	return names
+}
+
+func unremovableNames(nodes []simulator.UnremovableNode) []string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	names := make([]string, len(nodes))
+	for i, n := range nodes {
+		names[i] = n.Node.Name
+	}
+	return names
 }
 
 type fakeActuationStatus struct {
