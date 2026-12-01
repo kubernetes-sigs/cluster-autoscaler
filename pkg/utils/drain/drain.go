@@ -101,7 +101,13 @@ func (e BlockingPodReason) String() string {
 
 // ControllerRef returns the OwnerReference to pod's controller.
 func ControllerRef(pod *apiv1.Pod) *metav1.OwnerReference {
-	return metav1.GetControllerOf(pod)
+	refs := pod.OwnerReferences
+	for i := range refs {
+		if refs[i].Controller != nil && *refs[i].Controller {
+			return &refs[i]
+		}
+	}
+	return nil
 }
 
 // IsPodTerminal checks whether the pod is in a terminal state.
@@ -121,25 +127,39 @@ func IsPodTerminal(pod *apiv1.Pod) bool {
 // HasBlockingLocalStorage returns true if pod has any local storage
 // without pod annotation `<SafeToEvictLocalVolumeKey>: <volume-name-1>,<volume-name-2>...`
 func HasBlockingLocalStorage(pod *apiv1.Pod) bool {
-	isNonBlocking := getNonBlockingVolumes(pod)
-	for _, volume := range pod.Spec.Volumes {
-		if isLocalVolume(&volume) && !isNonBlocking[volume.Name] {
+	if len(pod.Spec.Volumes) == 0 {
+		return false
+	}
+	var annotationVal string
+	annotationChecked := false
+	for i := range pod.Spec.Volumes {
+		if !isLocalVolume(&pod.Spec.Volumes[i]) {
+			continue
+		}
+		if !annotationChecked {
+			if len(pod.Annotations) > 0 {
+				annotationVal = pod.Annotations[SafeToEvictLocalVolumesKey]
+			}
+			annotationChecked = true
+		}
+		if annotationVal == "" || !commaListContains(annotationVal, pod.Spec.Volumes[i].Name) {
 			return true
 		}
 	}
 	return false
 }
 
-func getNonBlockingVolumes(pod *apiv1.Pod) map[string]bool {
-	isNonBlocking := map[string]bool{}
-	annotationVal := pod.GetAnnotations()[SafeToEvictLocalVolumesKey]
-	if annotationVal != "" {
-		vols := strings.Split(annotationVal, ",")
-		for _, v := range vols {
-			isNonBlocking[v] = true
+func commaListContains(list, target string) bool {
+	for {
+		idx := strings.IndexByte(list, ',')
+		if idx < 0 {
+			return list == target
 		}
+		if list[:idx] == target {
+			return true
+		}
+		list = list[idx+1:]
 	}
-	return isNonBlocking
 }
 
 func isLocalVolume(volume *apiv1.Volume) bool {
@@ -148,19 +168,19 @@ func isLocalVolume(volume *apiv1.Volume) bool {
 
 // HasSafeToEvictAnnotation checks if pod has PodSafeToEvictKey annotation.
 func HasSafeToEvictAnnotation(pod *apiv1.Pod) bool {
-	return pod.GetAnnotations()[PodSafeToEvictKey] == "true"
+	return len(pod.Annotations) > 0 && pod.Annotations[PodSafeToEvictKey] == "true"
 }
 
 // HasSafeToEvictOnCompletionAnnotation checks if pod has PodSafeToEvictKey
 // annotation set to "on-completion".
 func HasSafeToEvictOnCompletionAnnotation(pod *apiv1.Pod) bool {
-	return pod.GetAnnotations()[PodSafeToEvictKey] == PodSafeToEvictOnCompletionValue
+	return len(pod.Annotations) > 0 && pod.Annotations[PodSafeToEvictKey] == PodSafeToEvictOnCompletionValue
 }
 
 // HasNotSafeToEvictAnnotation checks if pod has PodSafeToEvictKey annotation
 // set to false.
 func HasNotSafeToEvictAnnotation(pod *apiv1.Pod) bool {
-	return pod.GetAnnotations()[PodSafeToEvictKey] == "false"
+	return len(pod.Annotations) > 0 && pod.Annotations[PodSafeToEvictKey] == "false"
 }
 
 // IsPodLongTerminating checks if a pod has been terminating for a long time (pod's terminationGracePeriod + an additional const buffer)
@@ -170,10 +190,9 @@ func IsPodLongTerminating(pod *apiv1.Pod, currentTime time.Time) bool {
 		return false
 	}
 
-	gracePeriod := pod.Spec.TerminationGracePeriodSeconds
-	if gracePeriod == nil {
-		defaultGracePeriod := int64(apiv1.DefaultTerminationGracePeriodSeconds)
-		gracePeriod = &defaultGracePeriod
+	gracePeriod := int64(apiv1.DefaultTerminationGracePeriodSeconds)
+	if pod.Spec.TerminationGracePeriodSeconds != nil {
+		gracePeriod = *pod.Spec.TerminationGracePeriodSeconds
 	}
-	return pod.DeletionTimestamp.Time.Add(time.Duration(*gracePeriod) * time.Second).Add(PodLongTerminatingExtraThreshold).Before(currentTime)
+	return pod.DeletionTimestamp.Time.Add(time.Duration(gracePeriod) * time.Second).Add(PodLongTerminatingExtraThreshold).Before(currentTime)
 }
