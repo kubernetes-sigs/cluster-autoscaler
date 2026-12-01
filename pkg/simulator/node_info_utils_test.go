@@ -924,3 +924,234 @@ func TestPodsExpectedOnFreshNodeReturnsIndependentPods(t *testing.T) {
 	assert.Equal(t, originalTolerationKey, podsB[0].Spec.Tolerations[0].Key)
 	assert.Equal(t, originalTolerationKey, compiled[0].TemplatePod().Spec.Tolerations[0].Key)
 }
+
+func TestSanitizedNodeInfoWithArenaReuseAndDRAFallback(t *testing.T) {
+	baseNode := BuildTestNode("tpl-node", 2000, 4096)
+	baseNode.Labels = map[string]string{
+		apiv1.LabelHostname:           "tpl-node",
+		"topology.kubernetes.io/zone": "zone-a",
+	}
+	baseNode.Spec.Taints = []apiv1.Taint{
+		{Key: "dedicated", Value: "gpu", Effect: apiv1.TaintEffectNoSchedule},
+	}
+	baseNode.Status.DeclaredFeatures = []string{"RestartAllContainersOnContainerExits"}
+	dsPod := buildDSPod(ds1, baseNode.Name)
+	template := framework.NewNodeInfo(baseNode, nil, framework.NewPodInfo(dsPod, nil))
+
+	var arena SanitizeArena
+	// Cycle 1: allocate 24 nodes (>16 slot chunkSize, growing into 2 chunks) and verify isolation & DS PodInfo reuse.
+	if !arena.TryAcquire() {
+		t.Fatalf("TryAcquire #1 failed")
+	}
+	if arena.TryAcquire() {
+		t.Fatalf("concurrent TryAcquire should fail while acquired")
+	}
+	seenNames := map[string]bool{}
+	seenUIDs := map[types.UID]bool{}
+	for i := range 24 {
+		suffix := fmt.Sprintf("e-%d", i)
+		ni, err := SanitizedNodeInfoWithArena(context.Background(), template, suffix, &arena)
+		if err != nil {
+			t.Fatalf("SanitizedNodeInfoWithArena(%s) error: %v", suffix, err)
+		}
+		wantName := "tpl-node-" + suffix
+		if ni.Node().Name != wantName {
+			t.Fatalf("got node name %q, want %q", ni.Node().Name, wantName)
+		}
+		if ni.Node().Labels[apiv1.LabelHostname] != wantName {
+			t.Fatalf("got hostname label %q, want %q", ni.Node().Labels[apiv1.LabelHostname], wantName)
+		}
+		if seenNames[wantName] || seenUIDs[ni.Node().UID] {
+			t.Fatalf("duplicate name/UID for %s", wantName)
+		}
+		seenNames[wantName] = true
+		seenUIDs[ni.Node().UID] = true
+		if len(ni.Pods()) != 1 || ni.Pods()[0] != template.Pods()[0] {
+			t.Fatalf("expected non-DRA arena path to reuse template DS PodInfo directly")
+		}
+		if len(ni.Node().Spec.Taints) != 1 || &ni.Node().Spec.Taints[0] == &baseNode.Spec.Taints[0] {
+			t.Fatalf("expected cloned taints slice")
+		}
+	}
+	arena.Release()
+	if len(arena.slotChunks) > sanitizeArenaMaxRetainChunks {
+		t.Fatalf("Release retained %d slotChunks, want <= %d", len(arena.slotChunks), sanitizeArenaMaxRetainChunks)
+	}
+	if arena.slotChunks[0][0].node.Name != "" || len(arena.slotChunks[0][0].labels) != 0 {
+		t.Fatalf("Release did not clear retained slot state")
+	}
+
+	// Cycle 2: reuse preserved bound slots and verify fresh names/UIDs and DRA template fallback.
+	if !arena.TryAcquire() {
+		t.Fatalf("TryAcquire #2 failed")
+	}
+	niReused, err := SanitizedNodeInfoWithArena(context.Background(), template, "e-reuse", &arena)
+	if err != nil {
+		t.Fatalf("SanitizedNodeInfoWithArena reuse error: %v", err)
+	}
+	if niReused.Node().Name != "tpl-node-e-reuse" || seenUIDs[niReused.Node().UID] {
+		t.Fatalf("reused slot produced stale name=%q or duplicate UID=%q", niReused.Node().Name, niReused.Node().UID)
+	}
+
+	// DRA template must still sanitize pods and LocalResourceSlices without sharing DS PodInfo pointers.
+	nodeName := baseNode.Name
+	draPod := buildDSPod(ds2, nodeName)
+	draPod.Spec.ResourceClaims = []apiv1.PodResourceClaim{{Name: "claim-ref"}}
+	draTemplate := framework.NewNodeInfo(baseNode, []*resourceapi.ResourceSlice{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "slice-1"},
+			Spec:       resourceapi.ResourceSliceSpec{NodeName: &nodeName, Driver: "drv", Pool: resourceapi.ResourcePool{Name: nodeName}},
+		},
+	}, framework.NewPodInfo(draPod, nil))
+	draSanitized, err := SanitizedNodeInfoWithArena(context.Background(), draTemplate, "e-dra", &arena)
+	if err != nil {
+		t.Fatalf("SanitizedNodeInfoWithArena DRA error: %v", err)
+	}
+	if len(draSanitized.Pods()) != 1 || draSanitized.Pods()[0] == draTemplate.Pods()[0] {
+		t.Fatalf("DRA template must sanitize DS PodInfo instead of sharing template pointer")
+	}
+	if len(draSanitized.LocalResourceSlices) != 1 || draSanitized.LocalResourceSlices[0] == draTemplate.LocalResourceSlices[0] {
+		t.Fatalf("DRA template must sanitize LocalResourceSlices")
+	}
+	arena.Release()
+	if arena.podChunks != nil || arena.podInfoChunks != nil {
+		t.Fatalf("Release must not retain DRA fallback pod/podInfo chunks")
+	}
+}
+
+func TestSanitizedNodeInfosBatchIsolationAndFormatting(t *testing.T) {
+	baseNode := BuildTestNode("tpl-batch", 4000, 8192)
+	baseNode.Labels = map[string]string{
+		apiv1.LabelHostname:           "tpl-batch",
+		"topology.kubernetes.io/zone": "zone-a",
+	}
+	baseNode.Spec.Taints = []apiv1.Taint{
+		{Key: "dedicated", Value: "batch", Effect: apiv1.TaintEffectNoSchedule},
+	}
+	dsPod := buildDSPod(ds1, baseNode.Name)
+	template := framework.NewNodeInfo(baseNode, nil, framework.NewPodInfo(dsPod, nil))
+	template.SetCSINode(&storagev1.CSINode{
+		ObjectMeta: metav1.ObjectMeta{Name: baseNode.Name, UID: types.UID("csi-tpl")},
+	})
+
+	anns := map[string]string{"upcoming": "true"}
+
+	// count == 0 returns empty non-nil slice.
+	empty, err := SanitizedNodeInfosBatch(context.Background(), template, 0, "upcoming-%d", anns)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("count=0 got (%v, %v), want non-nil empty slice", empty, err)
+	}
+
+	// count == 1 uses single path and applies annotations.
+	one, err := SanitizedNodeInfosBatch(context.Background(), template, 1, "%d-salvo-0", anns)
+	if err != nil || len(one) != 1 || one[0].Node().Name != "tpl-batch-0-salvo-0" || one[0].Node().Annotations["upcoming"] != "true" {
+		t.Fatalf("count=1 unexpected result: len=%d err=%v", len(one), err)
+	}
+
+	// count == 6 with fast suffix format and slab isolation check.
+	batch, err := SanitizedNodeInfosBatch(context.Background(), template, 6, "upcoming-%d", anns)
+	if err != nil {
+		t.Fatalf("SanitizedNodeInfosBatch error: %v", err)
+	}
+	if len(batch) != 6 {
+		t.Fatalf("got %d nodes, want 6", len(batch))
+	}
+	seenUIDs := map[types.UID]bool{}
+	for i, ni := range batch {
+		wantName := fmt.Sprintf("tpl-batch-upcoming-%d", i)
+		if ni.Node().Name != wantName {
+			t.Fatalf("node[%d].Name = %q, want %q", i, ni.Node().Name, wantName)
+		}
+		if ni.Node().Labels[apiv1.LabelHostname] != wantName {
+			t.Fatalf("node[%d] hostname label = %q, want %q", i, ni.Node().Labels[apiv1.LabelHostname], wantName)
+		}
+		if ni.Node().Annotations["upcoming"] != "true" {
+			t.Fatalf("node[%d] missing upcoming annotation", i)
+		}
+		if seenUIDs[ni.Node().UID] {
+			t.Fatalf("duplicate node UID %q", ni.Node().UID)
+		}
+		seenUIDs[ni.Node().UID] = true
+		if ni.CSINode == nil || ni.CSINode.Name != wantName {
+			t.Fatalf("node[%d] CSINode not sanitized: %v", i, ni.CSINode)
+		}
+		if len(ni.Pods()) != 1 || ni.Pods()[0].Spec.NodeName != wantName {
+			t.Fatalf("node[%d] DS pod not sanitized properly", i)
+		}
+	}
+
+	// Verify 3-index slice slab isolation: mutating/appending taints and pods on node[0]
+	// must NEVER overwrite node[1]'s taints or pods.
+	batch[0].Node().Spec.Taints = append(batch[0].Node().Spec.Taints, apiv1.Taint{Key: "extra", Effect: apiv1.TaintEffectNoSchedule})
+	for k := range 6 {
+		batch[0].AddPod(framework.NewPodInfo(BuildTestPod(fmt.Sprintf("extra-%d", k), 100, 128), nil))
+	}
+	if len(batch[1].Node().Spec.Taints) != 1 || batch[1].Node().Spec.Taints[0].Key != "dedicated" {
+		t.Fatalf("slab taint overflow into node[1]: %v", batch[1].Node().Spec.Taints)
+	}
+	if len(batch[1].Pods()) != 1 || !strings.HasSuffix(batch[1].Pods()[0].Name, "-upcoming-1") {
+		t.Fatalf("slab pod overflow into node[1]: %v", batch[1].Pods())
+	}
+
+	// Verify non-%d format falls back to fmt.Sprintf cleanly.
+	padded, err := SanitizedNodeInfosBatch(context.Background(), template, 2, "pad-%03d", nil)
+	if err != nil || len(padded) != 2 || padded[0].Node().Name != "tpl-batch-pad-000" || padded[1].Node().Name != "tpl-batch-pad-001" {
+		t.Fatalf("padded batch unexpected: err=%v names=%v", err, padded)
+	}
+}
+
+func TestSanitizedNodeInfosBatchChunkingAndWaveTrim(t *testing.T) {
+	baseNode := BuildTestNode("chunk-tpl", 4000, 8192)
+	baseNode.Labels = map[string]string{apiv1.LabelHostname: "chunk-tpl"}
+	baseNode.Spec.Taints = []apiv1.Taint{{Key: "pool", Value: "batch", Effect: apiv1.TaintEffectNoSchedule}}
+	template := framework.NewNodeInfo(baseNode, nil,
+		framework.NewPodInfo(buildDSPod(ds1, baseNode.Name), nil),
+		framework.NewPodInfo(buildDSPod(ds2, baseNode.Name), nil))
+
+	anns := map[string]string{"upcoming": "true"}
+	batch, err := SanitizedNodeInfosBatch(context.Background(), template, 41, "upcoming-%d", anns)
+	if err != nil || len(batch) != 41 {
+		t.Fatalf("SanitizedNodeInfosBatch(41) got len=%d err=%v", len(batch), err)
+	}
+	seenUIDs := map[types.UID]bool{}
+	for i, ni := range batch {
+		wantName := fmt.Sprintf("chunk-tpl-upcoming-%d", i)
+		if ni == nil || ni.Node().Name != wantName || ni.Node().Labels[apiv1.LabelHostname] != wantName {
+			t.Fatalf("batch[%d] name/hostname mismatch", i)
+		}
+		if ni.Node().Annotations["upcoming"] != "true" {
+			t.Fatalf("batch[%d] missing upcoming annotation", i)
+		}
+		if seenUIDs[ni.Node().UID] {
+			t.Fatalf("duplicate UID in batch[%d]", i)
+		}
+		seenUIDs[ni.Node().UID] = true
+		for k := range 6 {
+			ni.AddPod(framework.NewPodInfo(BuildTestPod(fmt.Sprintf("extra-%d-%d", i, k), 100, 128), nil))
+		}
+	}
+	for i, ni := range batch {
+		if len(ni.Pods()) != 8 || ni.Pods()[0].Spec.NodeName != fmt.Sprintf("chunk-tpl-upcoming-%d", i) {
+			t.Fatalf("batch[%d] clobbered across chunk boundary (pods=%d)", i, len(ni.Pods()))
+		}
+	}
+
+	var arena SanitizeArena
+	arena.BeginWave()
+	if !arena.TryAcquire() {
+		t.Fatalf("TryAcquire during wave failed")
+	}
+	for i := range 40 {
+		if _, err := SanitizedNodeInfoWithArena(context.Background(), template, fmt.Sprintf("w-%d", i), &arena); err != nil {
+			t.Fatalf("SanitizedNodeInfoWithArena error: %v", err)
+		}
+	}
+	arena.Release()
+	if len(arena.slotChunks) != 3 {
+		t.Fatalf("during wave expected 3 retained slotChunks, got %d", len(arena.slotChunks))
+	}
+	arena.EndWave()
+	if arena.slotChunks != nil {
+		t.Fatalf("EndWave must trim slotChunks to nil (0 B idle live), got len=%d", len(arena.slotChunks))
+	}
+}
