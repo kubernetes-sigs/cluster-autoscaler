@@ -24,10 +24,41 @@ linters:
     - errcheck
     - govet
     - ineffassign
+    - revive
     - staticcheck
     - unused
+  settings:
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: error-return
+        - name: errorf
+        - name: exported
+          arguments:
+            - disableStutteringCheck
+        - name: indent-error-flow
+        - name: package-comments
+        - name: package-naming
+          arguments:
+            - skipTopLevelCheck: true
+              skipDefaultBadNameCheck: true
+              skipCollisionWithCommonStd: true
+        - name: receiver-naming
+        - name: time-naming
+        - name: var-naming
   exclusions:
     generated: lax
+    rules:
+      - linters:
+          - revive
+        text: "package-comments: should have a package comment"
+      - linters:
+          - revive
+        text: "var-naming: [a-z ]+ \\S+ should be \\S+$"
+      - linters:
+          - revive
+        text: "var-naming: don't use ALL_CAPS in Go names"
 
 formatters:
   enable:
