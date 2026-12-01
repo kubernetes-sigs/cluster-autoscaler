@@ -17,8 +17,6 @@ limitations under the License.
 package scheduling
 
 import (
-	"fmt"
-
 	apiv1 "k8s.io/api/core/v1"
 )
 
@@ -30,7 +28,7 @@ func HintKeyFromPod(pod *apiv1.Pod) HintKey {
 	if pod.UID != "" {
 		return HintKey(pod.UID)
 	}
-	return HintKey(fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
+	return HintKey(pod.Namespace + "/" + pod.Name)
 }
 
 // Hints can be used for tracking past scheduling decisions. It is
@@ -43,10 +41,17 @@ type Hints struct {
 
 // NewHints returns a new Hints object.
 func NewHints() *Hints {
-	return &Hints{
-		current: make(map[HintKey]string),
-		old:     make(map[HintKey]string),
-	}
+	return &Hints{}
+}
+
+// Len returns the total number of entries across current and old hint generations.
+func (h *Hints) Len() int {
+	return len(h.current) + len(h.old)
+}
+
+// HasAny reports whether there are any current or old scheduling hints stored.
+func (h *Hints) HasAny() bool {
+	return len(h.current) > 0 || len(h.old) > 0
 }
 
 // Get retrieves a hinted node name for a given key.
@@ -60,13 +65,28 @@ func (h *Hints) Get(hk HintKey) (string, bool) {
 
 // Set updates a hinted node name for a given key.
 func (h *Hints) Set(hk HintKey, nodeName string) {
+	if h.current == nil {
+		if len(h.old) > 0 {
+			h.current = make(map[HintKey]string, len(h.old))
+		} else {
+			h.current = make(map[HintKey]string)
+		}
+	}
 	h.current[hk] = nodeName
 }
 
 // DropOld cleans up old keys. All keys are considered old if they were added
 // before the previous call to DropOld().
 func (h *Hints) DropOld() {
-	oldHintsCount := len(h.old)
+	if len(h.current) == 0 {
+		h.old = nil
+		h.current = nil
+		return
+	}
+	reused := h.old
 	h.old = h.current
-	h.current = make(map[HintKey]string, oldHintsCount)
+	if reused != nil {
+		clear(reused)
+	}
+	h.current = reused
 }

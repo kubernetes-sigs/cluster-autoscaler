@@ -846,3 +846,174 @@ func TestDeltaSnapshotStoreSpreadsGroupedNodes(t *testing.T) {
 	assert.Greater(t, committedInFirstHalf, nodesPerGroup/2, "committed nodes should be spread over the root list")
 	assertDeltaInternalsConsistent(t, "after commit", delta)
 }
+
+func TestDeltaSnapshotStoreOwnedClonePoolingLifecycle(t *testing.T) {
+	ctx := context.Background()
+	delta := NewDeltaSnapshotStore()
+	n1 := buildTestNodeInfo("n1")
+	n2 := buildTestNodeInfo("n2")
+	assert.NoError(t, delta.StoreNodeInfo(n1))
+	assert.NoError(t, delta.StoreNodeInfo(n2))
+
+	p1 := framework.NewPodInfo(test.BuildTestPod("p1", 100, 1024), nil)
+	p2 := framework.NewPodInfo(test.BuildTestPod("p2", 100, 1024), nil)
+
+	// 1. Modify node in fork -> Revert returns owned bundle to snapshotPool.
+	delta.Fork()
+	assert.NoError(t, delta.StorePodInfo(p1, "n1"))
+	assert.Len(t, delta.data.ownedClones, 1)
+	delta.Revert()
+	assert.Len(t, delta.snapshotPool, 1)
+	assert.Empty(t, n1.GetPods(), "root node must remain untouched after Revert")
+
+	// 2. Modify node then RemoveNodeInfo in fork: caller holding GetNodeInfo prior to
+	// RemoveNodeInfo (e.g. PredicateSnapshot.RemoveNodeInfo) must still observe valid
+	// NodeInfo/Pods until Revert recycles the retired bundle.
+	delta.Fork()
+	assert.NoError(t, delta.StorePodInfo(p1, "n1"))
+	beforeRemove, err := delta.NodeInfos().Get("n1")
+	assert.NoError(t, err)
+	assert.NoError(t, delta.RemoveNodeInfo(ctx, "n1"))
+	assert.NotNil(t, beforeRemove.Node())
+	assert.Len(t, beforeRemove.GetPods(), 1)
+	assert.Empty(t, delta.data.ownedClones)
+	assert.Len(t, delta.data.retiredClones, 1)
+	delta.Revert()
+	assert.Len(t, delta.snapshotPool, 1)
+
+	// 3. Caller-owned ghost node re-added after delete must NEVER be pooled or reset on Revert.
+	delta.Fork()
+	assert.NoError(t, delta.RemoveNodeInfo(ctx, "n1"))
+	ghost := buildTestNodeInfo("n1")
+	assert.NoError(t, delta.StoreNodeInfo(ghost))
+	assert.Empty(t, delta.data.ownedClones)
+	delta.Revert()
+	assert.NotNil(t, ghost.Node(), "caller-owned ghost NodeInfo must not be reset on Revert")
+
+	// 4. Depth-2 -> depth-1 Commit transfers ownership and recycles overwritten depth-1 clone;
+	// depth-1 -> root Commit drops ownership so root retains a live NodeInfo.
+	delta.Fork() // depth 1
+	assert.NoError(t, delta.StorePodInfo(p1, "n2"))
+	assert.Len(t, delta.data.ownedClones, 1)
+	delta.Fork() // depth 2
+	assert.NoError(t, delta.StorePodInfo(p2, "n2"))
+	assert.Len(t, delta.data.ownedClones, 1)
+	assert.NoError(t, delta.Commit()) // depth 2 -> depth 1
+	assert.Len(t, delta.data.ownedClones, 1)
+	assert.GreaterOrEqual(t, len(delta.snapshotPool), 1, "overwritten depth-1 clone should recycle to snapshotPool")
+
+	assert.NoError(t, delta.Commit()) // depth 1 -> root
+	committedN2, err := delta.NodeInfos().Get("n2")
+	assert.NoError(t, err)
+	assert.Len(t, committedN2.GetPods(), 2)
+	assert.Empty(t, delta.data.ownedClones)
+
+	// 5. TrimPools empties all pooled scratch memory without corrupting root state.
+	delta.TrimPools()
+	assert.Nil(t, delta.snapshotPool)
+	assert.Nil(t, delta.modifiedNodeMapPool)
+	assert.Nil(t, delta.ownedClonesMapPool)
+	assert.Nil(t, delta.deletedNodesMapPool)
+	assert.Nil(t, delta.nodeInfoListPool)
+	assert.Nil(t, delta.compactedIndexPool)
+	committedN2AfterTrim, err := delta.NodeInfos().Get("n2")
+	assert.NoError(t, err)
+	assert.Len(t, committedN2AfterTrim.GetPods(), 2)
+}
+
+func TestDeltaSnapshotStoreReplaceNodeInfoBulkStoreAndReusePools(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. StoreNodeInfos bulk load matches StoreNodeInfo invariants and rejects duplicates.
+	bulk := newDeltaSnapshotStore(appendInOrder)
+	nodes := []*framework.NodeInfo{
+		buildTestNodeInfo("n0"),
+		buildTestNodeInfo("n1"),
+		buildTestNodeInfo("n2"),
+		buildTestNodeInfo("n3"),
+	}
+	nodes[1].AddPod(framework.NewPodInfo(test.BuildTestPod("aff-pod", 100, 128, test.WithPodAffinity(affinityLabels, hostnameTopologyKey)), nil))
+	assert.NoError(t, bulk.StoreNodeInfos(nodes))
+	assertDeltaInternalsConsistent(t, "after bulk StoreNodeInfos", bulk)
+	affList, err := bulk.NodeInfos().HavePodsWithAffinityList()
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"n1"}, extractNodeNames(affList))
+
+	// Duplicate node in bulk load falls back cleanly and returns an error.
+	dupStore := NewDeltaSnapshotStore()
+	assert.Error(t, dupStore.StoreNodeInfos([]*framework.NodeInfo{buildTestNodeInfo("dup"), buildTestNodeInfo("dup")}))
+
+	// 2. ReplaceNodeInfo on root, base node in fork, modified node in fork, added node in fork, and absent node.
+	assert.ErrorIs(t, bulk.ReplaceNodeInfo(buildTestNodeInfo("missing")), clustersnapshot.ErrNodeNotFound)
+
+	rootReplacement := buildTestNodeInfo("n0")
+	assert.NoError(t, bulk.ReplaceNodeInfo(rootReplacement))
+	gotN0, err := bulk.NodeInfos().Get("n0")
+	assert.NoError(t, err)
+	assert.Same(t, rootReplacement, gotN0)
+
+	bulk.Fork()
+	listBefore, err := bulk.NodeInfos().List()
+	assert.NoError(t, err)
+	orderBefore := nodeNamesInOrder(listBefore)
+
+	// Replace base node n1 (which had an affinity pod) with a pod-less ghost in fork:
+	// must NOT create deletion tombstones or compactedNodeIndex, must preserve position, and must clear affinity cache.
+	ghostN1 := buildTestNodeInfo("n1")
+	assert.NoError(t, bulk.ReplaceNodeInfo(ghostN1))
+	assert.Empty(t, bulk.data.deletedNodeInfos)
+	assert.Nil(t, bulk.data.compactedNodeIndex)
+	listAfterGhost, err := bulk.NodeInfos().List()
+	assert.NoError(t, err)
+	assert.Equal(t, orderBefore, nodeNamesInOrder(listAfterGhost))
+	gotN1, err := bulk.NodeInfos().Get("n1")
+	assert.NoError(t, err)
+	assert.Same(t, ghostN1, gotN1)
+	affAfterGhost, err := bulk.NodeInfos().HavePodsWithAffinityList()
+	assert.NoError(t, err)
+	assert.Empty(t, affAfterGhost)
+	assertDeltaInternalsConsistent(t, "after ReplaceNodeInfo base node in fork", bulk)
+
+	// Modify n2 via StorePodInfo (owned clone), then replace it with caller-owned replacement:
+	// the previously owned clone must be retired (still readable until Revert) and not reset prematurely.
+	assert.NoError(t, bulk.StorePodInfo(framework.NewPodInfo(test.BuildTestPod("p-n2", 100, 128), nil), "n2"))
+	ownedBeforeReplace, err := bulk.NodeInfos().Get("n2")
+	assert.NoError(t, err)
+	callerN2 := buildTestNodeInfo("n2")
+	assert.NoError(t, bulk.ReplaceNodeInfo(callerN2))
+	assert.NotNil(t, ownedBeforeReplace.Node(), "retired clone must remain readable until Revert")
+	assert.Len(t, bulk.data.retiredClones, 1)
+
+	// Replace a node added in the same fork.
+	addedN4 := buildTestNodeInfo("n4")
+	assert.NoError(t, bulk.StoreNodeInfo(addedN4))
+	replacedN4 := buildTestNodeInfo("n4")
+	assert.NoError(t, bulk.ReplaceNodeInfo(replacedN4))
+	gotN4, err := bulk.NodeInfos().Get("n4")
+	assert.NoError(t, err)
+	assert.Same(t, replacedN4, gotN4)
+	assertDeltaInternalsConsistent(t, "after ReplaceNodeInfo added node in fork", bulk)
+
+	// Revert restores n1 with its affinity pod and retires owned clone back to snapshotPool.
+	bulk.Revert()
+	affRestored, err := bulk.NodeInfos().HavePodsWithAffinityList()
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"n1"}, extractNodeNames(affRestored))
+	assert.NotEmpty(t, bulk.snapshotPool)
+
+	// 3. TrimPoolsForReuse keeps bounded warm pools; Clear recycles root containers; TrimPools drops everything.
+	bulk.TrimPoolsForReuse()
+	assert.NotEmpty(t, bulk.snapshotPool, "TrimPoolsForReuse should keep bounded warm snapshotPool")
+
+	bulk.Clear()
+	assert.NotNil(t, bulk.data.addedNodeIndex, "Clear should retain root addedNodeIndex map for next SetClusterState")
+	assert.Empty(t, bulk.data.addedNodeInfos)
+	assert.NoError(t, bulk.StoreNodeInfo(buildTestNodeInfo("after-clear")))
+	gotAfterClear, err := bulk.NodeInfos().Get("after-clear")
+	assert.NoError(t, err)
+	assert.Equal(t, "after-clear", gotAfterClear.Node().Name)
+	assert.NoError(t, bulk.RemoveNodeInfo(ctx, "after-clear"))
+
+	bulk.TrimPools()
+	assert.Nil(t, bulk.snapshotPool)
+}
