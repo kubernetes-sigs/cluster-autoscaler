@@ -27,12 +27,18 @@ type snapshotDeviceClassResolver struct {
 	deviceClassMap map[v1.ResourceName]*resourceapi.DeviceClass
 }
 
-var _ schedulerinterface.DeviceClassResolver = &snapshotDeviceClassResolver{}
+var (
+	_                        schedulerinterface.DeviceClassResolver = &snapshotDeviceClassResolver{}
+	emptyDeviceClassResolver schedulerinterface.DeviceClassResolver = snapshotDeviceClassResolver{}
+)
 
 // newSnapshotDeviceClassResolver implements DeviceClassResolver for a snapshot
 func newSnapshotDeviceClassResolver(snapshot *Snapshot) schedulerinterface.DeviceClassResolver {
-	deviceClassMap := make(map[v1.ResourceName]*resourceapi.DeviceClass)
-	for _, class := range snapshot.listDeviceClasses() {
+	if snapshot == nil || snapshot.deviceClasses == nil || snapshot.deviceClasses.Len() == 0 {
+		return emptyDeviceClassResolver
+	}
+	deviceClassMap := make(map[v1.ResourceName]*resourceapi.DeviceClass, snapshot.deviceClasses.Len()*2)
+	for class := range snapshot.deviceClasses.Values() {
 		if class != nil {
 			deviceClassMap[v1.ResourceName(resourceapi.ResourceDeviceClassPrefix+class.Name)] = class
 			extendedResourceName := class.Spec.ExtendedResourceName
@@ -40,6 +46,9 @@ func newSnapshotDeviceClassResolver(snapshot *Snapshot) schedulerinterface.Devic
 				deviceClassMap[v1.ResourceName(*extendedResourceName)] = class
 			}
 		}
+	}
+	if len(deviceClassMap) == 0 {
+		return emptyDeviceClassResolver
 	}
 	return snapshotDeviceClassResolver{deviceClassMap: deviceClassMap}
 }

@@ -125,19 +125,23 @@ func SanitizedPodResourceClaims(newOwner, oldOwner *v1.Pod, claims []*resourceap
 // SanitizedResourceClaimRefs returns a duplicate of the provided pod, with nameSuffix appended to all pod-owned ResourceClaim names
 // referenced in the Pod object. Names of ResourceClaims not owned by the pod are not changed.
 func SanitizedResourceClaimRefs(pod *v1.Pod, nameSuffix string) *v1.Pod {
-	podCopy := pod.DeepCopy()
+	podCopy := *pod
 
-	var sanitizedClaimStatuses []v1.PodResourceClaimStatus
-	for _, claimStatus := range podCopy.Status.ResourceClaimStatuses {
-		if claimStatus.ResourceClaimName != nil {
-			newClaimName := fmt.Sprintf("%s-%s", *claimStatus.ResourceClaimName, nameSuffix)
-			claimStatus.ResourceClaimName = &newClaimName
+	if len(pod.Status.ResourceClaimStatuses) > 0 {
+		sanitizedClaimStatuses := make([]v1.PodResourceClaimStatus, len(pod.Status.ResourceClaimStatuses))
+		for i, claimStatus := range pod.Status.ResourceClaimStatuses {
+			if claimStatus.ResourceClaimName != nil {
+				newClaimName := fmt.Sprintf("%s-%s", *claimStatus.ResourceClaimName, nameSuffix)
+				claimStatus.ResourceClaimName = &newClaimName
+			}
+			sanitizedClaimStatuses[i] = claimStatus
 		}
-		sanitizedClaimStatuses = append(sanitizedClaimStatuses, claimStatus)
+		podCopy.Status.ResourceClaimStatuses = sanitizedClaimStatuses
+	} else {
+		podCopy.Status.ResourceClaimStatuses = nil
 	}
-	podCopy.Status.ResourceClaimStatuses = sanitizedClaimStatuses
 
-	return podCopy
+	return &podCopy
 }
 
 func nodeSelectorSingleNode(selector *v1.NodeSelector) string {
