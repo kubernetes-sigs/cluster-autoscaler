@@ -2224,3 +2224,103 @@ func TestSummarizeTaintErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestStartDeletionAbortsDrainOnMalformedPDBSelector(t *testing.T) {
+	node := BuildTestNode("drain-node-0", 2000, 4096)
+	SetNodeReadyState(node, true, time.Time{})
+	criticalPod := BuildTestPod("critical-pod", 500, 512)
+	criticalPod.Namespace = "default"
+	criticalPod.Spec.NodeName = node.Name
+	criticalPod.Labels = map[string]string{"app": "critical"}
+
+	evictedPods := make(chan string, 4)
+	deletedNodes := make(chan string, 4)
+	fakeClient := fake.NewSimpleClientset(node, criticalPod)
+	fakeClient.PrependReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "eviction" {
+			evict := action.(core.CreateAction).GetObject().(*policyv1beta1.Eviction)
+			evictedPods <- evict.Name
+			return true, nil, nil
+		}
+		return false, nil, nil
+	})
+
+	provider := testprovider.NewTestCloudProviderBuilder().WithOnScaleDown(func(nodeGroupId string, nodeName string) error {
+		deletedNodes <- nodeName
+		return nil
+	}).Build()
+	ng := testprovider.NewTestNodeGroup("test-ng", 0, 10, 1, true, false, "n1-standard-2", nil, nil)
+	provider.InsertNodeGroup(ng)
+	ng.SetCloudProvider(provider)
+	provider.AddNode(ng.Id(), node)
+
+	blockingPdb := &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Name: "critical-pdb", Namespace: "default"},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "critical"}},
+		},
+		Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+	}
+	malformedPdb := &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Name: "broken-pdb", Namespace: "other-ns"},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"INVALID_UPPER/key": "val"}},
+		},
+		Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+	}
+
+	opts := config.AutoscalingOptions{
+		MaxScaleDownParallelism:    5,
+		MaxDrainParallelism:        5,
+		MaxConcurrentNodesTainting: 5,
+		MaxPodEvictionTime:         time.Second,
+	}
+	podLister := kube_util.NewTestPodLister([]*apiv1.Pod{criticalPod})
+	pdbLister := kube_util.NewTestPodDisruptionBudgetLister([]*policyv1.PodDisruptionBudget{blockingPdb, malformedPdb})
+	registry := kube_util.NewListerRegistry(nil, nil, podLister, pdbLister, nil, nil, nil, nil, nil)
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(opts, fakeClient, registry, provider, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Couldn't set up autoscaling context: %v", err)
+	}
+	scaleStateNotifier := nodegroupchange.NewNodeGroupChangeObserversList()
+	_ = clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(scaleStateNotifier))
+	ndt := deletiontracker.NewNodeDeletionTracker(0)
+	ndb := NewNodeDeletionBatcher(&autoscalingCtx, scaleStateNotifier, ndt, 10*time.Millisecond)
+	evictor := Evictor{EvictionRetryTime: 0, PodEvictionHeadroom: DefaultPodEvictionHeadroom, shutdownGracePeriodByPodPriority: SingleRuleDrainConfig(autoscalingCtx.MaxGracefulTerminationSec)}
+	actuator := Actuator{
+		autoscalingCtx:           &autoscalingCtx,
+		nodeDeletionTracker:      ndt,
+		nodeDeletionScheduler:    NewGroupDeletionScheduler(&autoscalingCtx, ndt, ndb, evictor),
+		budgetProcessor:          budgets.NewScaleDownBudgetProcessor(&autoscalingCtx),
+		scaledownDelayCalculator: newNodeDelayAfterTaintCalculator(0, false),
+	}
+
+	res, _, sdErr := actuator.StartDeletion(context.Background(), nil, []*apiv1.Node{node})
+	if sdErr != nil {
+		t.Fatalf("unexpected StartDeletion error: %v", sdErr)
+	}
+	if res != status.ScaleDownNodeDeleteStarted {
+		t.Fatalf("expected ScaleDownNodeDeleteStarted, got %v", res)
+	}
+	if err := waitForDeletionResultsCount(ndt, 1, 5*time.Second, 10*time.Millisecond); err != nil {
+		t.Fatalf("timed out waiting for deletion result: %v", err)
+	}
+	results, _ := ndt.DeletionResults()
+	gotRes, ok := results[node.Name]
+	if !ok {
+		t.Fatalf("missing deletion result for %s", node.Name)
+	}
+	if gotRes.ResultType != status.NodeDeleteErrorInternal || gotRes.Err == nil {
+		t.Fatalf("expected NodeDeleteErrorInternal due to malformed PDB selector, got %+v", gotRes)
+	}
+	select {
+	case podName := <-evictedPods:
+		t.Fatalf("expected zero pod evictions when PDB parsing fails, but evicted %q", podName)
+	default:
+	}
+	select {
+	case nodeName := <-deletedNodes:
+		t.Fatalf("expected zero node deletions when PDB parsing fails, but deleted %q", nodeName)
+	default:
+	}
+}
