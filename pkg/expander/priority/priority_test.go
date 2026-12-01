@@ -40,7 +40,7 @@ const (
 		"priority configuration in cluster-autoscaler-priority-expander configmap is empty; please provide " +
 		"valid configuration. Ignoring update."
 	configWarnEmptyMsg = "priority configuration in cluster-autoscaler-priority-expander configmap is empty; please provide valid configuration"
-	configWarnParseMsg = "Can't parse YAML with priorities in the configmap"
+	configWarnParseMsg = "can't parse YAML with priorities in the configmap"
 )
 
 var (

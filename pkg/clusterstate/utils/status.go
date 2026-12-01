@@ -106,7 +106,7 @@ func NewStatusMapRecorder(kubeClient kube_client.Interface, namespace string, re
 	if active {
 		mapObj, err = WriteStatusConfigMap(context.TODO(), kubeClient, namespace, *EmptyClusterAutoscalerStatus(), nil, statusConfigMapName, time.Now())
 		if err != nil {
-			return nil, errors.New("Failed to init status ConfigMap")
+			return nil, errors.New("failed to init status ConfigMap")
 		}
 	}
 	return &LogEventRecorder{

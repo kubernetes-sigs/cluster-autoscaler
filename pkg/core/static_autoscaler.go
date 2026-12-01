@@ -1046,7 +1046,7 @@ func (a *StaticAutoscaler) addUpcomingNodesToClusterSnapshot(
 		}
 		for i, upcomingNodeInfo := range upcomingNodeInfos {
 			if err := a.ClusterSnapshot.AddNodeInfo(upcomingNodeInfo); err != nil {
-				return nil, fmt.Errorf("Failed to add upcoming %d/%d node %q from node group %q to cluster snapshot: %w", i+1, len(upcomingNodeInfos), upcomingNodeInfo.Node().Name, nodeGroupName, err)
+				return nil, fmt.Errorf("failed to add upcoming %d/%d node %q from node group %q to cluster snapshot: %w", i+1, len(upcomingNodeInfos), upcomingNodeInfo.Node().Name, nodeGroupName, err)
 			}
 			newNodes = append(newNodes, upcomingNodeInfo.Node())
 		}
@@ -1073,18 +1073,18 @@ func (a *StaticAutoscaler) addLatestScaleUpResultsToClusterSnapshot(ctx context.
 	for _, suInfo := range scaleUpStatus.ScaleUpInfos {
 		nodesToInject := suInfo.NewSize - suInfo.CurrentSize
 		if nodesToInject <= 0 {
-			return nil, fmt.Errorf("Scale up salvo %d contains scale up info for node group %q with non-positive number of nodes to inject: %d. Current size: %d, new size: %d", idx, suInfo.Group.Id(), nodesToInject, suInfo.CurrentSize, suInfo.NewSize)
+			return nil, fmt.Errorf("scale up salvo %d contains scale up info for node group %q with non-positive number of nodes to inject: %d. Current size: %d, new size: %d", idx, suInfo.Group.Id(), nodesToInject, suInfo.CurrentSize, suInfo.NewSize)
 		}
 
 		if _, ok := templateNodeInfos[suInfo.Group.Id()]; !ok {
-			return nil, fmt.Errorf("Failed to find template node info for node group %q", suInfo.Group.Id())
+			return nil, fmt.Errorf("failed to find template node info for node group %q", suInfo.Group.Id())
 		}
 		upcomingCounts[suInfo.Group.Id()] += nodesToInject
 	}
 
 	newNodes, err := a.addUpcomingNodesToClusterSnapshot(ctx, upcomingCounts, templateNodeInfos, "%d-"+salvoSuffix)
 	if err != nil {
-		return nil, fmt.Errorf("Failed to get upcoming node infos for salvo %d: %v", idx, err)
+		return nil, fmt.Errorf("failed to get upcoming node infos for salvo %d: %v", idx, err)
 	}
 
 	for _, pod := range handledPods {
@@ -1098,7 +1098,7 @@ func (a *StaticAutoscaler) addLatestScaleUpResultsToClusterSnapshot(ctx context.
 			for _, suInfo := range scaleUpStatus.ScaleUpInfos {
 				nodeGroupIds = append(nodeGroupIds, suInfo.Group.Id())
 			}
-			return nil, fmt.Errorf("Failed cluster snapshot update: couldn't schedule triggering pod %s on any of the nodes from scaled up node group(s) %v: %v", pod.Name, nodeGroupIds, err)
+			return nil, fmt.Errorf("failed cluster snapshot update: couldn't schedule triggering pod %s on any of the nodes from scaled up node group(s) %v: %v", pod.Name, nodeGroupIds, err)
 		}
 		logger.V(5).Info("Updated cluster snapshot: scheduled pod on node", "pod", klog.KObj(pod), "nodeName", nodeName)
 	}
@@ -1317,14 +1317,14 @@ func (a *StaticAutoscaler) deleteCreatedNodesWithErrors(ctx context.Context) {
 func overrideNodesToDeleteForZeroOrMax(ctx context.Context, defaults config.NodeGroupAutoscalingOptions, nodeGroup cloudprovider.NodeGroup, nodesToDelete []*apiv1.Node) ([]*apiv1.Node, error) {
 	opts, err := nodeGroup.GetOptions(ctx, defaults)
 	if err != nil && err != cloudprovider.ErrNotImplemented {
-		return []*apiv1.Node{}, fmt.Errorf("Failed to get node group options for %s: %s", nodeGroup.Id(), err)
+		return []*apiv1.Node{}, fmt.Errorf("failed to get node group options for %s: %s", nodeGroup.Id(), err)
 	}
 	// If a scale-up of "ZeroOrMaxNodeScaling" node group failed, the cleanup
 	// node deletion for a "ZeroOrMaxNodeScaling" node group is atomic and should delete all nodes or none.
 	if opts != nil && opts.ZeroOrMaxNodeScaling {
 		instances, err := nodeGroup.Nodes(ctx)
 		if err != nil {
-			return []*apiv1.Node{}, fmt.Errorf("Failed to fill in nodes to delete from group %s based on ZeroOrMaxNodeScaling option: %s", nodeGroup.Id(), err)
+			return []*apiv1.Node{}, fmt.Errorf("failed to fill in nodes to delete from group %s based on ZeroOrMaxNodeScaling option: %s", nodeGroup.Id(), err)
 		}
 
 		// Remove all nodes in case when either:

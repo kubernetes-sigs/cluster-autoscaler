@@ -275,7 +275,7 @@ func (e *BinpackingNodeEstimator) tryToScheduleOnNewNodes(
 
 			// Add new node
 			if err := e.addNewNodeToSnapshot(ctx, estimationState, nodeTemplate); err != nil {
-				return false, fmt.Errorf("Error while adding new node for template to ClusterSnapshot; %w", err)
+				return false, fmt.Errorf("error while adding new node for template to ClusterSnapshot; %w", err)
 			}
 
 			// And try to schedule pod to it.
@@ -316,7 +316,7 @@ func (e *BinpackingNodeEstimator) tryFastPath(
 		}
 		// Add test node to snapshot.
 		if err := e.addNewNodeToSnapshot(ctx, estimationState, nodeTemplate); err != nil {
-			return false, fmt.Errorf("Error while adding new node for template to ClusterSnapshot; %w", err)
+			return false, fmt.Errorf("error while adding new node for template to ClusterSnapshot; %w", err)
 		}
 	}
 
