@@ -23,4 +23,4 @@ DIR=$(dirname $0)
 git ls-files --full-name \
     | grep -v -e vendor \
     | grep -v -e tools/golangci-lint.mod -e tools/golangci-lint.sum \
-    | xargs misspell -error -o stderr
+    | xargs go tool -modfile=tools/go.mod misspell -error -o stderr
