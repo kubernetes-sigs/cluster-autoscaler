@@ -55,8 +55,18 @@ func (r *Rule) Drainable(drainCtx *drainability.DrainContext, pod *apiv1.Pod, _ 
 	return drainability.NewUndefinedStatus()
 }
 
+type matchingPdbChecker interface {
+	HasMatchingPdb(pod *apiv1.Pod) bool
+}
+
 func isBlockingSystemPod(drainCtx *drainability.DrainContext, pod *apiv1.Pod) bool {
-	return pod.Namespace == KubeSystemNamespace && len(drainCtx.RemainingPdbTracker.MatchingPdbs(pod)) == 0
+	if pod.Namespace != KubeSystemNamespace {
+		return false
+	}
+	if checker, ok := drainCtx.RemainingPdbTracker.(matchingPdbChecker); ok {
+		return !checker.HasMatchingPdb(pod)
+	}
+	return len(drainCtx.RemainingPdbTracker.MatchingPdbs(pod)) == 0
 }
 
 func (r *Rule) isBspPassedDisruptionTimeout(pod *apiv1.Pod, drainTime time.Time) bool {

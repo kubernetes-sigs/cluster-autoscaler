@@ -87,7 +87,6 @@ type Rules []Rule
 // Drainable determines whether a given pod is drainable according to the
 // specified set of rules.
 func (rs Rules) Drainable(ctx context.Context, drainCtx *drainability.DrainContext, pod *apiv1.Pod, nodeInfo *framework.NodeInfo) drainability.Status {
-	logger := klog.FromContext(ctx)
 	if drainCtx == nil {
 		drainCtx = &drainability.DrainContext{}
 	}
@@ -98,16 +97,48 @@ func (rs Rules) Drainable(ctx context.Context, drainCtx *drainability.DrainConte
 	var candidates []overrideCandidate
 
 	for _, r := range rs {
-		status := r.Drainable(drainCtx, pod, nodeInfo)
+		var status drainability.Status
+		switch rule := r.(type) {
+		case *mirror.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *longterminating.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *replicacount.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *daemonset.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *safetoevict.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *terminal.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *oncompletion.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *replicated.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *system.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *notsafetoevict.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *localstorage.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		case *pdbrule.Rule:
+			status = rule.Drainable(drainCtx, pod, nodeInfo)
+		default:
+			status = r.Drainable(drainCtx, pod, nodeInfo)
+		}
 		if len(status.Overrides) > 0 {
 			candidates = append(candidates, overrideCandidate{r.Name(), status})
 			continue
 		}
-		for _, candidate := range candidates {
-			for _, override := range candidate.status.Overrides {
-				if status.Outcome == override {
-					logger.V(5).Info("Overriding pod drainability rule", "pod", klog.KObj(pod), "overriddenRule", r.Name(), "overridingRule", candidate.name, "outcome", candidate.status.Outcome)
-					return candidate.status
+		if len(candidates) > 0 {
+			for _, candidate := range candidates {
+				for _, override := range candidate.status.Overrides {
+					if status.Outcome == override {
+						if klog.V(5).Enabled() {
+							klog.FromContext(ctx).V(5).Info("Overriding pod drainability rule", "pod", klog.KObj(pod), "overriddenRule", r.Name(), "overridingRule", candidate.name, "outcome", candidate.status.Outcome)
+						}
+						return candidate.status
+					}
 				}
 			}
 		}

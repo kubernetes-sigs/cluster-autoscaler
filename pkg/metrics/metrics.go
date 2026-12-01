@@ -698,9 +698,10 @@ func (m *caMetrics) UpdateDurationFromStart(ctx context.Context, label FunctionL
 
 // UpdateDuration records the duration of the step identified by the label
 func (m *caMetrics) UpdateDuration(ctx context.Context, label FunctionLabel, duration time.Duration) {
-	logger := klog.FromContext(ctx)
 	if duration > LogLongDurationThreshold {
-		logger.V(4).Info("Function completed", "functionLabel", label, "duration", duration)
+		if logger := klog.FromContext(ctx); logger.V(4).Enabled() {
+			logger.V(4).Info("Function completed", "functionLabel", label, "duration", duration)
+		}
 	}
 	m.functionDuration.WithLabelValues(string(label)).Observe(duration.Seconds())
 	m.functionDurationSummary.WithLabelValues(string(label)).Observe(duration.Seconds())
@@ -794,10 +795,7 @@ func (m *caMetrics) UpdateNodeGroupTargetSize(targetSizes map[string]int) {
 // SetNodeTemplateResourcesMismatch records the number of resource mismatches between
 // predicted and real nodes in DRA-enabled node groups.
 func (m *caMetrics) SetNodeTemplateResourcesMismatch(driver string, mismatchType ResourceMismatchType, value uint32) {
-	m.nodeTemplateResourcesMismatch.With(map[string]string{
-		"driver":        driver,
-		"mismatch_type": string(mismatchType),
-	}).Set(float64(value))
+	m.nodeTemplateResourcesMismatch.WithLabelValues(driver, string(mismatchType)).Set(float64(value))
 }
 
 // UpdateNodeGroupHealthStatus records if node group is healthy to autoscaling
@@ -832,11 +830,7 @@ func (m *caMetrics) RegisterError(err errors.AutoscalerError) {
 
 // RegisterScaleUp records number of nodes added by scale up
 func (m *caMetrics) RegisterScaleUp(nodesCount int, gpuResourceName, gpuType, draDrivers string) {
-	m.scaleUpCount.With(map[string]string{
-		"gpu_resource_name": gpuResourceName,
-		"gpu_name":          gpuType,
-		"dra_drivers":       draDrivers,
-	}).Add(float64(nodesCount))
+	m.scaleUpCount.WithLabelValues(gpuResourceName, gpuType, draDrivers).Add(float64(nodesCount))
 
 	if gpuType != gpu.MetricsNoGPU {
 		m.gpuScaleUpCount.WithLabelValues(gpuResourceName, gpuType).Add(float64(nodesCount))
@@ -845,12 +839,7 @@ func (m *caMetrics) RegisterScaleUp(nodesCount int, gpuResourceName, gpuType, dr
 
 // RegisterFailedScaleUp records a failed scale-up operation
 func (m *caMetrics) RegisterFailedScaleUp(reason FailedScaleUpReason, gpuResourceName, gpuType, draDrivers string) {
-	m.failedScaleUpCount.With(map[string]string{
-		"reason":            string(reason),
-		"gpu_resource_name": gpuResourceName,
-		"gpu_name":          gpuType,
-		"dra_drivers":       draDrivers,
-	}).Inc()
+	m.failedScaleUpCount.WithLabelValues(string(reason), gpuResourceName, gpuType, draDrivers).Inc()
 
 	if gpuType != gpu.MetricsNoGPU {
 		m.failedGPUScaleUpCount.WithLabelValues(string(reason), gpuResourceName, gpuType).Inc()
@@ -864,12 +853,7 @@ func (m *caMetrics) RegisterFailedNodeCreations(reason FailedScaleUpReason, node
 
 // RegisterScaleDown records number of nodes removed by scale down
 func (m *caMetrics) RegisterScaleDown(nodesCount int, gpuResourceName, gpuType string, reason NodeScaleDownReason, draDrivers string) {
-	m.scaleDownCount.With(map[string]string{
-		"reason":            string(reason),
-		"gpu_resource_name": gpuResourceName,
-		"gpu_name":          gpuType,
-		"dra_drivers":       draDrivers,
-	}).Add(float64(nodesCount))
+	m.scaleDownCount.WithLabelValues(string(reason), gpuResourceName, gpuType, draDrivers).Add(float64(nodesCount))
 
 	if gpuType != gpu.MetricsNoGPU {
 		m.gpuScaleDownCount.WithLabelValues(string(reason), gpuResourceName, gpuType).Add(float64(nodesCount))
