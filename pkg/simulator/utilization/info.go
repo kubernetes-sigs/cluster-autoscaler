@@ -19,6 +19,7 @@ package utilization
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -91,11 +92,7 @@ func Calculate(ctx context.Context, nodeInfo *framework.NodeInfo, skipDaemonSetP
 		return Info{DynamicResourceUtil: highestUtil, Utilization: highestUtil, ResourceName: resourceName}, nil
 	}
 
-	cpu, err := CalculateUtilizationOfResource(nodeInfo, apiv1.ResourceCPU, skipDaemonSetPods, skipMirrorPods, currentTime)
-	if err != nil {
-		return Info{}, err
-	}
-	mem, err := CalculateUtilizationOfResource(nodeInfo, apiv1.ResourceMemory, skipDaemonSetPods, skipMirrorPods, currentTime)
+	cpu, mem, err := calculateCPUAndMemoryUtilization(nodeInfo, skipDaemonSetPods, skipMirrorPods, currentTime)
 	if err != nil {
 		return Info{}, err
 	}
@@ -113,44 +110,122 @@ func Calculate(ctx context.Context, nodeInfo *framework.NodeInfo, skipDaemonSetP
 	return utilization, nil
 }
 
+func calculateCPUAndMemoryUtilization(nodeInfo *framework.NodeInfo, skipDaemonSetPods, skipMirrorPods bool, currentTime time.Time) (float64, float64, error) {
+	node := nodeInfo.Node()
+	cpuAllocatable, found := node.Status.Allocatable[apiv1.ResourceCPU]
+	if !found {
+		return 0, 0, fmt.Errorf("failed to get %v from %s", apiv1.ResourceCPU, node.Name)
+	}
+	cpuAllocMilli := cpuAllocatable.MilliValue()
+	if cpuAllocMilli == 0 {
+		return 0, 0, fmt.Errorf("%v is 0 at %s", apiv1.ResourceCPU, node.Name)
+	}
+
+	memAllocatable, found := node.Status.Allocatable[apiv1.ResourceMemory]
+	if !found {
+		return 0, 0, fmt.Errorf("failed to get %v from %s", apiv1.ResourceMemory, node.Name)
+	}
+	memAllocMilli := memAllocatable.MilliValue()
+	if memAllocMilli == 0 {
+		return 0, 0, fmt.Errorf("%v is 0 at %s", apiv1.ResourceMemory, node.Name)
+	}
+
+	var cpuPodsMilli, cpuDSAndMirrorMilli int64
+	var memPodsBytes, memDSAndMirrorBytes int64
+	var cpuPodsRequest, cpuDSAndMirror resource.Quantity
+	var memPodsRequest, memDSAndMirror resource.Quantity
+	hasFallback := false
+
+	memAllocBytes := memAllocatable.Value()
+	canUseFastMem := memAllocBytes > 0 && memAllocBytes <= math.MaxInt64/1000 && memAllocBytes*1000 == memAllocMilli
+	for _, podInfo := range nodeInfo.GetPods() {
+		pod := podInfo.GetPod()
+
+		// factor daemonset and mirror pods out of the utilization calculations
+		isDSOrMirror := (skipDaemonSetPods && podutils.IsDaemonSetPod(pod)) ||
+			(skipMirrorPods && podutils.IsMirrorPod(pod))
+
+		// ignore non-DS/mirror Pods that should be terminated
+		if !isDSOrMirror && drain.IsPodLongTerminating(pod, currentTime) {
+			continue
+		}
+
+		if canUseFastMem {
+			if cacher, ok := podInfo.(interface {
+				CachedCPUMemoryRequests() (int64, int64, bool)
+			}); ok {
+				if c, m, ok := cacher.CachedCPUMemoryRequests(); ok {
+					if isDSOrMirror {
+						cpuDSAndMirrorMilli += c
+						memDSAndMirrorBytes += m
+					} else {
+						cpuPodsMilli += c
+						memPodsBytes += m
+					}
+					continue
+				}
+			}
+		}
+
+		hasFallback = true
+		podCPU, podMem := podutils.PodCPUMemoryRequests(pod)
+		if isDSOrMirror {
+			cpuDSAndMirror.Add(podCPU)
+			memDSAndMirror.Add(podMem)
+		} else {
+			cpuPodsRequest.Add(podCPU)
+			memPodsRequest.Add(podMem)
+		}
+	}
+
+	if !hasFallback {
+		cpu := float64(cpuPodsMilli) / float64(cpuAllocMilli-cpuDSAndMirrorMilli)
+		mem := float64(memPodsBytes) / float64(memAllocBytes-memDSAndMirrorBytes)
+		return cpu, mem, nil
+	}
+	cpu := float64(cpuPodsMilli+cpuPodsRequest.MilliValue()) / float64(cpuAllocMilli-cpuDSAndMirrorMilli-cpuDSAndMirror.MilliValue())
+	mem := float64(memPodsBytes*1000+memPodsRequest.MilliValue()) / float64(memAllocMilli-memDSAndMirrorBytes*1000-memDSAndMirror.MilliValue())
+	return cpu, mem, nil
+}
+
 // CalculateUtilizationOfResource calculates utilization of a given resource for a node.
 func CalculateUtilizationOfResource(nodeInfo *framework.NodeInfo, resourceName apiv1.ResourceName, skipDaemonSetPods, skipMirrorPods bool, currentTime time.Time) (float64, error) {
 	nodeAllocatable, found := nodeInfo.Node().Status.Allocatable[resourceName]
 	if !found {
 		return 0, fmt.Errorf("failed to get %v from %s", resourceName, nodeInfo.Node().Name)
 	}
-	if nodeAllocatable.MilliValue() == 0 {
+	nodeAllocMilli := nodeAllocatable.MilliValue()
+	if nodeAllocMilli == 0 {
 		return 0, fmt.Errorf("%v is 0 at %s", resourceName, nodeInfo.Node().Name)
 	}
 
 	// if skipDaemonSetPods = True, DaemonSet pods resourses will be subtracted
 	// from the node allocatable and won't be added to pods requests
 	// the same with the Mirror pod.
-	podsRequest := resource.MustParse("0")
-	daemonSetAndMirrorPodsUtilization := resource.MustParse("0")
-	for _, podInfo := range nodeInfo.Pods() {
-		podRequests := podutils.PodRequests(podInfo.Pod)
-		resourceValue := podRequests[resourceName]
+	var podsRequest resource.Quantity
+	var daemonSetAndMirrorPodsUtilization resource.Quantity
+	for _, podInfo := range nodeInfo.GetPods() {
+		pod := podInfo.GetPod()
 
 		// factor daemonset pods out of the utilization calculations
-		if skipDaemonSetPods && podutils.IsDaemonSetPod(podInfo.Pod) {
-			daemonSetAndMirrorPodsUtilization.Add(resourceValue)
+		if skipDaemonSetPods && podutils.IsDaemonSetPod(pod) {
+			daemonSetAndMirrorPodsUtilization.Add(podutils.PodResourceRequest(pod, resourceName))
 			continue
 		}
 
 		// factor mirror pods out of the utilization calculations
-		if skipMirrorPods && podutils.IsMirrorPod(podInfo.Pod) {
-			daemonSetAndMirrorPodsUtilization.Add(resourceValue)
+		if skipMirrorPods && podutils.IsMirrorPod(pod) {
+			daemonSetAndMirrorPodsUtilization.Add(podutils.PodResourceRequest(pod, resourceName))
 			continue
 		}
 
 		// ignore Pods that should be terminated
-		if drain.IsPodLongTerminating(podInfo.Pod, currentTime) {
+		if drain.IsPodLongTerminating(pod, currentTime) {
 			continue
 		}
 
-		podsRequest.Add(resourceValue)
+		podsRequest.Add(podutils.PodResourceRequest(pod, resourceName))
 	}
 
-	return float64(podsRequest.MilliValue()) / float64(nodeAllocatable.MilliValue()-daemonSetAndMirrorPodsUtilization.MilliValue()), nil
+	return float64(podsRequest.MilliValue()) / float64(nodeAllocMilli-daemonSetAndMirrorPodsUtilization.MilliValue()), nil
 }
