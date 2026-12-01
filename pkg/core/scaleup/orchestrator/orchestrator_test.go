@@ -17,7 +17,7 @@ limitations under the License.
 package orchestrator
 
 import (
-	gocontext "context"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1222,14 +1222,14 @@ func runSimpleScaleUpTest(t *testing.T, testConfig *ScaleUpTestConfig) *ScaleUpT
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
-	err = autoscalingCtx.ClusterSnapshot.SetClusterState(gocontext.Background(), nodes, kube_util.ScheduledPods(pods), nil, nil)
+	err = autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), nodes, kube_util.ScheduledPods(pods), nil, nil)
 	assert.NoError(t, err)
-	err = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
+	err = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 	assert.NoError(t, err)
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(options.NodeGroupDefaults), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 	processors.ScaleStateNotifier.Register(nodegroupchange.NewNodeGroupChangeMetricsProducer(provider, metrics.DefaultMetrics, autoscalingCtx.TemplateNodeInfoRegistry))
-	assert.NoError(t, clusterState.UpdateNodes(gocontext.Background(), nodes, time.Now()))
+	assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 	processors.NodeGroupSetProcessor = nodegroupset.NewDefaultNodeGroupSetProcessor([]string{nodeGroupLabel}, config.NodeGroupDifferenceRatios{})
 	if testConfig.EnableAutoprovisioning {
 		processors.NodeGroupListProcessor = &MockAutoprovisioningNodeGroupListProcessor{T: t}
@@ -1247,8 +1247,8 @@ func runSimpleScaleUpTest(t *testing.T, testConfig *ScaleUpTestConfig) *ScaleUpT
 	autoscalingCtx.ExpanderStrategy = expander
 
 	// scale up
-	scaleUpStatus, scaleUpErr := orchestrator.ScaleUp(gocontext.Background(), extraPods, nodes, []*appsv1.DaemonSet{}, nodeInfos, testConfig.AllOrNothing)
-	processors.ScaleUpStatusProcessor.Process(gocontext.Background(), &autoscalingCtx, scaleUpStatus)
+	scaleUpStatus, scaleUpErr := orchestrator.ScaleUp(context.Background(), extraPods, nodes, []*appsv1.DaemonSet{}, nodeInfos, testConfig.AllOrNothing)
+	processors.ScaleUpStatusProcessor.Process(context.Background(), &autoscalingCtx, scaleUpStatus)
 
 	// aggregate group size changes
 	close(groupSizeChangesChannel)
@@ -1267,8 +1267,8 @@ func runSimpleScaleUpTest(t *testing.T, testConfig *ScaleUpTestConfig) *ScaleUpT
 
 	// build target sizes
 	targetSizes := make(map[string]int)
-	for _, group := range provider.NodeGroups(gocontext.Background()) {
-		targetSizes[group.Id()], _ = group.TargetSize(gocontext.Background())
+	for _, group := range provider.NodeGroups(context.Background()) {
+		targetSizes[group.Id()], _ = group.TargetSize(context.Background())
 	}
 
 	return &ScaleUpTestResult{
@@ -1343,12 +1343,12 @@ func TestScaleUpUnhealthy(t *testing.T) {
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
-	err = autoscalingCtx.ClusterSnapshot.SetClusterState(gocontext.Background(), nodes, pods, nil, nil)
+	err = autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), nodes, pods, nil, nil)
 	assert.NoError(t, err)
-	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
+	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
-	assert.NoError(t, clusterState.UpdateNodes(gocontext.Background(), nodes, time.Now()))
+	assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 	p3 := BuildTestPod("p-new", 550, 0)
 
 	quotasProvider := resourcequotas.NewCloudQuotasProvider(provider)
@@ -1358,7 +1358,7 @@ func TestScaleUpUnhealthy(t *testing.T) {
 	})
 	suOrchestrator := New()
 	suOrchestrator.Initialize(&autoscalingCtx, processors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
-	scaleUpStatus, err := suOrchestrator.ScaleUp(gocontext.Background(), []*apiv1.Pod{p3}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+	scaleUpStatus, err := suOrchestrator.ScaleUp(context.Background(), []*apiv1.Pod{p3}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
 
 	assert.NoError(t, err)
 	// Node group is unhealthy.
@@ -1392,14 +1392,14 @@ func TestBinpackingLimiter(t *testing.T) {
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
-	err = autoscalingCtx.ClusterSnapshot.SetClusterState(gocontext.Background(), nodes, nil, nil, nil)
+	err = autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), nodes, nil, nil, nil)
 	assert.NoError(t, err)
-	err = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
+	err = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 	assert.NoError(t, err)
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 
 	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
-	assert.NoError(t, clusterState.UpdateNodes(gocontext.Background(), nodes, time.Now()))
+	assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 	extraPod := BuildTestPod("p-new", 500, 0)
 
@@ -1417,8 +1417,8 @@ func TestBinpackingLimiter(t *testing.T) {
 	expander := NewMockReportingStrategy(t, nil, nil)
 	autoscalingCtx.ExpanderStrategy = expander
 
-	scaleUpStatus, err := suOrchestrator.ScaleUp(gocontext.Background(), []*apiv1.Pod{extraPod}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
-	processors.ScaleUpStatusProcessor.Process(gocontext.Background(), &autoscalingCtx, scaleUpStatus)
+	scaleUpStatus, err := suOrchestrator.ScaleUp(context.Background(), []*apiv1.Pod{extraPod}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+	processors.ScaleUpStatusProcessor.Process(context.Background(), &autoscalingCtx, scaleUpStatus)
 	assert.NoError(t, err)
 	assert.True(t, scaleUpStatus.WasSuccessful())
 
@@ -1457,12 +1457,12 @@ func TestScaleUpNoHelp(t *testing.T) {
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
-	err = autoscalingCtx.ClusterSnapshot.SetClusterState(gocontext.Background(), nodes, pods, nil, nil)
+	err = autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), nodes, pods, nil, nil)
 	assert.NoError(t, err)
-	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
+	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
-	assert.NoError(t, clusterState.UpdateNodes(gocontext.Background(), nodes, time.Now()))
+	assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 	p3 := BuildTestPod("p-new", 500, 0)
 
 	quotasProvider := resourcequotas.NewCloudQuotasProvider(provider)
@@ -1472,8 +1472,8 @@ func TestScaleUpNoHelp(t *testing.T) {
 	})
 	suOrchestrator := New()
 	suOrchestrator.Initialize(&autoscalingCtx, processors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
-	scaleUpStatus, err := suOrchestrator.ScaleUp(gocontext.Background(), []*apiv1.Pod{p3}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
-	processors.ScaleUpStatusProcessor.Process(gocontext.Background(), &autoscalingCtx, scaleUpStatus)
+	scaleUpStatus, err := suOrchestrator.ScaleUp(context.Background(), []*apiv1.Pod{p3}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+	processors.ScaleUpStatusProcessor.Process(context.Background(), &autoscalingCtx, scaleUpStatus)
 
 	assert.NoError(t, err)
 	assert.False(t, scaleUpStatus.WasSuccessful())
@@ -1490,11 +1490,11 @@ type constNodeGroupSetProcessor struct {
 	similarNodeGroups []cloudprovider.NodeGroup
 }
 
-func (p *constNodeGroupSetProcessor) FindSimilarNodeGroups(ctx gocontext.Context, _ *ca_context.AutoscalingContext, _ cloudprovider.NodeGroup, _ map[string]*framework.NodeInfo) ([]cloudprovider.NodeGroup, errors.AutoscalerError) {
+func (p *constNodeGroupSetProcessor) FindSimilarNodeGroups(ctx context.Context, _ *ca_context.AutoscalingContext, _ cloudprovider.NodeGroup, _ map[string]*framework.NodeInfo) ([]cloudprovider.NodeGroup, errors.AutoscalerError) {
 	return p.similarNodeGroups, nil
 }
 
-func (p *constNodeGroupSetProcessor) BalanceScaleUpBetweenGroups(ctx gocontext.Context, _ *ca_context.AutoscalingContext, _ []cloudprovider.NodeGroup, _ int) ([]nodegroupset.ScaleUpInfo, errors.AutoscalerError) {
+func (p *constNodeGroupSetProcessor) BalanceScaleUpBetweenGroups(ctx context.Context, _ *ca_context.AutoscalingContext, _ []cloudprovider.NodeGroup, _ int) ([]nodegroupset.ScaleUpInfo, errors.AutoscalerError) {
 	return nil, nil
 }
 
@@ -1618,16 +1618,16 @@ func TestComputeSimilarNodeGroups(t *testing.T) {
 			templateNodeInfoRegistry := nodeinfosprovider.NewTemplateNodeInfoRegistry(nodeinfosprovider.NewDefaultTemplateNodeInfoProvider(nil, false))
 			autoscalingCtx, err := NewScaleTestAutoscalingContext(config.AutoscalingOptions{BalanceSimilarNodeGroups: tc.balancingEnabled, MaxNodeGroupBinpackingDuration: 1 * time.Second}, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 			assert.NoError(t, err)
-			err = autoscalingCtx.ClusterSnapshot.SetClusterState(gocontext.Background(), nodes, nil, nil, nil)
+			err = autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), nodes, nil, nil, nil)
 			assert.NoError(t, err)
-			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
+			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 			nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(nodegroupchange.NewNodeGroupChangeObserversList()))
-			assert.NoError(t, clusterState.UpdateNodes(gocontext.Background(), nodes, time.Now()))
+			assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 			suOrchestrator := &ScaleUpOrchestrator{}
 			suOrchestrator.Initialize(&autoscalingCtx, &processors.AutoscalingProcessors{NodeGroupSetProcessor: nodeGroupSetProcessor}, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, nil)
-			similarNodeGroups := suOrchestrator.ComputeSimilarNodeGroups(gocontext.Background(), provider.GetNodeGroup(tc.nodeGroup), nodeInfos, tc.schedulablePodGroups, now)
+			similarNodeGroups := suOrchestrator.ComputeSimilarNodeGroups(context.Background(), provider.GetNodeGroup(tc.nodeGroup), nodeInfos, tc.schedulablePodGroups, now)
 
 			var gotSimilarNodeGroups []string
 			for _, ng := range similarNodeGroups {
@@ -1705,12 +1705,12 @@ func TestScaleUpBalanceGroups(t *testing.T) {
 			processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 			autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 			assert.NoError(t, err)
-			err = autoscalingCtx.ClusterSnapshot.SetClusterState(gocontext.Background(), nodes, podList, nil, nil)
+			err = autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), nodes, podList, nil, nil)
 			assert.NoError(t, err)
-			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
+			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 			nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
-			assert.NoError(t, clusterState.UpdateNodes(gocontext.Background(), nodes, time.Now()))
+			assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 			pods := make([]*apiv1.Pod, 0)
 			for i := 0; i < 2; i++ {
@@ -1727,18 +1727,18 @@ func TestScaleUpBalanceGroups(t *testing.T) {
 			})
 			suOrchestrator := New()
 			suOrchestrator.Initialize(&autoscalingCtx, processors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
-			scaleUpStatus, typedErr := suOrchestrator.ScaleUp(gocontext.Background(), pods, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+			scaleUpStatus, typedErr := suOrchestrator.ScaleUp(context.Background(), pods, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
 
 			assert.NoError(t, typedErr)
 			assert.True(t, scaleUpStatus.WasSuccessful())
 			groupMap := make(map[string]cloudprovider.NodeGroup, 3)
-			for _, group := range provider.NodeGroups(gocontext.Background()) {
+			for _, group := range provider.NodeGroups(context.Background()) {
 				groupMap[group.Id()] = group
 			}
 
-			ng2size, err := groupMap["ng2"].TargetSize(gocontext.Background())
+			ng2size, err := groupMap["ng2"].TargetSize(context.Background())
 			assert.NoError(t, err)
-			ng3size, err := groupMap["ng3"].TargetSize(gocontext.Background())
+			ng3size, err := groupMap["ng3"].TargetSize(context.Background())
 			assert.NoError(t, err)
 			assert.Equal(t, 2, ng2size)
 			assert.Equal(t, 2, ng3size)
@@ -1868,12 +1868,12 @@ func TestScaleUpBalanceGroupsRespectsQuota(t *testing.T) {
 			processors.NodeGroupSetProcessor = nodegroupset.NewDefaultNodeGroupSetProcessor([]string{nodeGroupLabel}, config.NodeGroupDifferenceRatios{})
 			autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 			assert.NoError(t, err)
-			err = autoscalingCtx.ClusterSnapshot.SetClusterState(gocontext.Background(), nodes, podList, nil, nil)
+			err = autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), nodes, podList, nil, nil)
 			assert.NoError(t, err)
-			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
+			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 			nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
-			assert.NoError(t, clusterState.UpdateNodes(gocontext.Background(), nodes, time.Now()))
+			assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 			pods := make([]*apiv1.Pod, 0)
 			for i := 0; i < 6; i++ {
@@ -1890,13 +1890,13 @@ func TestScaleUpBalanceGroupsRespectsQuota(t *testing.T) {
 			})
 			suOrchestrator := New()
 			suOrchestrator.Initialize(&autoscalingCtx, processors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
-			scaleUpStatus, typedErr := suOrchestrator.ScaleUp(gocontext.Background(), pods, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+			scaleUpStatus, typedErr := suOrchestrator.ScaleUp(context.Background(), pods, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
 
 			assert.NoError(t, typedErr)
 			assert.True(t, scaleUpStatus.WasSuccessful())
 
-			for _, group := range provider.NodeGroups(gocontext.Background()) {
-				size, err := group.TargetSize(gocontext.Background())
+			for _, group := range provider.NodeGroups(context.Background()) {
+				size, err := group.TargetSize(context.Background())
 				assert.NoError(t, err)
 				assert.Equal(t, tt.expectedSizes[group.Id()], size, "unexpected size for %s", group.Id())
 			}
@@ -1943,7 +1943,7 @@ func TestScaleUpAutoprovisionedNodeGroup(t *testing.T) {
 	processors.NodeGroupManager = &MockAutoprovisioningNodeGroupManager{T: t, ExtraGroups: 0}
 
 	nodes := []*apiv1.Node{}
-	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
+	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 
 	quotasProvider := resourcequotas.NewCloudQuotasProvider(provider)
@@ -1953,7 +1953,7 @@ func TestScaleUpAutoprovisionedNodeGroup(t *testing.T) {
 	})
 	suOrchestrator := New()
 	suOrchestrator.Initialize(&autoscalingCtx, processors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
-	scaleUpStatus, err := suOrchestrator.ScaleUp(gocontext.Background(), []*apiv1.Pod{p1, p2}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+	scaleUpStatus, err := suOrchestrator.ScaleUp(context.Background(), []*apiv1.Pod{p1, p2}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
 	assert.NoError(t, err)
 	assert.True(t, scaleUpStatus.WasSuccessful())
 	assert.Equal(t, "autoprovisioned-T1", utils.GetStringFromChan(createdGroups))
@@ -2013,7 +2013,7 @@ func TestScaleUpBalanceAutoprovisionedNodeGroups(t *testing.T) {
 	processors.NodeGroupManager = &MockAutoprovisioningNodeGroupManager{T: t, ExtraGroups: 2}
 
 	nodes := []*apiv1.Node{}
-	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
+	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 
 	quotasProvider := resourcequotas.NewCloudQuotasProvider(provider)
@@ -2023,7 +2023,7 @@ func TestScaleUpBalanceAutoprovisionedNodeGroups(t *testing.T) {
 	})
 	suOrchestrator := New()
 	suOrchestrator.Initialize(&autoscalingCtx, processors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
-	scaleUpStatus, err := suOrchestrator.ScaleUp(gocontext.Background(), []*apiv1.Pod{p1, p2, p3, p4}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+	scaleUpStatus, err := suOrchestrator.ScaleUp(context.Background(), []*apiv1.Pod{p1, p2, p3, p4}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
 	assert.NoError(t, err)
 	assert.True(t, scaleUpStatus.WasSuccessful())
 	assert.Equal(t, "autoprovisioned-T1", utils.GetStringFromChan(createdGroups))
@@ -2084,12 +2084,12 @@ func TestScaleUpToMeetNodeGroupMinSize(t *testing.T) {
 	assert.NoError(t, err)
 
 	nodes := []*apiv1.Node{n1, n2}
-	err = autoscalingCtx.ClusterSnapshot.SetClusterState(gocontext.Background(), nodes, nil, nil, nil)
+	err = autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), nodes, nil, nil, nil)
 	assert.NoError(t, err)
-	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
+	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
-	assert.NoError(t, clusterState.UpdateNodes(gocontext.Background(), nodes, time.Now()))
+	assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 	quotasProvider := resourcequotas.NewCloudQuotasProvider(provider)
 	trackerFactory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{
@@ -2098,7 +2098,7 @@ func TestScaleUpToMeetNodeGroupMinSize(t *testing.T) {
 	})
 	suOrchestrator := New()
 	suOrchestrator.Initialize(&autoscalingCtx, processors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
-	scaleUpStatus, err := suOrchestrator.ScaleUpToNodeGroupMinSize(gocontext.Background(), nodes, nodeInfos)
+	scaleUpStatus, err := suOrchestrator.ScaleUpToNodeGroupMinSize(context.Background(), nodes, nodeInfos)
 	assert.NoError(t, err)
 	assert.True(t, scaleUpStatus.WasSuccessful())
 	assert.Equal(t, 1, len(scaleUpStatus.ScaleUpInfos))
@@ -2187,7 +2187,7 @@ func TestScaleupAsyncNodeGroupsEnabled(t *testing.T) {
 		processors.AsyncNodeGroupStateChecker = &asyncnodegroups.MockAsyncNodeGroupStateChecker{IsUpcomingNodeGroup: tc.isUpcomingMockMap}
 
 		nodes := []*apiv1.Node{}
-		nodeInfos, _ := nodeinfosprovider.NewDefaultTemplateNodeInfoProvider(nil, false).Process(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
+		nodeInfos, _ := nodeinfosprovider.NewDefaultTemplateNodeInfoProvider(nil, false).Process(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
 
 		quotasProvider := resourcequotas.NewCloudQuotasProvider(provider)
 		trackerFactory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{
@@ -2196,7 +2196,7 @@ func TestScaleupAsyncNodeGroupsEnabled(t *testing.T) {
 		})
 		suOrchestrator := New()
 		suOrchestrator.Initialize(&autoscalingCtx, processors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
-		scaleUpStatus, err := suOrchestrator.ScaleUp(gocontext.Background(), tc.podsToAdd, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+		scaleUpStatus, err := suOrchestrator.ScaleUp(context.Background(), tc.podsToAdd, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
 		assert.NoError(t, err)
 		assert.True(t, scaleUpStatus.WasSuccessful())
 
@@ -2388,13 +2388,13 @@ func TestScaleUpSimulationForSkippedNodeGroups(t *testing.T) {
 			assert.NoError(t, err)
 
 			nodes := []*apiv1.Node{node1, node2, node3}
-			err = autoscalingCtx.ClusterSnapshot.SetClusterState(gocontext.Background(), nodes, nil, nil, nil)
+			err = autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), nodes, nil, nil, nil)
 			assert.NoError(t, err)
-			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(gocontext.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
+			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
 			nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 
 			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
-			assert.NoError(t, clusterState.UpdateNodes(gocontext.Background(), nodes, time.Now()))
+			assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 			quotasProvider := resourcequotas.NewCloudQuotasProvider(provider)
 			trackerFactory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{
@@ -2405,7 +2405,7 @@ func TestScaleUpSimulationForSkippedNodeGroups(t *testing.T) {
 			suOrchestrator := New()
 			suOrchestrator.Initialize(&autoscalingCtx, processors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
 
-			scaleUpStatus, err := suOrchestrator.ScaleUp(gocontext.Background(), tc.pods, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+			scaleUpStatus, err := suOrchestrator.ScaleUp(context.Background(), tc.pods, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
 			assert.NoError(t, err)
 			assert.Equal(t, tc.expectedResult, scaleUpStatus.Result)
 
@@ -2645,7 +2645,7 @@ func TestScaleUpMetricsEmission(t *testing.T) {
 
 	nodeGroup := provider.GetNodeGroup("ng1")
 
-	err = executor.executeScaleUp(gocontext.Background(), nodegroupset.ScaleUpInfo{
+	err = executor.executeScaleUp(context.Background(), nodegroupset.ScaleUpInfo{
 		Group:       nodeGroup,
 		CurrentSize: 0,
 		NewSize:     2,
@@ -2680,11 +2680,11 @@ type failingCustomResourcesProcessor struct {
 	err     errors.AutoscalerError
 }
 
-func (p *failingCustomResourcesProcessor) FilterOutNodesWithUnreadyResources(_ gocontext.Context, _ *ca_context.AutoscalingContext, allNodes, readyNodes []*apiv1.Node, _ *drasnapshot.Snapshot, _ *csisnapshot.Snapshot) ([]*apiv1.Node, []*apiv1.Node) {
+func (p *failingCustomResourcesProcessor) FilterOutNodesWithUnreadyResources(_ context.Context, _ *ca_context.AutoscalingContext, allNodes, readyNodes []*apiv1.Node, _ *drasnapshot.Snapshot, _ *csisnapshot.Snapshot) ([]*apiv1.Node, []*apiv1.Node) {
 	return allNodes, readyNodes
 }
 
-func (p *failingCustomResourcesProcessor) GetNodeResourceTargets(_ gocontext.Context, _ *ca_context.AutoscalingContext, _ *apiv1.Node, nodeGroup cloudprovider.NodeGroup) ([]customresources.CustomResourceTarget, errors.AutoscalerError) {
+func (p *failingCustomResourcesProcessor) GetNodeResourceTargets(_ context.Context, _ *ca_context.AutoscalingContext, _ *apiv1.Node, nodeGroup cloudprovider.NodeGroup) ([]customresources.CustomResourceTarget, errors.AutoscalerError) {
 	if nodeGroup != nil && nodeGroup.Id() == p.failFor {
 		return nil, p.err
 	}
@@ -2835,7 +2835,7 @@ type failingNodeGroupListProcessor struct {
 	err error
 }
 
-func (p *failingNodeGroupListProcessor) Process(_ gocontext.Context, _ *ca_context.AutoscalingContext, nodeGroups []cloudprovider.NodeGroup, nodeInfos map[string]*framework.NodeInfo, _ []*apiv1.Pod) ([]cloudprovider.NodeGroup, map[string]*framework.NodeInfo, error) {
+func (p *failingNodeGroupListProcessor) Process(_ context.Context, _ *ca_context.AutoscalingContext, nodeGroups []cloudprovider.NodeGroup, nodeInfos map[string]*framework.NodeInfo, _ []*apiv1.Pod) ([]cloudprovider.NodeGroup, map[string]*framework.NodeInfo, error) {
 	return nodeGroups, nodeInfos, p.err
 }
 
@@ -2845,7 +2845,7 @@ type failingQuotasProvider struct {
 	err error
 }
 
-func (p *failingQuotasProvider) Quotas(_ gocontext.Context) ([]resourcequotas.Quota, error) {
+func (p *failingQuotasProvider) Quotas(_ context.Context) ([]resourcequotas.Quota, error) {
 	return nil, p.err
 }
 
@@ -2861,7 +2861,7 @@ func (m *failingNodeGroupManager) CreateNodeGroupAsync(_ *ca_context.Autoscaling
 	return nodegroups.CreateNodeGroupResult{}, m.err
 }
 
-func (m *failingNodeGroupManager) RemoveUnneededNodeGroups(_ gocontext.Context, _ *ca_context.AutoscalingContext) ([]cloudprovider.NodeGroup, error) {
+func (m *failingNodeGroupManager) RemoveUnneededNodeGroups(_ context.Context, _ *ca_context.AutoscalingContext) ([]cloudprovider.NodeGroup, error) {
 	return nil, nil
 }
 
@@ -2872,7 +2872,7 @@ type failingNodeGroupSetProcessor struct {
 	err errors.AutoscalerError
 }
 
-func (p *failingNodeGroupSetProcessor) BalanceScaleUpBetweenGroups(_ gocontext.Context, _ *ca_context.AutoscalingContext, _ []cloudprovider.NodeGroup, _ int) ([]nodegroupset.ScaleUpInfo, errors.AutoscalerError) {
+func (p *failingNodeGroupSetProcessor) BalanceScaleUpBetweenGroups(_ context.Context, _ *ca_context.AutoscalingContext, _ []cloudprovider.NodeGroup, _ int) ([]nodegroupset.ScaleUpInfo, errors.AutoscalerError) {
 	return nil, p.err
 }
 

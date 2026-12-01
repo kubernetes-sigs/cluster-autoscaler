@@ -17,7 +17,7 @@ limitations under the License.
 package orchestrator
 
 import (
-	gocontext "context"
+	"context"
 	"fmt"
 	"testing"
 
@@ -70,7 +70,7 @@ func TestNodePoolAsyncInitialization(t *testing.T) {
 						Group:       successfulNodeGroup,
 						CurrentSize: 0,
 						NewSize:     scaleUpSize,
-						MaxSize:     successfulNodeGroup.MaxSize(gocontext.Background()),
+						MaxSize:     successfulNodeGroup.MaxSize(context.Background()),
 					},
 				},
 				CreateNodeGroupResults: []nodegroups.CreateNodeGroupResult{
@@ -97,16 +97,16 @@ func TestNodePoolAsyncInitialization(t *testing.T) {
 	upcomingNodeGroup := provider.BuildNodeGroup("upcoming-ng", 0, 100, 0, false, true, "T1", nil)
 	options := config.AutoscalingOptions{AsyncNodeGroupsEnabled: true}
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
-	context, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
 	option := expander.Option{NodeGroup: upcomingNodeGroup, Pods: []*apiv1.Pod{pod}}
 	processors.AsyncNodeGroupStateChecker = &asyncnodegroups.MockAsyncNodeGroupStateChecker{IsUpcomingNodeGroup: map[string]bool{upcomingNodeGroup.Id(): true}}
 	nodeInfo := framework.NewTestNodeInfo(BuildTestNode("t1", 100, 0))
-	executor := newScaleUpExecutor(&context, processors.ScaleStateNotifier, processors.AsyncNodeGroupStateChecker)
+	executor := newScaleUpExecutor(&autoscalingCtx, processors.ScaleStateNotifier, processors.AsyncNodeGroupStateChecker)
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			scaleUpStatusProcessor := &fakeScaleUpStatusProcessor{}
-			initializer := NewAsyncNodeGroupInitializer(&option, nodeInfo, executor, taints.TaintConfig{}, nil, scaleUpStatusProcessor, &context, false)
+			initializer := NewAsyncNodeGroupInitializer(&option, nodeInfo, executor, taints.TaintConfig{}, nil, scaleUpStatusProcessor, &autoscalingCtx, false)
 			initializer.SetTargetSize(upcomingNodeGroup.Id(), int64(scaleUpSize))
 			asyncResult := nodegroups.AsyncNodeGroupCreationResult{
 				CreationResult: nodegroups.CreateNodeGroupResult{MainCreatedNodeGroup: tc.nodeGroup},
@@ -124,7 +124,7 @@ type fakeScaleUpStatusProcessor struct {
 	lastStatus *status.ScaleUpStatus
 }
 
-func (f *fakeScaleUpStatusProcessor) Process(ctx gocontext.Context, _ *ca_context.AutoscalingContext, status *status.ScaleUpStatus) {
+func (f *fakeScaleUpStatusProcessor) Process(ctx context.Context, _ *ca_context.AutoscalingContext, status *status.ScaleUpStatus) {
 	f.lastStatus = status
 }
 
@@ -155,7 +155,7 @@ func TestPrepareScaleUps(t *testing.T) {
 					Group:       createdNodeGroup,
 					CurrentSize: 0,
 					NewSize:     3,
-					MaxSize:     createdNodeGroup.MaxSize(gocontext.Background()),
+					MaxSize:     createdNodeGroup.MaxSize(context.Background()),
 				},
 			},
 			wantProcessedSize: 3,
@@ -169,7 +169,7 @@ func TestPrepareScaleUps(t *testing.T) {
 					Group:       createdNodeGroup,
 					CurrentSize: 3,
 					NewSize:     5,
-					MaxSize:     createdNodeGroup.MaxSize(gocontext.Background()),
+					MaxSize:     createdNodeGroup.MaxSize(context.Background()),
 				},
 			},
 			wantProcessedSize: 5,
@@ -186,16 +186,16 @@ func TestPrepareScaleUps(t *testing.T) {
 	listers := kube_util.NewListerRegistry(nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	options := config.AutoscalingOptions{AsyncNodeGroupsEnabled: true}
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
-	context, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
 	processors.AsyncNodeGroupStateChecker = &asyncnodegroups.MockAsyncNodeGroupStateChecker{IsUpcomingNodeGroup: map[string]bool{upcomingNodeGroup.Id(): true}}
-	executor := newScaleUpExecutor(&context, processors.ScaleStateNotifier, processors.AsyncNodeGroupStateChecker)
+	executor := newScaleUpExecutor(&autoscalingCtx, processors.ScaleStateNotifier, processors.AsyncNodeGroupStateChecker)
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			option := expander.Option{NodeGroup: upcomingNodeGroup, Pods: []*apiv1.Pod{}}
 			scaleUpStatusProcessor := &fakeScaleUpStatusProcessor{}
-			initializer := NewAsyncNodeGroupInitializer(&option, nodeInfo, executor, taints.TaintConfig{}, nil, scaleUpStatusProcessor, &context, false)
+			initializer := NewAsyncNodeGroupInitializer(&option, nodeInfo, executor, taints.TaintConfig{}, nil, scaleUpStatusProcessor, &autoscalingCtx, false)
 			initializer.SetTargetSize(upcomingNodeGroup.Id(), tc.targetSize)
 			initializer.processedTargetSizes[upcomingNodeGroup.Id()] = tc.processedSize
 
