@@ -55,7 +55,7 @@ func currentlyDrainedPods(ctx context.Context, autoscalingCtx *ca_context.Autosc
 		}
 		for _, podInfo := range nodeInfo.Pods() {
 			// Filter out pods that has deletion timestamp set
-			if podInfo.Pod.DeletionTimestamp != nil {
+			if podInfo.DeletionTimestamp != nil {
 				logger.Info("Pod has deletion timestamp set, skipping injection to unschedulable pods list", "pod", klog.KObj(podInfo.Pod))
 				continue
 			}

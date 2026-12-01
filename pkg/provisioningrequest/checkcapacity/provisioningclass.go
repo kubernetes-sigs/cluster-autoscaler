@@ -280,7 +280,7 @@ func (c *combinedStatusSet) formatMessageFromBatchErrors(errs []errors.Autoscale
 		if len(formattedErrs) > 2 {
 			builder.WriteString(", ")
 		}
-		builder.WriteString(fmt.Sprintf("%q", message))
+		fmt.Fprintf(&builder, "%q", message)
 	}
 	builder.WriteString("]")
 	return builder.String()

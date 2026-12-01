@@ -35,7 +35,6 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/options"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/drain"
-	"sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 
@@ -196,7 +195,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rc",
 				Namespace: "default",
-				SelfLink:  "api/v1/namespaces/default/replicationcontrollers/rc",
 			},
 			Spec: apiv1.ReplicationControllerSpec{
 				Replicas: &replicas,
@@ -216,7 +214,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rc",
 				Namespace: "kube-system",
-				SelfLink:  "api/v1/namespaces/kube-system/replicationcontrollers/rc",
 			},
 			Spec: apiv1.ReplicationControllerSpec{
 				Replicas: &replicas,
@@ -239,7 +236,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "ds",
 				Namespace: "default",
-				SelfLink:  "/apiv1s/apps/v1/namespaces/default/daemonsets/ds",
 			},
 		}
 		dsPod = &apiv1.Pod{
@@ -269,7 +265,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "job",
 				Namespace: "default",
-				SelfLink:  "/apiv1s/batch/v1/namespaces/default/jobs/job",
 			},
 		}
 		jobPod = &apiv1.Pod{
@@ -283,7 +278,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "ss",
 				Namespace: "default",
-				SelfLink:  "/apiv1s/apps/v1/namespaces/default/statefulsets/ss",
 			},
 		}
 		ssPod = &apiv1.Pod{
@@ -297,7 +291,6 @@ func TestGetPodsToMove(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rs",
 				Namespace: "default",
-				SelfLink:  "api/v1/namespaces/default/replicasets/rs",
 			},
 			Spec: appsv1.ReplicaSetSpec{
 				Replicas: &replicas,
@@ -813,7 +806,7 @@ func TestGetPodsToMove(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.desc, func(t *testing.T) {
-			var registry kubernetes.ListerRegistry
+			var registry kube_util.ListerRegistry
 			if tc.rcs != nil || tc.replicaSets != nil {
 				rcLister, err := kube_util.NewTestReplicationControllerLister(tc.rcs)
 				assert.NoError(t, err)

@@ -62,7 +62,7 @@ func NewFilter(configMapLister v1lister.ConfigMapNamespaceLister,
 func (p *priority) reloadConfigMap(ctx context.Context) (priorities, *apiv1.ConfigMap, error) {
 	cm, err := p.configMapLister.Get(PriorityConfigMapName)
 	if err != nil {
-		return nil, nil, fmt.Errorf("Priority expander config map %s not found: %v", PriorityConfigMapName, err)
+		return nil, nil, fmt.Errorf("priority expander config map %s not found: %v", PriorityConfigMapName, err)
 	}
 
 	prioString, found := cm.Data[ConfigMapKey]
@@ -98,7 +98,7 @@ func (p *priority) parsePrioritiesYAMLString(ctx context.Context, prioritiesYAML
 	}
 	var config map[int][]string
 	if err := yaml.Unmarshal([]byte(prioritiesYAML), &config); err != nil {
-		return nil, fmt.Errorf("Can't parse YAML with priorities in the configmap: %v", err)
+		return nil, fmt.Errorf("can't parse YAML with priorities in the configmap: %v", err)
 	}
 
 	newPriorities := make(map[int][]*regexp.Regexp)
@@ -106,7 +106,7 @@ func (p *priority) parsePrioritiesYAMLString(ctx context.Context, prioritiesYAML
 		for _, re := range reList {
 			regexp, err := regexp.Compile(re)
 			if err != nil {
-				return nil, fmt.Errorf("Can't compile regexp rule for priority %d and rule %s: %v", prio, re, err)
+				return nil, fmt.Errorf("can't compile regexp rule for priority %d and rule %s: %v", prio, re, err)
 			}
 			newPriorities[prio] = append(newPriorities[prio], regexp)
 		}

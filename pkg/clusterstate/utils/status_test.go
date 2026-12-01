@@ -66,7 +66,7 @@ func setUpTest(t *testing.T) *testInfo {
 		createCalled: false,
 		t:            t,
 	}
-	result.client.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	result.client.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		get := action.(core.GetAction)
 		assert.Equal(result.t, namespace, get.GetNamespace())
 		assert.Equal(result.t, "my-cool-configmap", get.GetName())
@@ -76,17 +76,17 @@ func setUpTest(t *testing.T) *testInfo {
 		}
 		return true, result.configMap, nil
 	})
-	result.client.Fake.AddReactor("update", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	result.client.AddReactor("update", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		update := action.(core.UpdateAction)
 		assert.Equal(result.t, namespace, update.GetNamespace())
 		result.updateCalled = true
 		return true, result.configMap, nil
 	})
-	result.client.Fake.AddReactor("create", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	result.client.AddReactor("create", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		create := action.(core.CreateAction)
 		assert.Equal(result.t, namespace, create.GetNamespace())
 		configMap := create.GetObject().(*apiv1.ConfigMap)
-		assert.Equal(result.t, "my-cool-configmap", configMap.ObjectMeta.Name)
+		assert.Equal(result.t, "my-cool-configmap", configMap.Name)
 		result.createCalled = true
 		return true, configMap, nil
 	})

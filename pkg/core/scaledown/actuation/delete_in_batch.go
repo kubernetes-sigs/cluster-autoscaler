@@ -122,7 +122,7 @@ func (d *NodeDeletionBatcher) remove(ctx context.Context, nodeGroupId string) er
 	defer d.Unlock()
 	nodes, ok := d.deletionsPerNodeGroup[nodeGroupId]
 	if !ok {
-		return fmt.Errorf("Node Group %s is not present in the batch deleter", nodeGroupId)
+		return fmt.Errorf("node group %s is not present in the batch deleter", nodeGroupId)
 	}
 	delete(d.deletionsPerNodeGroup, nodeGroupId)
 	drainedNodeDeletions := make(map[string]bool)

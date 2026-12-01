@@ -117,7 +117,7 @@ func (s *PredicateSnapshot) SetClusterState(ctx context.Context, nodes []*apiv1.
 	// This allows parallelizing PodInfo construction and enables the store to
 	// perform bulk internal state / cache updates per-node rather than per-pod.
 	for _, ni := range nodeInfos {
-		if err := s.ClusterSnapshotStore.StoreNodeInfo(ni); err != nil {
+		if err := s.StoreNodeInfo(ni); err != nil {
 			return err
 		}
 	}
@@ -234,7 +234,7 @@ func (s *PredicateSnapshot) AddNodeInfo(nodeInfo *framework.NodeInfo) error {
 		}
 	}
 
-	return s.ClusterSnapshotStore.StoreNodeInfo(nodeInfo)
+	return s.StoreNodeInfo(nodeInfo)
 }
 
 // RemoveNodeInfo removes a NodeInfo matching the provided nodeName from the snapshot.
@@ -288,7 +288,7 @@ func (s *PredicateSnapshot) SchedulePod(pod *apiv1.Pod, nodeName string) cluster
 	if err != nil {
 		return clustersnapshot.NewSchedulingInternalError(pod, err.Error())
 	}
-	if err := s.ClusterSnapshotStore.StorePodInfo(podInfo, nodeName); err != nil {
+	if err := s.StorePodInfo(podInfo, nodeName); err != nil {
 		return clustersnapshot.NewSchedulingInternalError(pod, err.Error())
 	}
 	return nil
@@ -316,7 +316,7 @@ func (s *PredicateSnapshot) SchedulePodOnAnyNodeMatching(pod *apiv1.Pod, opts cl
 	if err != nil {
 		return "", clustersnapshot.NewSchedulingInternalError(pod, err.Error())
 	}
-	if err := s.ClusterSnapshotStore.StorePodInfo(podInfo, node.Name); err != nil {
+	if err := s.StorePodInfo(podInfo, node.Name); err != nil {
 		return "", clustersnapshot.NewSchedulingInternalError(pod, err.Error())
 	}
 	return node.Name, nil
@@ -348,7 +348,7 @@ func (s *PredicateSnapshot) UnschedulePod(namespace string, podName string, node
 		}
 	}
 
-	return s.ClusterSnapshotStore.RemovePodInfo(namespace, podName, nodeName)
+	return s.RemovePodInfo(namespace, podName, nodeName)
 }
 
 // ForceAddPod adds the given Pod to the Node with the given nodeName inside the snapshot without checking scheduler predicates.
@@ -361,7 +361,7 @@ func (s *PredicateSnapshot) ForceAddPod(pod *apiv1.Pod, nodeName string) error {
 		return err
 	}
 
-	return s.ClusterSnapshotStore.StorePodInfo(podInfo, nodeName)
+	return s.StorePodInfo(podInfo, nodeName)
 }
 
 // ForceRemovePod removes the given Pod from the snapshot.

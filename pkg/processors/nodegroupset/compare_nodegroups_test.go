@@ -159,39 +159,39 @@ func TestNodesSimilarVariousLargeMemoryRequirementsM516XLarge(t *testing.T) {
 func TestNodesSimilarVariousLabels(t *testing.T) {
 	comparator := CreateGenericNodeInfoComparator([]string{"example.com/ready"}, config.NewDefaultNodeGroupDifferenceRatios())
 	n1 := BuildTestNode("node1", 1000, 2000)
-	n1.ObjectMeta.Labels["test-label"] = "test-value"
-	n1.ObjectMeta.Labels["character"] = "winnie the pooh"
+	n1.Labels["test-label"] = "test-value"
+	n1.Labels["character"] = "winnie the pooh"
 
 	n2 := BuildTestNode("node2", 1000, 2000)
-	n2.ObjectMeta.Labels["test-label"] = "test-value"
+	n2.Labels["test-label"] = "test-value"
 
 	// Missing character label
 	checkNodesSimilar(t, n1, n2, comparator, false)
 
-	n2.ObjectMeta.Labels["character"] = "winnie the pooh"
+	n2.Labels["character"] = "winnie the pooh"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 
 	// Different hostname labels shouldn't matter
-	n1.ObjectMeta.Labels[apiv1.LabelHostname] = "node1"
-	n2.ObjectMeta.Labels[apiv1.LabelHostname] = "node2"
+	n1.Labels[apiv1.LabelHostname] = "node1"
+	n2.Labels[apiv1.LabelHostname] = "node2"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 
 	// Different zone shouldn't matter either
-	n1.ObjectMeta.Labels[apiv1.LabelZoneFailureDomain] = "mars-olympus-mons1-b"
-	n2.ObjectMeta.Labels[apiv1.LabelZoneFailureDomain] = "us-houston1-a"
+	n1.Labels[apiv1.LabelZoneFailureDomain] = "mars-olympus-mons1-b"
+	n2.Labels[apiv1.LabelZoneFailureDomain] = "us-houston1-a"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 
 	// Different beta.kubernetes.io/fluentd-ds-ready should not matter
-	n1.ObjectMeta.Labels["beta.kubernetes.io/fluentd-ds-ready"] = "true"
-	n2.ObjectMeta.Labels["beta.kubernetes.io/fluentd-ds-ready"] = "false"
+	n1.Labels["beta.kubernetes.io/fluentd-ds-ready"] = "true"
+	n2.Labels["beta.kubernetes.io/fluentd-ds-ready"] = "false"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 
-	n1.ObjectMeta.Labels["beta.kubernetes.io/fluentd-ds-ready"] = "true"
-	delete(n2.ObjectMeta.Labels, "beta.kubernetes.io/fluentd-ds-ready")
+	n1.Labels["beta.kubernetes.io/fluentd-ds-ready"] = "true"
+	delete(n2.Labels, "beta.kubernetes.io/fluentd-ds-ready")
 	checkNodesSimilar(t, n1, n2, comparator, true)
 
 	// Different custom labels should not matter
-	n1.ObjectMeta.Labels["example.com/ready"] = "true"
-	n2.ObjectMeta.Labels["example.com/ready"] = "false"
+	n1.Labels["example.com/ready"] = "true"
+	n2.Labels["example.com/ready"] = "false"
 	checkNodesSimilar(t, n1, n2, comparator, true)
 }

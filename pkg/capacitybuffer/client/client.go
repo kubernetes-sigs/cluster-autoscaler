@@ -112,11 +112,11 @@ func NewCapacityBufferClientFromManager(mgr ctrl.Manager) (*CapacityBufferClient
 	buffersConfig.ContentType = "application/json"
 	buffersClient, err := capacitybuffer.NewForConfig(buffersConfig)
 	if err != nil {
-		return nil, fmt.Errorf("Failed to create capacity buffer client for capacity buffer: %v", err)
+		return nil, fmt.Errorf("failed to create capacity buffer client for capacity buffer: %v", err)
 	}
 	kubernetesClient, err := kubernetes.NewForConfig(kubeConfig)
 	if err != nil {
-		return nil, fmt.Errorf("Failed to create kubernetes client for capacity buffer: %v", err)
+		return nil, fmt.Errorf("failed to create kubernetes client for capacity buffer: %v", err)
 	}
 	// We want to use RESTMapper of the c-r Manager. By default, it uses a DynamicRESTMapper,
 	// which retries the GVK discovery if no match has been found. That allows the dynamic watcher
@@ -128,7 +128,7 @@ func NewCapacityBufferClientFromManager(mgr ctrl.Manager) (*CapacityBufferClient
 	// the CA restarts.
 	scaleGetter, scaleMapper, err := createScaleSubresourceClientGetter(kubeConfig, mgr.GetRESTMapper())
 	if err != nil {
-		return nil, fmt.Errorf("Failed to create scale getter for capacity buffer: %v", err)
+		return nil, fmt.Errorf("failed to create scale getter for capacity buffer: %v", err)
 	}
 	return NewCapacityBufferClientFromClients(buffersClient, kubernetesClient, scaleGetter, scaleMapper)
 }
@@ -149,7 +149,7 @@ func createScaleSubresourceClientGetter(kubeConfig *rest.Config, mapper meta.RES
 // NewCapacityBufferClientFromClients returns a CapacityBufferClient based on the passed clients
 func NewCapacityBufferClientFromClients(buffersClient capacitybuffer.Interface, kubernetesClient kubernetes.Interface, scaleGetter scaleclient.ScalesGetter, scaleMapper meta.RESTMapper) (*CapacityBufferClient, error) {
 	if buffersClient == nil || kubernetesClient == nil {
-		return nil, fmt.Errorf("Couldn't create capacity buffer client")
+		return nil, fmt.Errorf("couldn't create capacity buffer client")
 	}
 	defaultResyncPeriod := 5 * time.Minute
 
@@ -226,7 +226,7 @@ func NewCapacityBufferClientFromClients(buffersClient capacitybuffer.Interface, 
 	informersSynced = factory.WaitForCacheSync(stopChannel)
 	for _, synced := range informersSynced {
 		if !synced {
-			return nil, fmt.Errorf("Can't initiate informer factory syncer")
+			return nil, fmt.Errorf("can't initiate informer factory syncer")
 		}
 	}
 	return bufferClient, nil
@@ -275,7 +275,7 @@ func (c *CapacityBufferClient) GetReplicationControllerInformer() cache.SharedIn
 // ListCapacityBuffers lists all Capacity buffer.
 func (c *CapacityBufferClient) ListCapacityBuffers(namespace string) ([]*v1.CapacityBuffer, error) {
 	if c.buffersLister == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured to list capacity buffers")
+		return nil, fmt.Errorf("capacity buffer client is not configured to list capacity buffers")
 	}
 
 	var buffers []*v1.CapacityBuffer
@@ -287,7 +287,7 @@ func (c *CapacityBufferClient) ListCapacityBuffers(namespace string) ([]*v1.Capa
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("Error fetching capacity buffers: %v", err)
+		return nil, fmt.Errorf("error fetching capacity buffers: %v", err)
 	}
 	buffersCopy := []*v1.CapacityBuffer{}
 	for _, buffer := range buffers {
@@ -299,7 +299,7 @@ func (c *CapacityBufferClient) ListCapacityBuffers(namespace string) ([]*v1.Capa
 // GetCapacityBuffer fetches the cached object using a lister object in the client.
 func (c *CapacityBufferClient) GetCapacityBuffer(namespace, name string) (*v1.CapacityBuffer, error) {
 	if c.buffersLister == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured to get capacity buffers")
+		return nil, fmt.Errorf("capacity buffer client is not configured to get capacity buffers")
 	}
 
 	buffer, err := c.buffersLister.CapacityBuffers(namespace).Get(name)
@@ -331,7 +331,7 @@ func (c *CapacityBufferClient) ListResourceQuotas(namespace string) ([]*corev1.R
 // GetPodTemplate returns pod template with the passed name
 func (c *CapacityBufferClient) GetPodTemplate(namespace, name string) (*corev1.PodTemplate, error) {
 	if c.podTemplateLister == nil && c.kubernetesClient == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for getting pod template")
+		return nil, fmt.Errorf("capacity buffer client is not configured for getting pod template")
 	}
 	if c.podTemplateLister != nil {
 		template, err := c.podTemplateLister.PodTemplates(namespace).Get(name)
@@ -349,7 +349,7 @@ func (c *CapacityBufferClient) GetPodTemplate(namespace, name string) (*corev1.P
 // UpdateCapacityBuffer fetches the cached object using a lister object in the client
 func (c *CapacityBufferClient) UpdateCapacityBuffer(buffer *v1.CapacityBuffer) (*v1.CapacityBuffer, error) {
 	if c.buffersClient == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for updating capacity buffer")
+		return nil, fmt.Errorf("capacity buffer client is not configured for updating capacity buffer")
 	}
 
 	buffer, err := c.buffersClient.AutoscalingV1beta1().CapacityBuffers(buffer.Namespace).UpdateStatus(context.TODO(), buffer, metav1.UpdateOptions{})
@@ -362,7 +362,7 @@ func (c *CapacityBufferClient) UpdateCapacityBuffer(buffer *v1.CapacityBuffer) (
 // CreatePodTemplate creates a pod template
 func (c *CapacityBufferClient) CreatePodTemplate(podTemplate *corev1.PodTemplate) (*corev1.PodTemplate, error) {
 	if c.kubernetesClient == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for creating pod template")
+		return nil, fmt.Errorf("capacity buffer client is not configured for creating pod template")
 	}
 	template, err := c.kubernetesClient.CoreV1().PodTemplates(podTemplate.Namespace).Create(context.TODO(), podTemplate, metav1.CreateOptions{})
 	if err == nil {
@@ -374,7 +374,7 @@ func (c *CapacityBufferClient) CreatePodTemplate(podTemplate *corev1.PodTemplate
 // UpdatePodTemplate updates the pod template
 func (c *CapacityBufferClient) UpdatePodTemplate(podTemplate *corev1.PodTemplate) (*corev1.PodTemplate, error) {
 	if c.kubernetesClient == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for updating pod template")
+		return nil, fmt.Errorf("capacity buffer client is not configured for updating pod template")
 	}
 	template, err := c.kubernetesClient.CoreV1().PodTemplates(podTemplate.Namespace).Update(context.TODO(), podTemplate, metav1.UpdateOptions{})
 	if err == nil {
@@ -409,7 +409,7 @@ func (c *CapacityBufferClient) EnsurePodTemplate(ctx context.Context, podTemplat
 // GetDeployment fetches the cached object using a lister object in the client
 func (c *CapacityBufferClient) GetDeployment(namespace, name string) (*appsv1.Deployment, error) {
 	if c.deploymentLister == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for getting deployment")
+		return nil, fmt.Errorf("capacity buffer client is not configured for getting deployment")
 	}
 
 	obj, err := c.deploymentLister.Deployments(namespace).Get(name)
@@ -422,7 +422,7 @@ func (c *CapacityBufferClient) GetDeployment(namespace, name string) (*appsv1.De
 // GetReplicaSet fetches the cached object using a lister object in the client
 func (c *CapacityBufferClient) GetReplicaSet(namespace, name string) (*appsv1.ReplicaSet, error) {
 	if c.replicaSetsLister == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for getting replicaSets")
+		return nil, fmt.Errorf("capacity buffer client is not configured for getting replicaSets")
 	}
 
 	obj, err := c.replicaSetsLister.ReplicaSets(namespace).Get(name)
@@ -435,7 +435,7 @@ func (c *CapacityBufferClient) GetReplicaSet(namespace, name string) (*appsv1.Re
 // GetJob fetches the cached object using a lister object in the client
 func (c *CapacityBufferClient) GetJob(namespace, name string) (*batchv1.Job, error) {
 	if c.jobsLister == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for getting jobs")
+		return nil, fmt.Errorf("capacity buffer client is not configured for getting jobs")
 	}
 
 	obj, err := c.jobsLister.Jobs(namespace).Get(name)
@@ -448,7 +448,7 @@ func (c *CapacityBufferClient) GetJob(namespace, name string) (*batchv1.Job, err
 // GetReplicationController fetches the cached object using a lister object in the client
 func (c *CapacityBufferClient) GetReplicationController(namespace, name string) (*corev1.ReplicationController, error) {
 	if c.replicationContLister == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for getting replicationController")
+		return nil, fmt.Errorf("capacity buffer client is not configured for getting replicationController")
 	}
 	obj, err := c.replicationContLister.ReplicationControllers(namespace).Get(name)
 	if err != nil {
@@ -460,7 +460,7 @@ func (c *CapacityBufferClient) GetReplicationController(namespace, name string) 
 // GetStatefulSet fetches the cached object using a lister object in the client
 func (c *CapacityBufferClient) GetStatefulSet(namespace, name string) (*appsv1.StatefulSet, error) {
 	if c.statefulSetsLister == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for getting StatefulSet")
+		return nil, fmt.Errorf("capacity buffer client is not configured for getting StatefulSet")
 	}
 
 	obj, err := c.statefulSetsLister.StatefulSets(namespace).Get(name)
@@ -473,7 +473,7 @@ func (c *CapacityBufferClient) GetStatefulSet(namespace, name string) (*appsv1.S
 // GetScaleObject resolves the api group and kind to group resource and use it to get the scale sub-resource with passed name from the passed namespace
 func (c *CapacityBufferClient) GetScaleObject(namespace, group, kind, name string) (*autoscalingapi.Scale, error) {
 	if c.scaleMapper == nil || c.scaleGetter == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for scale objects")
+		return nil, fmt.Errorf("capacity buffer client is not configured for scale objects")
 	}
 	gvk := schema.GroupKind{
 		Group: group,
@@ -494,7 +494,7 @@ func (c *CapacityBufferClient) GetScaleObject(namespace, group, kind, name strin
 // GetPodsBySelector resolves the api group and kind to group resource and use it to get the scale sub-resource with passed name from the passed namespace
 func (c *CapacityBufferClient) GetPodsBySelector(namespace, selector string) ([]corev1.Pod, error) {
 	if c.kubernetesClient == nil {
-		return nil, fmt.Errorf("Capacity buffer client is not configured for getting pods objects")
+		return nil, fmt.Errorf("capacity buffer client is not configured for getting pods objects")
 	}
 	labelSelector, err := labels.Parse(selector)
 	if err != nil {

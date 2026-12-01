@@ -47,9 +47,9 @@ func NewCloudProvider(opts *coreoptions.AutoscalerOptions, informerFactory infor
 	if builder, ok := GetCloudProviderBuilder(opts.CloudProviderName); ok {
 		provider := builder(opts, do, rl, informerFactory)
 		if provider != nil {
-			if len(opts.AutoscalingOptions.BalancingLabels) > 0 {
+			if len(opts.BalancingLabels) > 0 {
 				opts.Processors.NodeGroupSetProcessor = &nodegroupset.BalancingNodeGroupSetProcessor{
-					Comparator: nodegroupset.CreateLabelNodeInfoComparator(opts.AutoscalingOptions.BalancingLabels),
+					Comparator: nodegroupset.CreateLabelNodeInfoComparator(opts.BalancingLabels),
 				}
 			}
 		}

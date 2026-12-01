@@ -263,12 +263,12 @@ func (p *AutoscalingFlags) AddFlags(fs *pflag.FlagSet) {
 func (p *AutoscalingFlags) Options() (config.AutoscalingOptions, error) {
 	minCoresTotal, maxCoresTotal, err := parseMinMaxFlag(p.coresTotal)
 	if err != nil {
-		return config.AutoscalingOptions{}, fmt.Errorf("Failed to parse flags: %w", err)
+		return config.AutoscalingOptions{}, fmt.Errorf("failed to parse flags: %w", err)
 	}
 
 	minMemoryTotal, maxMemoryTotal, err := parseMinMaxFlag(p.memoryTotal)
 	if err != nil {
-		return config.AutoscalingOptions{}, fmt.Errorf("Failed to parse flags: %w", err)
+		return config.AutoscalingOptions{}, fmt.Errorf("failed to parse flags: %w", err)
 	}
 	// Convert memory limits to bytes.
 	minMemoryTotal = minMemoryTotal * units.GiB
@@ -276,7 +276,7 @@ func (p *AutoscalingFlags) Options() (config.AutoscalingOptions, error) {
 
 	parsedGpuTotal, err := parseMultipleGpuLimits(p.gpuTotal)
 	if err != nil {
-		return config.AutoscalingOptions{}, fmt.Errorf("Failed to parse flags: %w", err)
+		return config.AutoscalingOptions{}, fmt.Errorf("failed to parse flags: %w", err)
 	}
 
 	var parsedSchedConfig *scheduler_config.KubeSchedulerConfiguration
@@ -284,31 +284,31 @@ func (p *AutoscalingFlags) Options() (config.AutoscalingOptions, error) {
 	if p.schedulerConfigFile != "" {
 		parsedSchedConfig, err = scheduler_util.ConfigFromPath(p.schedulerConfigFile)
 		if err != nil {
-			return config.AutoscalingOptions{}, fmt.Errorf("Failed to get scheduler config: %w", err)
+			return config.AutoscalingOptions{}, fmt.Errorf("failed to get scheduler config: %w", err)
 		}
 	}
 
 	if p.drainPriorityConfig != "" && p.o.MaxGracefulTerminationSec != config.DefaultMaxGracefulTerminationSec {
-		return config.AutoscalingOptions{}, fmt.Errorf("Invalid configuration, could not use --drain-priority-config together with --max-graceful-termination-sec")
+		return config.AutoscalingOptions{}, fmt.Errorf("invalid configuration, could not use --drain-priority-config together with --max-graceful-termination-sec")
 	}
 
 	var drainPriorityConfigMap []kubelet_config.ShutdownGracePeriodByPodPriority
 	if p.drainPriorityConfig != "" {
 		drainPriorityConfigMap = parseShutdownGracePeriodsAndPriorities(p.drainPriorityConfig)
 		if len(drainPriorityConfigMap) == 0 {
-			return config.AutoscalingOptions{}, fmt.Errorf("Invalid configuration, parsing --drain-priority-config")
+			return config.AutoscalingOptions{}, fmt.Errorf("invalid configuration, parsing --drain-priority-config")
 		}
 	}
 
 	if p.o.PredicateParallelism < 1 {
-		return config.AutoscalingOptions{}, fmt.Errorf("Invalid value for --predicate-parallelism flag: %d", p.o.PredicateParallelism)
+		return config.AutoscalingOptions{}, fmt.Errorf("invalid value for --predicate-parallelism flag: %d", p.o.PredicateParallelism)
 	}
 
 	if p.o.MaxConcurrentNodesTainting < 1 {
-		return config.AutoscalingOptions{}, fmt.Errorf("Invalid value for --max-concurrent-nodes-tainting flag: %d", p.o.MaxConcurrentNodesTainting)
+		return config.AutoscalingOptions{}, fmt.Errorf("invalid value for --max-concurrent-nodes-tainting flag: %d", p.o.MaxConcurrentNodesTainting)
 	}
 
-	if p.o.DynamicResourceAllocationEnabled == false {
+	if !p.o.DynamicResourceAllocationEnabled {
 		return config.AutoscalingOptions{}, fmt.Errorf("--enable-dynamic-resource-allocation flag must be true: %t", p.o.DynamicResourceAllocationEnabled)
 	}
 
@@ -475,7 +475,7 @@ func parseAllowedSchedulers(allowedSchedulers, bypassedSchedulers []string) (map
 
 	for scheduler := range bypassedSchedulersMap {
 		if found := allowedSchedulersMap[scheduler]; !found {
-			return nil, fmt.Errorf("Invalid configuration. --bypassed-scheduler-names should be a subset of --allowed-scheduler-names. %s not included in --allowed-scheduler-names", scheduler)
+			return nil, fmt.Errorf("invalid configuration. --bypassed-scheduler-names should be a subset of --allowed-scheduler-names. %s not included in --allowed-scheduler-names", scheduler)
 		}
 	}
 	return allowedSchedulersMap, nil

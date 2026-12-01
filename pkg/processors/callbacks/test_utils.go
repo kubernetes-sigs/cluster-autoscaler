@@ -28,7 +28,6 @@ type TestProcessorCallbacks struct {
 
 // ResetUnneededNodes is test implementation, which takes no action
 func (callbacks *TestProcessorCallbacks) ResetUnneededNodes(ctx context.Context) {
-	return
 }
 
 // NewTestProcessorCallbacks creates new instance of TestProcessorCallbacks

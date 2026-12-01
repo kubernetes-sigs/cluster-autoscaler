@@ -24,6 +24,7 @@ linters:
     - errcheck
     - govet
     - ineffassign
+    - staticcheck
     - unused
   exclusions:
     generated: lax

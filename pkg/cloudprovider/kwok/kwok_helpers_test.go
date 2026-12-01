@@ -662,7 +662,7 @@ func TestLoadNodeTemplatesFromConfigMap(t *testing.T) {
 	testTemplateName := defaultTemplatesConfigName
 
 	fakeClient := &fake.Clientset{}
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -688,7 +688,7 @@ func TestLoadNodeTemplatesFromConfigMap(t *testing.T) {
 		return true, nil, errors.NewNotFound(apiv1.Resource("configmaps"), "whatever")
 	})
 
-	fakeClient.Fake.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -732,7 +732,7 @@ func TestLoadNodeTemplatesFromConfigMap(t *testing.T) {
 
 	// fake client which returns configmap with wrong key
 	fakeClient = &fake.Clientset{}
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {
@@ -746,7 +746,7 @@ func TestLoadNodeTemplatesFromConfigMap(t *testing.T) {
 		}, nil
 	})
 
-	fakeClient.Fake.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("list", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {

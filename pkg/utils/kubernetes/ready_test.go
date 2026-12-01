@@ -48,7 +48,7 @@ func TestGetReadiness(t *testing.T) {
 		createTestNode := func(timeSinceCreation time.Duration) *apiv1.Node {
 			node := BuildTestNode("n1", 1000, 1000)
 			node.CreationTimestamp.Time = time.Time{}
-			testedTime := node.CreationTimestamp.Time.Add(timeSinceCreation)
+			testedTime := node.CreationTimestamp.Add(timeSinceCreation)
 
 			SetNodeCondition(node, tc.condition, tc.status, testedTime)
 			if tc.condition != apiv1.NodeReady {

@@ -152,7 +152,7 @@ func TestRemove(t *testing.T) {
 				return nil
 			}).Build()
 
-			fakeClient.Fake.AddReactor("update", "nodes",
+			fakeClient.AddReactor("update", "nodes",
 				func(action core.Action) (bool, runtime.Object, error) {
 					update := action.(core.UpdateAction)
 					obj := update.GetObject().(*apiv1.Node)
@@ -207,11 +207,9 @@ func TestRemove(t *testing.T) {
 				t.Errorf("remove() return error, but shouldn't")
 			}
 			if test.failedDeletion == 0 {
-				gotDeletedNodes := []string{}
 				for i := 0; i < test.numNodes; i++ {
 					select {
-					case deletedNode := <-deletedNodes:
-						gotDeletedNodes = append(gotDeletedNodes, deletedNode)
+					case <-deletedNodes:
 					case <-time.After(4 * time.Second):
 						t.Errorf("Timeout while waiting for deleted nodes.")
 					}

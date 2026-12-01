@@ -25,7 +25,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	resourceapi "k8s.io/api/resource/v1"
-	v1 "k8s.io/api/resource/v1"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/store"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/testsnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources/comparator"
@@ -88,7 +87,7 @@ func TestFilterOutNodesWithUnreadyDRAResources(t *testing.T) {
 				},
 			},
 			registryNodeInfos: map[string]*framework.NodeInfo{
-				"ng1": createTemplateNodeInfo("ng1_template", []*v1.ResourceSlice{}),
+				"ng1": createTemplateNodeInfo("ng1_template", []*resourceapi.ResourceSlice{}),
 			},
 			nodesSlices: map[string][]*resourceapi.ResourceSlice{},
 			expectedNodesReadiness: map[string]bool{
@@ -665,17 +664,17 @@ func getNodeReadiness(node *apiv1.Node) bool {
 
 func TestGetCompleteResourcePools(t *testing.T) {
 	tests := map[string]struct {
-		slices   []*v1.ResourceSlice
+		slices   []*resourceapi.ResourceSlice
 		expected map[string]int
 	}{
 		"EmptySlices": {
-			slices:   []*v1.ResourceSlice{},
+			slices:   []*resourceapi.ResourceSlice{},
 			expected: map[string]int{},
 		},
 		"SingleSlice": {
-			slices: []*v1.ResourceSlice{
+			slices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -688,9 +687,9 @@ func TestGetCompleteResourcePools(t *testing.T) {
 			expected: map[string]int{"driver": 1},
 		},
 		"MultipleSlicesSamePool": {
-			slices: []*v1.ResourceSlice{
+			slices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -700,7 +699,7 @@ func TestGetCompleteResourcePools(t *testing.T) {
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -713,9 +712,9 @@ func TestGetCompleteResourcePools(t *testing.T) {
 			expected: map[string]int{"driver": 1},
 		},
 		"MultipleSlicesDifferentPools": {
-			slices: []*v1.ResourceSlice{
+			slices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -725,7 +724,7 @@ func TestGetCompleteResourcePools(t *testing.T) {
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_2",
@@ -738,9 +737,9 @@ func TestGetCompleteResourcePools(t *testing.T) {
 			expected: map[string]int{"driver": 2},
 		},
 		"MultipleSlicesDifferentDrivers": {
-			slices: []*v1.ResourceSlice{
+			slices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -750,7 +749,7 @@ func TestGetCompleteResourcePools(t *testing.T) {
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver2",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -763,9 +762,9 @@ func TestGetCompleteResourcePools(t *testing.T) {
 			expected: map[string]int{"driver1": 1, "driver2": 1},
 		},
 		"MultipleSlicesDifferentDriversSamePool_NotCompatible": {
-			slices: []*v1.ResourceSlice{
+			slices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -775,7 +774,7 @@ func TestGetCompleteResourcePools(t *testing.T) {
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver2",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -788,9 +787,9 @@ func TestGetCompleteResourcePools(t *testing.T) {
 			expected: map[string]int{},
 		},
 		"PoolWithMultipleGenerations": {
-			slices: []*v1.ResourceSlice{
+			slices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -800,7 +799,7 @@ func TestGetCompleteResourcePools(t *testing.T) {
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -810,7 +809,7 @@ func TestGetCompleteResourcePools(t *testing.T) {
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -823,9 +822,9 @@ func TestGetCompleteResourcePools(t *testing.T) {
 			expected: map[string]int{"driver": 1},
 		},
 		"PoolWithMultipleGenerationsDifferentDrivers": {
-			slices: []*v1.ResourceSlice{
+			slices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -835,7 +834,7 @@ func TestGetCompleteResourcePools(t *testing.T) {
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -845,7 +844,7 @@ func TestGetCompleteResourcePools(t *testing.T) {
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -855,7 +854,7 @@ func TestGetCompleteResourcePools(t *testing.T) {
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver2",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_1",
@@ -881,19 +880,19 @@ func TestGetCompleteResourcePools(t *testing.T) {
 
 func TestAreResourcePoolsReady(t *testing.T) {
 	tests := map[string]struct {
-		realSlices     []*v1.ResourceSlice
-		templateSlices []*v1.ResourceSlice
+		realSlices     []*resourceapi.ResourceSlice
+		templateSlices []*resourceapi.ResourceSlice
 		expected       bool
 	}{
 		"EmptyTemplatesAndRealSlices": {
-			realSlices:     []*v1.ResourceSlice{},
-			templateSlices: []*v1.ResourceSlice{},
+			realSlices:     []*resourceapi.ResourceSlice{},
+			templateSlices: []*resourceapi.ResourceSlice{},
 			expected:       true,
 		},
 		"EmptyTemplatesWithRealSlices": {
-			realSlices: []*v1.ResourceSlice{
+			realSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_real",
@@ -903,13 +902,13 @@ func TestAreResourcePoolsReady(t *testing.T) {
 					},
 				},
 			},
-			templateSlices: []*v1.ResourceSlice{},
+			templateSlices: []*resourceapi.ResourceSlice{},
 			expected:       true,
 		},
 		"TemplateRequiresOneRealHasOne": {
-			realSlices: []*v1.ResourceSlice{
+			realSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_real",
@@ -919,9 +918,9 @@ func TestAreResourcePoolsReady(t *testing.T) {
 					},
 				},
 			},
-			templateSlices: []*v1.ResourceSlice{
+			templateSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_template",
@@ -934,10 +933,10 @@ func TestAreResourcePoolsReady(t *testing.T) {
 			expected: true,
 		},
 		"TemplateRequiresOneRealHasNone": {
-			realSlices: []*v1.ResourceSlice{},
-			templateSlices: []*v1.ResourceSlice{
+			realSlices: []*resourceapi.ResourceSlice{},
+			templateSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_template",
@@ -950,9 +949,9 @@ func TestAreResourcePoolsReady(t *testing.T) {
 			expected: false,
 		},
 		"TemplateRequiresOneRealHasTwo": {
-			realSlices: []*v1.ResourceSlice{
+			realSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_real_1",
@@ -962,7 +961,7 @@ func TestAreResourcePoolsReady(t *testing.T) {
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_real_2",
@@ -972,9 +971,9 @@ func TestAreResourcePoolsReady(t *testing.T) {
 					},
 				},
 			},
-			templateSlices: []*v1.ResourceSlice{
+			templateSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_template",
@@ -987,29 +986,29 @@ func TestAreResourcePoolsReady(t *testing.T) {
 			expected: true,
 		},
 		"TemplateRequiresMultipleDriversRealMatches": {
-			realSlices: []*v1.ResourceSlice{
+			realSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool:   resourceapi.ResourcePool{Name: "real_1", ResourceSliceCount: 1, Generation: 1},
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver2",
 						Pool:   resourceapi.ResourcePool{Name: "real_2", ResourceSliceCount: 1, Generation: 1},
 					},
 				},
 			},
-			templateSlices: []*v1.ResourceSlice{
+			templateSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool:   resourceapi.ResourcePool{Name: "tpl_1", ResourceSliceCount: 1, Generation: 1},
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver2",
 						Pool:   resourceapi.ResourcePool{Name: "tpl_2", ResourceSliceCount: 1, Generation: 1},
 					},
@@ -1018,23 +1017,23 @@ func TestAreResourcePoolsReady(t *testing.T) {
 			expected: true,
 		},
 		"TemplateRequiresMultipleDriversRealMissingOne": {
-			realSlices: []*v1.ResourceSlice{
+			realSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool:   resourceapi.ResourcePool{Name: "real_1", ResourceSliceCount: 1, Generation: 1},
 					},
 				},
 			},
-			templateSlices: []*v1.ResourceSlice{
+			templateSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool:   resourceapi.ResourcePool{Name: "tpl_1", ResourceSliceCount: 1, Generation: 1},
 					},
 				},
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver2",
 						Pool:   resourceapi.ResourcePool{Name: "tpl_2", ResourceSliceCount: 1, Generation: 1},
 					},
@@ -1043,9 +1042,9 @@ func TestAreResourcePoolsReady(t *testing.T) {
 			expected: false,
 		},
 		"RealHasIncompletePool": {
-			realSlices: []*v1.ResourceSlice{
+			realSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_real",
@@ -1055,9 +1054,9 @@ func TestAreResourcePoolsReady(t *testing.T) {
 					},
 				},
 			},
-			templateSlices: []*v1.ResourceSlice{
+			templateSlices: []*resourceapi.ResourceSlice{
 				{
-					Spec: v1.ResourceSliceSpec{
+					Spec: resourceapi.ResourceSliceSpec{
 						Driver: "driver1",
 						Pool: resourceapi.ResourcePool{
 							Name:               "pool_template",
@@ -1082,9 +1081,9 @@ func TestAreResourcePoolsReady(t *testing.T) {
 }
 
 func BenchmarkGetCompleteResourcePools(b *testing.B) {
-	slices := []*v1.ResourceSlice{
+	slices := []*resourceapi.ResourceSlice{
 		{
-			Spec: v1.ResourceSliceSpec{
+			Spec: resourceapi.ResourceSliceSpec{
 				Pool: resourceapi.ResourcePool{
 					Name:               "pool_1",
 					ResourceSliceCount: 1,
@@ -1093,7 +1092,7 @@ func BenchmarkGetCompleteResourcePools(b *testing.B) {
 			},
 		},
 		{
-			Spec: v1.ResourceSliceSpec{
+			Spec: resourceapi.ResourceSliceSpec{
 				Pool: resourceapi.ResourcePool{
 					Name:               "pool_1",
 					ResourceSliceCount: 2,
@@ -1102,7 +1101,7 @@ func BenchmarkGetCompleteResourcePools(b *testing.B) {
 			},
 		},
 		{
-			Spec: v1.ResourceSliceSpec{
+			Spec: resourceapi.ResourceSliceSpec{
 				Pool: resourceapi.ResourcePool{
 					Name:               "pool_1",
 					ResourceSliceCount: 2,
@@ -1111,7 +1110,7 @@ func BenchmarkGetCompleteResourcePools(b *testing.B) {
 			},
 		},
 		{
-			Spec: v1.ResourceSliceSpec{
+			Spec: resourceapi.ResourceSliceSpec{
 				Pool: resourceapi.ResourcePool{
 					Name:               "pool_1",
 					ResourceSliceCount: 2,

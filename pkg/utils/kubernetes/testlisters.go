@@ -79,7 +79,7 @@ func (l *TestNodeLister) Get(name string) (*apiv1.Node, error) {
 			return node, nil
 		}
 	}
-	return nil, fmt.Errorf("Node %s not found", name)
+	return nil, fmt.Errorf("node %s not found", name)
 }
 
 // SetNodes sets nodes in test lister.
@@ -128,7 +128,7 @@ func NewTestDaemonSetLister(dss []*appsv1.DaemonSet) (v1appslister.DaemonSetList
 	for _, ds := range dss {
 		err := store.Add(ds)
 		if err != nil {
-			return nil, fmt.Errorf("Error adding object to cache: %v", err)
+			return nil, fmt.Errorf("error adding object to cache: %v", err)
 		}
 	}
 	return v1appslister.NewDaemonSetLister(store), nil
@@ -140,7 +140,7 @@ func NewTestReplicationControllerLister(rcs []*apiv1.ReplicationController) (v1l
 	for _, rc := range rcs {
 		err := store.Add(rc)
 		if err != nil {
-			return nil, fmt.Errorf("Error adding object to cache: %v", err)
+			return nil, fmt.Errorf("error adding object to cache: %v", err)
 		}
 	}
 	return v1lister.NewReplicationControllerLister(store), nil
@@ -152,7 +152,7 @@ func NewTestJobLister(jobs []*batchv1.Job) (v1batchlister.JobLister, error) {
 	for _, job := range jobs {
 		err := store.Add(job)
 		if err != nil {
-			return nil, fmt.Errorf("Error adding object to cache: %v", err)
+			return nil, fmt.Errorf("error adding object to cache: %v", err)
 		}
 	}
 	return v1batchlister.NewJobLister(store), nil
@@ -164,7 +164,7 @@ func NewTestReplicaSetLister(rss []*appsv1.ReplicaSet) (v1appslister.ReplicaSetL
 	for _, rs := range rss {
 		err := store.Add(rs)
 		if err != nil {
-			return nil, fmt.Errorf("Error adding object to cache: %v", err)
+			return nil, fmt.Errorf("error adding object to cache: %v", err)
 		}
 	}
 	return v1appslister.NewReplicaSetLister(store), nil
@@ -176,7 +176,7 @@ func NewTestStatefulSetLister(sss []*appsv1.StatefulSet) (v1appslister.StatefulS
 	for _, ss := range sss {
 		err := store.Add(ss)
 		if err != nil {
-			return nil, fmt.Errorf("Error adding object to cache: %v", err)
+			return nil, fmt.Errorf("error adding object to cache: %v", err)
 		}
 	}
 	return v1appslister.NewStatefulSetLister(store), nil
@@ -188,7 +188,7 @@ func NewTestConfigMapLister(cms []*apiv1.ConfigMap) (v1lister.ConfigMapLister, e
 	for _, cm := range cms {
 		err := store.Add(cm)
 		if err != nil {
-			return nil, fmt.Errorf("Error adding object to cache: %v", err)
+			return nil, fmt.Errorf("error adding object to cache: %v", err)
 		}
 	}
 	return v1lister.NewConfigMapLister(store), nil

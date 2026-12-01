@@ -119,7 +119,7 @@ func TestScaleDown_PartialFailure(t *testing.T) {
 					"ng-atomic-node-0":    true,
 					"ng-nonatomic-node-0": true,
 				}
-				fakes.KubeClient.Fake.PrependReactor("update", "nodes", func(action k8s_testing.Action) (handled bool, ret apimachineryruntime.Object, err error) {
+				fakes.KubeClient.PrependReactor("update", "nodes", func(action k8s_testing.Action) (handled bool, ret apimachineryruntime.Object, err error) {
 					node := action.(k8s_testing.UpdateAction).GetObject().(*corev1.Node)
 					if failingTaintNodes[node.Name] && taints.HasToBeDeletedTaint(node) {
 						return true, nil, fmt.Errorf("simulated network error updating taint on node %s", node.Name)
@@ -291,7 +291,7 @@ func TestScaleDown_DrainAndMixedAtomicPartialFailure(t *testing.T) {
 				}
 
 				// The fake client doesn't remove evicted pods, so drain would wait until it times out.
-				fakes.KubeClient.Fake.PrependReactor("create", "pods", func(action k8s_testing.Action) (handled bool, ret apimachineryruntime.Object, err error) {
+				fakes.KubeClient.PrependReactor("create", "pods", func(action k8s_testing.Action) (handled bool, ret apimachineryruntime.Object, err error) {
 					if action.GetSubresource() != "eviction" {
 						return false, nil, nil
 					}
@@ -313,7 +313,7 @@ func TestScaleDown_DrainAndMixedAtomicPartialFailure(t *testing.T) {
 					"ng-nonatomic-node-0": true,
 					"ng-drain-node-0":     true,
 				}
-				fakes.KubeClient.Fake.PrependReactor("update", "nodes", func(action k8s_testing.Action) (handled bool, ret apimachineryruntime.Object, err error) {
+				fakes.KubeClient.PrependReactor("update", "nodes", func(action k8s_testing.Action) (handled bool, ret apimachineryruntime.Object, err error) {
 					if !failTaints.Load() {
 						return false, nil, nil
 					}

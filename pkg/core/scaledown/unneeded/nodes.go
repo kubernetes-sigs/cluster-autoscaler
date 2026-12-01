@@ -74,7 +74,7 @@ func (n *Nodes) LoadFromExistingTaints(autoscalingCtx *ca_context.AutoscalingCon
 		return fmt.Errorf("failed to list nodes when initializing unneeded nodes: %v", err)
 	}
 
-	var deletionCandidateStalenessTTL = autoscalingCtx.AutoscalingOptions.NodeDeletionCandidateTTL
+	var deletionCandidateStalenessTTL = autoscalingCtx.NodeDeletionCandidateTTL
 	var nodesWithTaints []simulator.NodeToBeRemoved
 	for _, node := range allNodes {
 		since, err := taints.GetDeletionCandidateTime(node)

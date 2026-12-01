@@ -188,7 +188,7 @@ func formatMessageFromErrors(errs []AutoscalerError, printErrorTypes bool) strin
 		if len(formattedErrs) > 2 {
 			builder.WriteString(", ")
 		}
-		builder.WriteString(fmt.Sprintf("%q", message))
+		fmt.Fprintf(&builder, "%q", message)
 	}
 	builder.WriteString("]")
 	return builder.String()

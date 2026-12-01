@@ -33,8 +33,8 @@ func UpdateSoftDeletionTaints(ctx context.Context, autoscalingCtx *ca_context.Au
 	logger := klog.FromContext(ctx)
 	defer metrics.UpdateDurationFromStart(ctx, metrics.ScaleDownSoftTaintUnneeded, time.Now())
 	b := &budgetTracker{
-		apiCallBudget: autoscalingCtx.AutoscalingOptions.MaxBulkSoftTaintCount,
-		timeBudget:    autoscalingCtx.AutoscalingOptions.MaxBulkSoftTaintTime,
+		apiCallBudget: autoscalingCtx.MaxBulkSoftTaintCount,
+		timeBudget:    autoscalingCtx.MaxBulkSoftTaintTime,
 		startTime:     now(),
 	}
 	for _, node := range neededNodes {

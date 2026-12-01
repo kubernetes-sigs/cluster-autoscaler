@@ -33,7 +33,7 @@ func NewFilterOutExpendablePodListProcessor() *filterOutExpendable {
 
 // Process filters out pods which are expendable and adds pods which is waiting for lower priority pods preemption to the cluster snapshot
 func (p *filterOutExpendable) Process(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, pods []*apiv1.Pod) ([]*apiv1.Pod, error) {
-	expendablePodsPriorityCutoff := autoscalingCtx.AutoscalingOptions.ExpendablePodsPriorityCutoff
+	expendablePodsPriorityCutoff := autoscalingCtx.ExpendablePodsPriorityCutoff
 
 	unschedulablePods := core_utils.FilterOutExpendablePods(pods, expendablePodsPriorityCutoff)
 

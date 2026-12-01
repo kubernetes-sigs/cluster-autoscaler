@@ -18,6 +18,7 @@ package kwok
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -67,7 +68,7 @@ func (nodeGroup *NodeGroup) setTargetSize(size int) {
 // IncreaseSize increases NodeGroup size.
 func (nodeGroup *NodeGroup) IncreaseSize(ctx context.Context, delta int) error {
 	if delta <= 0 {
-		return fmt.Errorf(sizeIncreaseMustBePositiveErr)
+		return errors.New(sizeIncreaseMustBePositiveErr)
 	}
 
 	// Hold the lock for the whole operation so that concurrent size changes
@@ -125,11 +126,11 @@ func (nodeGroup *NodeGroup) DeleteNodes(ctx context.Context, nodes []*apiv1.Node
 
 	size := nodeGroup.targetSize
 	if size <= nodeGroup.MinSize(context.TODO()) {
-		return fmt.Errorf(minSizeReachedErr)
+		return errors.New(minSizeReachedErr)
 	}
 
 	if size-len(nodes) < nodeGroup.MinSize(context.TODO()) {
-		return fmt.Errorf(belowMinSizeErr)
+		return errors.New(belowMinSizeErr)
 	}
 
 	for _, node := range nodes {
@@ -159,7 +160,7 @@ func (nodeGroup *NodeGroup) ForceDeleteNodes(ctx context.Context, nodes []*apiv1
 // request for new nodes that have not been yet fulfilled. Delta should be negative.
 func (nodeGroup *NodeGroup) DecreaseTargetSize(ctx context.Context, delta int) error {
 	if delta >= 0 {
-		return fmt.Errorf(sizeDecreaseMustBeNegativeErr)
+		return errors.New(sizeDecreaseMustBeNegativeErr)
 	}
 
 	nodeGroup.mu.Lock()

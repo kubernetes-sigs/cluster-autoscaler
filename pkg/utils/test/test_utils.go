@@ -47,7 +47,6 @@ func BuildTestPod(name string, cpu int64, mem int64, options ...func(*apiv1.Pod)
 			UID:         types.UID(name),
 			Namespace:   "default",
 			Name:        name,
-			SelfLink:    fmt.Sprintf("/api/v1/namespaces/default/pods/%s", name),
 			Annotations: map[string]string{},
 		},
 		Spec: apiv1.PodSpec{
@@ -154,14 +153,14 @@ func WithNodeName(nodeName string) func(*apiv1.Pod) {
 // WithNamespace sets a namespace to the pod.
 func WithNamespace(namespace string) func(*apiv1.Pod) {
 	return func(pod *apiv1.Pod) {
-		pod.ObjectMeta.Namespace = namespace
+		pod.Namespace = namespace
 	}
 }
 
 // WithLabels sets a Labels to the pod.
 func WithLabels(labels map[string]string) func(*apiv1.Pod) {
 	return func(pod *apiv1.Pod) {
-		pod.ObjectMeta.Labels = maps.Clone(labels)
+		pod.Labels = maps.Clone(labels)
 	}
 }
 
@@ -308,7 +307,6 @@ func BuildTestPodWithEphemeralStorage(name string, cpu, mem, ephemeralStorage in
 			UID:         types.UID(name),
 			Namespace:   "default",
 			Name:        name,
-			SelfLink:    fmt.Sprintf("/api/v1/namespaces/default/pods/%s", name),
 			Annotations: map[string]string{},
 		},
 		Spec: apiv1.PodSpec{
@@ -353,7 +351,7 @@ func SetStaticPodSpec(pod *apiv1.Pod) *apiv1.Pod {
 
 // SetMirrorPodSpec sets pod spec to make it a mirror pod
 func SetMirrorPodSpec(pod *apiv1.Pod) *apiv1.Pod {
-	pod.ObjectMeta.Annotations[kube_types.ConfigMirrorAnnotationKey] = "mirror"
+	pod.Annotations[kube_types.ConfigMirrorAnnotationKey] = "mirror"
 	return pod
 }
 
@@ -429,9 +427,8 @@ func WithNodeLabels(labels map[string]string) NodeOption {
 func BuildTestNode(name string, millicpuCapacity int64, memCapacity int64, opts ...NodeOption) *apiv1.Node {
 	node := &apiv1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:     name,
-			SelfLink: fmt.Sprintf("/api/v1/nodes/%s", name),
-			Labels:   map[string]string{},
+			Name:   name,
+			Labels: map[string]string{},
 		},
 		Spec: apiv1.NodeSpec{
 			ProviderID: name,

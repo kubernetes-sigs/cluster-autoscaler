@@ -100,7 +100,7 @@ func (se *schedulingError) Error() string {
 		}
 		msg = fmt.Sprintf("predicate %q didn't pass (%s)", se.FailingPredicateName(), strings.Join(details, "; "))
 	case NoNodesPassingPredicatesFoundError:
-		msg = fmt.Sprintf("couldn't find a matching Node with passing predicates")
+		msg = "couldn't find a matching Node with passing predicates"
 	default:
 		msg = fmt.Sprintf("SchedulingErrorType type %v unknown - this shouldn't happen", se.errorType)
 	}

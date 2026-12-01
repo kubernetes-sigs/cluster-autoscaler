@@ -229,7 +229,7 @@ kwok:
 
 func TestLoadConfigFile(t *testing.T) {
 	fakeClient := &fake.Clientset{}
-	fakeClient.Fake.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
 		getAction := action.(core.GetAction)
 
 		if getAction == nil {

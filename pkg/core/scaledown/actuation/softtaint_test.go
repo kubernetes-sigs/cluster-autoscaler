@@ -134,7 +134,7 @@ func TestSoftTaintTimeLimit(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Move time forward when updating
-	fakeClient.Fake.PrependReactor("update", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+	fakeClient.PrependReactor("update", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		currentTime = currentTime.Add(updateTime)
 		klog.Infof("currentTime after update by %v is %v", updateTime, currentTime)
 		return false, nil, nil

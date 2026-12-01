@@ -1053,9 +1053,7 @@ func testPodsWithMixedAdminAccessClaims(driverName, poolName, nodeName string, d
 func mergeLists[T any](sliceLists ...[]T) []T {
 	var result []T
 	for _, sliceList := range sliceLists {
-		for _, slice := range sliceList {
-			result = append(result, slice)
-		}
+		result = append(result, sliceList...)
 	}
 	return result
 }

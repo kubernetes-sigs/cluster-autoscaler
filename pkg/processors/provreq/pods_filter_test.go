@@ -24,7 +24,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
-	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"k8s.io/client-go/tools/record"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
@@ -47,24 +46,24 @@ func TestProvisioningRequestPodsFilter(t *testing.T) {
 		expectedUnscheduledPods []*apiv1.Pod
 	}{
 		"ProvisioningRequest consumer is filtered out": {
-			unschedulableCandidates: []*corev1.Pod{prPod1, pod1},
-			expectedUnscheduledPods: []*corev1.Pod{pod1},
+			unschedulableCandidates: []*apiv1.Pod{prPod1, pod1},
+			expectedUnscheduledPods: []*apiv1.Pod{pod1},
 		},
 		"Different ProvisioningRequest consumers are filtered out": {
-			unschedulableCandidates: []*corev1.Pod{prPod1, prPod2, pod1},
-			expectedUnscheduledPods: []*corev1.Pod{pod1},
+			unschedulableCandidates: []*apiv1.Pod{prPod1, prPod2, pod1},
+			expectedUnscheduledPods: []*apiv1.Pod{pod1},
 		},
 		"No pod is filtered": {
-			unschedulableCandidates: []*corev1.Pod{pod1, pod2},
-			expectedUnscheduledPods: []*corev1.Pod{pod1, pod2},
+			unschedulableCandidates: []*apiv1.Pod{pod1, pod2},
+			expectedUnscheduledPods: []*apiv1.Pod{pod1, pod2},
 		},
 		"Empty unschedulable pods list": {
-			unschedulableCandidates: []*corev1.Pod{},
-			expectedUnscheduledPods: []*corev1.Pod{},
+			unschedulableCandidates: []*apiv1.Pod{},
+			expectedUnscheduledPods: []*apiv1.Pod{},
 		},
 		"All ProvisioningRequest consumers are filtered out": {
-			unschedulableCandidates: []*corev1.Pod{prPod1, prPod2},
-			expectedUnscheduledPods: []*corev1.Pod{},
+			unschedulableCandidates: []*apiv1.Pod{prPod1, prPod2},
+			expectedUnscheduledPods: []*apiv1.Pod{},
 		},
 	}
 	for _, test := range testCases {
@@ -73,7 +72,7 @@ func TestProvisioningRequestPodsFilter(t *testing.T) {
 		filter := NewProvisioningRequestPodsFilter(NewDefautlEventManager())
 		got, _ := filter.Process(context.Background(), autoscalingCtx, test.unschedulableCandidates)
 		assert.ElementsMatch(t, got, test.expectedUnscheduledPods)
-		if len(test.expectedUnscheduledPods) < len(test.expectedUnscheduledPods) {
+		if len(test.expectedUnscheduledPods) < len(test.unschedulableCandidates) {
 			select {
 			case event := <-eventRecorder.Events:
 				assert.Contains(t, event, "Unschedulable pod didn't trigger scale-up, because it's consuming ProvisioningRequest default/pr-class")
@@ -90,7 +89,7 @@ func TestEventManager(t *testing.T) {
 	prFilter := NewProvisioningRequestPodsFilter(eventManager)
 	eventRecorder := record.NewFakeRecorder(10)
 	autoscalingCtx := &ca_context.AutoscalingContext{AutoscalingKubeClients: ca_context.AutoscalingKubeClients{Recorder: eventRecorder}}
-	unscheduledPods := []*corev1.Pod{BuildTestPod("pod", 500, 10)}
+	unscheduledPods := []*apiv1.Pod{BuildTestPod("pod", 500, 10)}
 
 	for i := 0; i < 10; i++ {
 		prPod := BuildTestPod(fmt.Sprintf("pr-pod-%d", i), 10, 10)

@@ -19,7 +19,6 @@ package fake
 import (
 	"context"
 	apiv1 "k8s.io/api/core/v1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
@@ -56,7 +55,7 @@ func (k *Kubernetes) DeleteNode(name string) {
 }
 
 // Nodes lists all available nodes.
-func (k *Kubernetes) Nodes() *corev1.NodeList {
+func (k *Kubernetes) Nodes() *apiv1.NodeList {
 	nodes, _ := k.Client.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
 	return nodes
 }

@@ -1396,7 +1396,7 @@ func runStartDeletionTest(t *testing.T, tc startDeletionTestCase, force bool) {
 	ds := generateDaemonSet()
 
 	// We're faking the whole k8s client, and some of the code needs to get live nodes and pods, so GET on nodes and pods has to be set up.
-	fakeClient.Fake.AddReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		nodesLock.Lock()
 		defer nodesLock.Unlock()
 		getAction := action.(core.GetAction)
@@ -1406,12 +1406,12 @@ func runStartDeletionTest(t *testing.T, tc startDeletionTestCase, force bool) {
 		}
 		return true, node.DeepCopy(), nil
 	})
-	fakeClient.Fake.AddReactor("get", "pods",
+	fakeClient.AddReactor("get", "pods",
 		func(action core.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.NewNotFound(apiv1.Resource("pod"), "whatever")
 		})
 	// Hook node update to gather all taint updates, and to fail the update for certain nodes to simulate errors.
-	fakeClient.Fake.AddReactor("update", "nodes",
+	fakeClient.AddReactor("update", "nodes",
 		func(action core.Action) (bool, runtime.Object, error) {
 			nodesLock.Lock()
 			defer nodesLock.Unlock()
@@ -1424,15 +1424,13 @@ func runStartDeletionTest(t *testing.T, tc startDeletionTestCase, force bool) {
 			nt := nodeTaints{
 				nodeName: obj.Name,
 			}
-			for _, taint := range obj.Spec.Taints {
-				nt.taints = append(nt.taints, taint)
-			}
+			nt.taints = append(nt.taints, obj.Spec.Taints...)
 			taintUpdates <- nt
 			nodesByName[obj.Name] = obj.DeepCopy()
 			return true, obj, nil
 		})
 	// Hook eviction creation to gather which pods were evicted, and to fail the eviction for certain pods to simulate errors.
-	fakeClient.Fake.AddReactor("create", "pods",
+	fakeClient.AddReactor("create", "pods",
 		func(action core.Action) (bool, runtime.Object, error) {
 			createAction := action.(core.CreateAction)
 			if createAction == nil {
@@ -1706,12 +1704,12 @@ func newTaintNodesTestActuator(t *testing.T, nodes []*apiv1.Node, failingNodes m
 	}
 	updateAttempts := 0
 	fakeClient := &fake.Clientset{}
-	fakeClient.Fake.AddReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return true, nodesByName[action.(core.GetAction).GetName()].DeepCopy(), nil
 	})
-	fakeClient.Fake.AddReactor("update", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("update", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		updateAttempts++
@@ -1999,13 +1997,14 @@ func TestStartDeletionInBatchBasic(t *testing.T) {
 				"test-ng-2": 0,
 				"test-ng-3": 0,
 			}
+		waitForDeletions:
 			for i := 0; i < wantDeletedNodes; i++ {
 				select {
 				case ngId := <-deletedResult:
 					gotDeletedNodes[ngId]++
 				case <-time.After(1 * time.Second):
 					t.Errorf("Timeout while waiting for deleted nodes.")
-					break
+					break waitForDeletions
 				}
 			}
 			if diff := cmp.Diff(test.wantSuccessfulDeletion, gotDeletedNodes); diff != "" {
@@ -2116,7 +2115,6 @@ func generateDaemonSet() *appsv1.DaemonSet {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "ds",
 			Namespace: "default",
-			SelfLink:  "/apiv1s/apps/v1/namespaces/default/daemonsets/ds",
 		},
 	}
 }

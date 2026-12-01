@@ -24,7 +24,6 @@ import (
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator"
 
-	"k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
 	_ "k8s.io/component-base/metrics/prometheus/restclient" // for client-go metrics registration
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/errors"
@@ -165,7 +164,7 @@ const (
 )
 
 type caMetrics struct {
-	registry metrics.KubeRegistry
+	registry k8smetrics.KubeRegistry
 
 	clusterSafeToAutoscale *k8smetrics.Gauge
 	nodesCount             *k8smetrics.GaugeVec
@@ -187,7 +186,7 @@ type caMetrics struct {
 	// Metrics related to autoscaler execution
 	lastActivity            *k8smetrics.GaugeVec
 	functionDuration        *k8smetrics.HistogramVec
-	functionDurationSummary *k8smetrics.SummaryVec
+	functionDurationSummary *k8smetrics.SummaryVec //nolint:staticcheck // SA1019: function_duration_quantile_seconds is exported as a summary.
 	pendingNodeDeletions    *k8smetrics.Gauge
 
 	// Metrics related to autoscaler operations
@@ -361,6 +360,7 @@ func newCaMetrics() *caMetrics {
 			}, []string{"function"},
 		),
 
+		//nolint:staticcheck // SA1019: function_duration_quantile_seconds is exported as a summary.
 		functionDurationSummary: k8smetrics.NewSummaryVec(
 			&k8smetrics.SummaryOpts{
 				Namespace: caNamespace,
@@ -692,7 +692,7 @@ func (m *caMetrics) InitMetrics() {
 // UpdateDurationFromStart records the duration of the step identified by the
 // label using start time
 func (m *caMetrics) UpdateDurationFromStart(ctx context.Context, label FunctionLabel, start time.Time) {
-	duration := time.Now().Sub(start)
+	duration := time.Since(start)
 	m.UpdateDuration(ctx, label, duration)
 }
 

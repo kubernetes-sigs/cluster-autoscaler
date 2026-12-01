@@ -125,7 +125,7 @@ func TestQueryNodes(t *testing.T) {
 	val, err := GetToBeDeletedTime(updatedNode)
 	assert.NoError(t, err)
 	assert.NotNil(t, val)
-	assert.True(t, time.Now().Sub(*val) < 10*time.Second)
+	assert.True(t, time.Since(*val) < 10*time.Second)
 }
 
 func TestSoftQueryNodes(t *testing.T) {
@@ -141,7 +141,7 @@ func TestSoftQueryNodes(t *testing.T) {
 	val, err := GetDeletionCandidateTime(updatedNode)
 	assert.NoError(t, err)
 	assert.NotNil(t, val)
-	assert.True(t, time.Now().Sub(*val) < 10*time.Second)
+	assert.True(t, time.Since(*val) < 10*time.Second)
 }
 
 func TestCleanNodes(t *testing.T) {
@@ -346,7 +346,7 @@ func buildFakeClientWithConflicts(t *testing.T, nodes ...*apiv1.Node) *fake.Clie
 
 	// return a 'Conflict' error on the first upadte, then pass it through, then return a Conflict again
 	var returnedConflict int32
-	fakeClient.Fake.PrependReactor("update", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.PrependReactor("update", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		update := action.(core.UpdateAction)
 		obj := update.GetObject().(*apiv1.Node)
 
@@ -1005,7 +1005,7 @@ func TestAddTaintsKeepsApiErrorOnGetFailure(t *testing.T) {
 	// The taint is already present, so AddTaints refreshes the node with Get before skipping the update.
 	n.Spec.Taints = []apiv1.Taint{{Key: "t1", Effect: apiv1.TaintEffectNoSchedule}}
 	fakeClient := buildFakeClient(t, n)
-	fakeClient.Fake.PrependReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.PrependReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.NewTooManyRequests("throttled", 1)
 	})
 
@@ -1018,7 +1018,7 @@ func TestCleanTaintsKeepsApiErrorOnGetFailure(t *testing.T) {
 	n := BuildTestNode("node", 1000, 1000)
 	// The taint is already absent, so CleanTaints refreshes the node with Get before skipping the update.
 	fakeClient := buildFakeClient(t, n)
-	fakeClient.Fake.PrependReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.PrependReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.NewTooManyRequests("throttled", 1)
 	})
 

@@ -67,7 +67,7 @@ func resourceListWithinTolerance(qtyList []resource.Quantity, maxDifferenceRatio
 func compareLabels(nodes []*framework.NodeInfo, ignoredLabels map[string]bool) bool {
 	labels := make(map[string][]string)
 	for _, node := range nodes {
-		for label, value := range node.Node().ObjectMeta.Labels {
+		for label, value := range node.Node().Labels {
 			ignore, _ := ignoredLabels[label]
 			if !ignore {
 				labels[label] = append(labels[label], value)

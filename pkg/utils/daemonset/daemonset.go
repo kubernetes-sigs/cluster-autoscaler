@@ -45,7 +45,7 @@ func GetDaemonSetPodsForNode(nodeInfo *framework.NodeInfo, daemonsets []*appsv1.
 			pod := daemon.NewPod(ds, nodeInfo.Node().Name)
 			pod.Name = fmt.Sprintf("%s-pod-%d", ds.Name, rand.Int63())
 			ptrVal := true
-			pod.ObjectMeta.OwnerReferences = []metav1.OwnerReference{
+			pod.OwnerReferences = []metav1.OwnerReference{
 				{Kind: "DaemonSet", UID: ds.UID, Name: ds.Name, Controller: &ptrVal},
 			}
 			result = append(result, framework.NewPodInfo(pod, nil))

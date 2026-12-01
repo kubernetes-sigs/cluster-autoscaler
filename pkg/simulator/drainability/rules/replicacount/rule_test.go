@@ -43,7 +43,6 @@ func TestDrainable(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rc",
 				Namespace: "default",
-				SelfLink:  "api/v1/namespaces/default/replicationcontrollers/rc",
 			},
 			Spec: apiv1.ReplicationControllerSpec{
 				Replicas: &replicas,
@@ -53,28 +52,24 @@ func TestDrainable(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "ds",
 				Namespace: "default",
-				SelfLink:  "/apiv1s/apps/v1/namespaces/default/daemonsets/ds",
 			},
 		}
 		job = batchv1.Job{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "job",
 				Namespace: "default",
-				SelfLink:  "/apiv1s/batch/v1/namespaces/default/jobs/job",
 			},
 		}
 		statefulset = appsv1.StatefulSet{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "ss",
 				Namespace: "default",
-				SelfLink:  "/apiv1s/apps/v1/namespaces/default/statefulsets/ss",
 			},
 		}
 		rs = appsv1.ReplicaSet{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rs",
 				Namespace: "default",
-				SelfLink:  "api/v1/namespaces/default/replicasets/rs",
 			},
 			Spec: appsv1.ReplicaSetSpec{
 				Replicas: &replicas,

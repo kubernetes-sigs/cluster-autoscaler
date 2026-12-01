@@ -54,10 +54,10 @@ func TestPriorityEvictor(t *testing.T) {
 
 	SetNodeReadyState(n1, true, time.Time{})
 
-	fakeClient.Fake.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.NewNotFound(apiv1.Resource("pod"), "whatever")
 	})
-	fakeClient.Fake.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+	fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
 		createAction := action.(core.CreateAction)
 		if createAction == nil {
 			return false, nil, nil

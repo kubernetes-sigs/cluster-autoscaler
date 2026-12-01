@@ -1188,7 +1188,7 @@ func TestCloudProviderDeletedNodes(t *testing.T) {
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
-	now.Add(time.Minute)
+	now = now.Add(time.Minute)
 	err := clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng1_2, noNgNode}, now)
 
 	// Nodes are registered correctly between Kubernetes and cloud provider.
@@ -1201,7 +1201,7 @@ func TestCloudProviderDeletedNodes(t *testing.T) {
 	assert.NoError(t, err)
 	provider.DeleteNode(ng1_2)
 	clusterstate.InvalidateNodeInstancesCacheEntry(context.Background(), nodeGroup)
-	now.Add(time.Minute)
+	now = now.Add(time.Minute)
 
 	err = clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng1_2, noNgNode}, now)
 	assert.NoError(t, err)
@@ -1210,7 +1210,7 @@ func TestCloudProviderDeletedNodes(t *testing.T) {
 	assert.Equal(t, 1, len(clusterstate.GetClusterReadiness().Deleted))
 
 	// The node is removed from Kubernetes
-	now.Add(time.Minute)
+	now = now.Add(time.Minute)
 
 	err = clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, noNgNode}, now)
 	assert.NoError(t, err)
@@ -1222,7 +1222,7 @@ func TestCloudProviderDeletedNodes(t *testing.T) {
 	ng1_3.Spec.ProviderID = "ng1-3"
 	provider.AddNode("ng1", ng1_3)
 	clusterstate.InvalidateNodeInstancesCacheEntry(context.Background(), nodeGroup)
-	now.Add(time.Minute)
+	now = now.Add(time.Minute)
 
 	err = clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng1_3, noNgNode}, now)
 	assert.NoError(t, err)
@@ -1234,7 +1234,7 @@ func TestCloudProviderDeletedNodes(t *testing.T) {
 	assert.NoError(t, err)
 	provider.DeleteNode(ng1_3)
 	clusterstate.InvalidateNodeInstancesCacheEntry(context.Background(), nodeGroup)
-	now.Add(time.Minute)
+	now = now.Add(time.Minute)
 
 	err = clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, noNgNode, ng1_3}, now)
 	assert.NoError(t, err)
@@ -1244,7 +1244,7 @@ func TestCloudProviderDeletedNodes(t *testing.T) {
 
 	// Confirm that previously identified deleted Cloud Provider nodes are still included
 	// until it is removed from Kubernetes
-	now.Add(time.Minute)
+	now = now.Add(time.Minute)
 
 	err = clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, noNgNode, ng1_3}, now)
 	assert.NoError(t, err)
@@ -1253,7 +1253,7 @@ func TestCloudProviderDeletedNodes(t *testing.T) {
 	assert.Equal(t, 1, len(clusterstate.GetClusterReadiness().Deleted))
 
 	// The node is removed from Kubernetes
-	now.Add(time.Minute)
+	now = now.Add(time.Minute)
 
 	err = clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, noNgNode}, now)
 	assert.NoError(t, err)

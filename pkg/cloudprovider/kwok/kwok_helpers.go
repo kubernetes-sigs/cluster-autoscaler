@@ -30,7 +30,6 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -77,7 +76,7 @@ func LoadNodeTemplatesFromConfigMap(configMapName string,
 	currentNamespace := getCurrentNamespace()
 	nodeTemplates := []*apiv1.Node{}
 
-	c, err := kubeClient.CoreV1().ConfigMaps(currentNamespace).Get(context.Background(), configMapName, v1.GetOptions{})
+	c, err := kubeClient.CoreV1().ConfigMaps(currentNamespace).Get(context.Background(), configMapName, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get configmap '%s': %v", configMapName, err)
 	}
@@ -196,7 +195,7 @@ func sanitizeNode(no *apiv1.Node) {
 	no.ResourceVersion = ""
 	no.Generation = 0
 	no.UID = ""
-	no.CreationTimestamp = v1.Time{}
+	no.CreationTimestamp = metav1.Time{}
 	no.Status.NodeInfo.KubeletVersion = "fake"
 
 }

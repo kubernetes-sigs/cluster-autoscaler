@@ -83,20 +83,20 @@ type Planner struct {
 
 // New creates a new Planner object.
 func New(autoscalingCtx *ca_context.AutoscalingContext, processors *processors.AutoscalingProcessors, deleteOptions options.NodeDeleteOptions, drainabilityRules rules.Rules, quotasTrackerFactory *resourcequotas.TrackerFactory) *Planner {
-	minUpdateInterval := autoscalingCtx.AutoscalingOptions.NodeGroupDefaults.ScaleDownUnneededTime
+	minUpdateInterval := autoscalingCtx.NodeGroupDefaults.ScaleDownUnneededTime
 	if minUpdateInterval == 0*time.Nanosecond {
 		minUpdateInterval = 1 * time.Nanosecond
 	}
 
 	unneededNodes := unneeded.NewNodes(processors.NodeGroupConfigProcessor)
-	if autoscalingCtx.AutoscalingOptions.NodeDeletionCandidateTTL != 0 {
+	if autoscalingCtx.NodeDeletionCandidateTTL != 0 {
 		if err := unneededNodes.LoadFromExistingTaints(autoscalingCtx, time.Now()); err != nil {
 			klog.ErrorS(err, "Failed to load unneeded nodes from existing taints")
 		}
 	}
 
 	var maxNodeSkipEvalTime *nodeevaltracker.MaxNodeSkipEvalTime
-	if autoscalingCtx.AutoscalingOptions.MaxNodeSkipEvalTimeTrackerEnabled {
+	if autoscalingCtx.MaxNodeSkipEvalTimeTrackerEnabled {
 		maxNodeSkipEvalTime = nodeevaltracker.NewMaxNodeSkipEvalTime(time.Now())
 	}
 
@@ -292,7 +292,7 @@ func (p *Planner) injectPods(pods []*apiv1.Pod) error {
 // removed or if there are reasons preventing that.
 func (p *Planner) categorizeNodes(ctx context.Context, podDestinations map[string]bool, scaleDownCandidates []*apiv1.Node) {
 	logger := klog.FromContext(ctx)
-	unremovableTimeout := p.latestUpdate.Add(p.autoscalingCtx.AutoscalingOptions.UnremovableNodeRecheckTimeout)
+	unremovableTimeout := p.latestUpdate.Add(p.autoscalingCtx.UnremovableNodeRecheckTimeout)
 	unremovableCount := 0
 	var removableList []simulator.NodeToBeRemoved
 	atomicScaleDownNodesCount := 0
@@ -392,12 +392,12 @@ func (p *Planner) atomicScaleDownNode(ctx context.Context, node *simulator.NodeT
 // of unneeded nodes shouldn't really exceed N*U/I - scale down will not be
 // able to keep up with removing them anyway.
 func (p *Planner) unneededNodesLimit() int {
-	n := p.autoscalingCtx.AutoscalingOptions.MaxScaleDownParallelism
+	n := p.autoscalingCtx.MaxScaleDownParallelism
 	extraBuffer := n
 	limit := len(p.unneededNodes.AsList()) + n + extraBuffer
 	// TODO(x13n): Use moving average instead of min.
 	loopInterval := int64(p.minUpdateInterval)
-	u := int64(p.autoscalingCtx.AutoscalingOptions.NodeGroupDefaults.ScaleDownUnneededTime)
+	u := int64(p.autoscalingCtx.NodeGroupDefaults.ScaleDownUnneededTime)
 	if u < loopInterval {
 		u = loopInterval
 	}

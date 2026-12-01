@@ -21,7 +21,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
-	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"sigs.k8s.io/cluster-autoscaler/pkg/provisioningrequest/pods"
 	testutils "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
@@ -42,19 +41,19 @@ func TestProvisioningRequestScaleUpEnforcer(t *testing.T) {
 		want              bool
 	}{
 		"Any pod with ProvisioningRequest annotation key forces scale up": {
-			unschedulablePods: []*corev1.Pod{prPod1, pod1},
+			unschedulablePods: []*apiv1.Pod{prPod1, pod1},
 			want:              true,
 		},
 		"Any pod with ProvisioningRequest deprecated annotation key forces scale up": {
-			unschedulablePods: []*corev1.Pod{prPod2, pod1},
+			unschedulablePods: []*apiv1.Pod{prPod2, pod1},
 			want:              true,
 		},
 		"Pod without ProvisioningRequest annotation key don't force scale up": {
-			unschedulablePods: []*corev1.Pod{pod1, pod2},
+			unschedulablePods: []*apiv1.Pod{pod1, pod2},
 			want:              false,
 		},
 		"No pods don't force scale up": {
-			unschedulablePods: []*corev1.Pod{},
+			unschedulablePods: []*apiv1.Pod{},
 			want:              false,
 		},
 	}

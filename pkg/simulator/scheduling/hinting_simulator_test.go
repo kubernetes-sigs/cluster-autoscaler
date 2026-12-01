@@ -381,7 +381,7 @@ func nodeNameForPod(t *testing.T, clusterSnapshot clustersnapshot.ClusterSnapsho
 	assert.NoError(t, err)
 	for _, ni := range nis {
 		for _, pi := range ni.Pods() {
-			if pi.Pod.Name == pod {
+			if pi.Name == pod {
 				return ni.Node().Name
 			}
 		}

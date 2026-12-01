@@ -98,7 +98,7 @@ func NewActuator(autoscalingCtx *ca_context.AutoscalingContext, scaleStateNotifi
 		deleteOptions:              deleteOptions,
 		drainabilityRules:          drainabilityRules,
 		configGetter:               configGetter,
-		scaledownDelayCalculator:   newNodeDelayAfterTaintCalculator(autoscalingCtx.NodeDeleteDelayAfterTaint, autoscalingCtx.AutoscalingOptions.DynamicNodeDeleteDelayAfterTaintEnabled),
+		scaledownDelayCalculator:   newNodeDelayAfterTaintCalculator(autoscalingCtx.NodeDeleteDelayAfterTaint, autoscalingCtx.DynamicNodeDeleteDelayAfterTaintEnabled),
 		maxConcurrentNodesTainting: max(autoscalingCtx.MaxConcurrentNodesTainting, 1),
 	}
 }
@@ -154,7 +154,7 @@ func (a *Actuator) startDeletion(ctx context.Context, empty, drain []*apiv1.Node
 		croppedNodesCount += len(bucket.Nodes)
 	}
 	klog.FromContext(ctx).V(0).Info("Scale-down: selected nodes to scale down", "nodeCount", croppedNodesCount)
-	latencyTracker := a.scaledownDelayCalculator.startLatencyTracker(ctx, a.autoscalingCtx.AutoscalingKubeClients.ListerRegistry.AllNodeLister(), croppedNodesCount)
+	latencyTracker := a.scaledownDelayCalculator.startLatencyTracker(ctx, a.autoscalingCtx.AllNodeLister(), croppedNodesCount)
 	tainted, err := a.taintNodesSync(ctx, bucketsToDelete, latencyTracker)
 
 	latencyTracker.stopWaitingForNodes(nodeNames(tainted.nodesToClean))

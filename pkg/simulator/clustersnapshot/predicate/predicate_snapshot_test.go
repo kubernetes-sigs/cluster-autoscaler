@@ -162,9 +162,7 @@ func startSnapshot(t *testing.T, snapshotFactory func() (clustersnapshot.Cluster
 	assert.NoError(t, err)
 	var pods []*apiv1.Pod
 	for _, nodePods := range state.podsByNode {
-		for _, pod := range nodePods {
-			pods = append(pods, pod)
-		}
+		pods = append(pods, nodePods...)
 	}
 
 	draSnapshot := drasnapshot.CloneTestSnapshot(state.draSnapshot)
@@ -1489,7 +1487,7 @@ func TestSetClusterState(t *testing.T) {
 
 	extraNodes := clustersnapshot.CreateTestNodesWithPrefix("extra", extraNodeCount)
 
-	allNodes := make([]*apiv1.Node, len(nodes)+len(extraNodes), len(nodes)+len(extraNodes))
+	allNodes := make([]*apiv1.Node, len(nodes)+len(extraNodes))
 	copy(allNodes, nodes)
 	copy(allNodes[len(nodes):], extraNodes)
 

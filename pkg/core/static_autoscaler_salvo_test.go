@@ -135,7 +135,7 @@ func TestStaticAutoscalerSalvoScaleUp(t *testing.T) {
 		mock.AssertExpectationsForObjects(t, onScaleUpMock)
 
 		// Verify that virtual upcoming nodes were correctly injected for both node groups
-		nodeInfos, snapErr := autoscaler.AutoscalingContext.ClusterSnapshot.ListNodeInfos()
+		nodeInfos, snapErr := autoscaler.ClusterSnapshot.ListNodeInfos()
 		assert.NoError(t, snapErr)
 
 		var node1Info, node2Info *framework.NodeInfo

@@ -185,10 +185,10 @@ func TestIsAwsNodeInfoSimilar(t *testing.T) {
 		},
 	} {
 		t.Run(tc.description, func(t *testing.T) {
-			node1.ObjectMeta.Labels[tc.label] = tc.value1
-			node2.ObjectMeta.Labels[tc.label] = tc.value2
+			node1.Labels[tc.label] = tc.value1
+			node2.Labels[tc.label] = tc.value2
 			if tc.removeOneLabel {
-				delete(node2.ObjectMeta.Labels, tc.label)
+				delete(node2.Labels, tc.label)
 			}
 			checkNodesSimilar(t, node1, node2, comparator, true)
 		})

@@ -66,10 +66,7 @@ func (f *podTemplateGenerationChangedFilter) podTemplateGenerationChanged(ctx co
 	podTemplateGeneration := podTemplate.Generation
 	bufferTemplateGeneration := *buffer.Status.PodTemplateGeneration
 
-	if podTemplateGeneration != bufferTemplateGeneration {
-		return true
-	}
-	return false
+	return podTemplateGeneration != bufferTemplateGeneration
 }
 
 // CleanUp cleans up the filter's internal structures.
