@@ -20,55 +20,47 @@ import (
 	"time"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
-	"sigs.k8s.io/cluster-autoscaler/pkg/estimator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/units"
 )
 
-// DefaultAutoscalingOptions provides the baseline configuration for all tests.
-var DefaultAutoscalingOptions = config.AutoscalingOptions{
-	NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-		ScaleDownUnneededTime:         time.Second,
-		ScaleDownUnreadyTime:          time.Minute,
-		ScaleDownUtilizationThreshold: 0.5,
-		MaxNodeProvisionTime:          10 * time.Second,
-	},
-	MaxTotalUnreadyPercentage:  1,
-	OkTotalUnreadyCount:        100000,
-	EstimatorName:              estimator.BinpackingEstimatorName,
-	EnforceNodeGroupMinSize:    true,
-	ScaleDownSimulationTimeout: 24 * time.Hour,
-	ScaleDownDelayAfterAdd:     0,
-	ScaleDownDelayAfterDelete:  0,
-	ScaleDownDelayAfterFailure: 0,
-	MaxScaleDownParallelism:    10,
-	MaxDrainParallelism:        1,
-	MaxConcurrentNodesTainting: 5,
-	ScaleDownDelayTypeLocal:    true,
-	ScaleDownEnabled:           true,
-	MaxNodesTotal:              10000,
-	MaxCoresTotal:              100000,             // WARN: This setting isn't actually used by the fake CloudProvider.GetResourceLimiter(), there's a separate config there.
-	MaxMemoryTotal:             100000 * units.GiB, // WARN: This setting isn't actually used by the fake CloudProvider.GetResourceLimiter(), there's a separate config there.
-	ExpanderNames:              "least-waste",
-	ScaleUpFromZero:            true,
-	FrequentLoopsEnabled:       true,
-	ClusterName:                "cluster-test",
-	MaxBinpackingTime:          10 * time.Second,
-	PredicateParallelism:       1,
+// defaultAutoscalingOptions provides the baseline configuration for all tests.
+func defaultAutoscalingOptions() config.AutoscalingOptions {
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.ScaleDownUnneededTime = time.Second
+	opts.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+	opts.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	opts.MaxTotalUnreadyPercentage = 1
+	opts.OkTotalUnreadyCount = 100000
+	opts.EnforceNodeGroupMinSize = true
+	opts.ScaleDownSimulationTimeout = 24 * time.Hour
+	opts.ScaleDownDelayAfterAdd = 0
+	opts.ScaleDownDelayAfterDelete = 0
+	opts.ScaleDownDelayAfterFailure = 0
+	opts.ScaleDownDelayTypeLocal = true
+	opts.NodeDeleteDelayAfterTaint = 0
+	opts.MaxNodesTotal = 10000
+	opts.MaxCoresTotal = 100000              // WARN: This setting isn't actually used by the fake CloudProvider.GetResourceLimiter(), there's a separate config there.
+	opts.MaxMemoryTotal = 100000 * units.GiB // WARN: This setting isn't actually used by the fake CloudProvider.GetResourceLimiter(), there's a separate config there.
+	opts.ClusterName = "cluster-test"
+	opts.MaxBinpackingTime = 10 * time.Second
+	opts.PredicateParallelism = 1
+	return opts
 }
 
 // TestConfig is the "blueprint" for a test. It defines the entire
 // initial state of the world before the test runs.
 type TestConfig struct {
-	// BaseOptions can be set to DefaultAutoscalingOptions or a custom base.
+	// BaseOptions can be set to defaultAutoscalingOptions or a custom base.
 	BaseOptions *config.AutoscalingOptions
 	// OptionsOverrides allows adding options overrides.
 	OptionsOverrides []AutoscalingOptionOverride
 }
 
-// NewTestConfig creates a test config pre-populated with DefaultAutoscalingOptions.
+// NewTestConfig creates a test config pre-populated with defaultAutoscalingOptions.
 func NewTestConfig() *TestConfig {
+	opts := defaultAutoscalingOptions()
 	return &TestConfig{
-		BaseOptions:      &DefaultAutoscalingOptions,
+		BaseOptions:      &opts,
 		OptionsOverrides: []AutoscalingOptionOverride{},
 	}
 }
@@ -88,7 +80,7 @@ func (c *TestConfig) ResolveOptions() config.AutoscalingOptions {
 	if c.BaseOptions != nil {
 		opts = *c.BaseOptions
 	} else {
-		opts = DefaultAutoscalingOptions
+		opts = defaultAutoscalingOptions()
 	}
 
 	for _, override := range c.OptionsOverrides {
