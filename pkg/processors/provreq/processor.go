@@ -18,6 +18,7 @@ package provreq
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -165,22 +166,27 @@ func (p *provReqProcessor) bookCapacity(ctx context.Context, autoscalingCtx *ca_
 		if !conditions.ShouldCapacityBeBooked(ctx, provReq, p.checkCapacityProcessorInstance) {
 			continue
 		}
-		// All pods already scheduled
-		if scheduledPods[provReq.Namespace+"/"+provReq.Name] >= provReq.PodCount() {
+		allowedPodSets := allowedPodSetsForProvReq(ctx, provReq)
+		bookedPodCount := bookedPodCountForProvReq(provReq, allowedPodSets)
+		if bookedPodCount == 0 {
+			continue
+		}
+		// All booked pods already scheduled
+		if scheduledPods[provReq.Namespace+"/"+provReq.Name] >= bookedPodCount {
 			conditions.AddOrUpdateCondition(ctx, provReq, v1.BookingExpired, metav1.ConditionTrue, conditions.CapacityBookingConsumedReason, conditions.CapacityBookingConsumedMsg, metav1.NewTime(p.now()))
 			if _, err := p.client.UpdateProvisioningRequest(ctx, provReq.ProvisioningRequest); err != nil {
 				logger.Error(err, "Failed to add BookingExpired condition to ProvReq", "provReq", klog.KObj(provReq))
 			}
 			continue
 		}
-		pods, err := provreq_pods.PodsForProvisioningRequest(provReq)
+		pods, err := provreq_pods.PodsForProvisioningRequestPodSets(provReq, allowedPodSets)
 		if err != nil {
 			// ClusterAutoscaler was able to create pods before, so we shouldn't have error here.
 			// If there is an error, mark PR as invalid, because we won't be able to book capacity
 			// for it anyway.
 			conditions.AddOrUpdateCondition(ctx, provReq, v1.Failed, metav1.ConditionTrue, conditions.FailedToBookCapacityReason, fmt.Sprintf("Couldn't create pods, err: %v", err), metav1.Now())
 			if _, err := p.client.UpdateProvisioningRequest(ctx, provReq.ProvisioningRequest); err != nil {
-				logger.Error(err, "failed to add Accepted condition to ProvReq", "provReq", klog.KObj(provReq))
+				logger.Error(err, "failed to add Failed condition to ProvReq", "provReq", klog.KObj(provReq))
 			}
 			continue
 		}
@@ -194,6 +200,40 @@ func (p *provReqProcessor) bookCapacity(ctx context.Context, autoscalingCtx *ca_
 		return err
 	}
 	return nil
+}
+
+// allowedPodSetsForProvReq parses the schedulablePodSets detail (JSON array of
+// 0-based PodSet indices). Returns nil when all PodSets should be booked.
+func allowedPodSetsForProvReq(ctx context.Context, provReq *provreqwrapper.ProvisioningRequest) map[int]bool {
+	detail, ok := provReq.Status.ProvisioningClassDetails[conditions.SchedulablePodSetsDetailKey]
+	if !ok || detail == "" {
+		return nil
+	}
+	var podSetIndices []int
+	if err := json.Unmarshal([]byte(detail), &podSetIndices); err != nil || podSetIndices == nil {
+		klog.FromContext(ctx).Error(err, "Failed to parse schedulablePodSets detail for ProvReq, falling back to all PodSets", "provReq", klog.KObj(provReq), "detail", string(detail))
+		return nil
+	}
+	allowedPodSets := make(map[int]bool, len(podSetIndices))
+	for _, idx := range podSetIndices {
+		allowedPodSets[idx] = true
+	}
+	return allowedPodSets
+}
+
+// bookedPodCountForProvReq returns the number of pods to book for provReq
+// without instantiating pod templates.
+func bookedPodCountForProvReq(provReq *provreqwrapper.ProvisioningRequest, allowedPodSets map[int]bool) int {
+	if allowedPodSets == nil {
+		return provReq.PodCount()
+	}
+	count := 0
+	for i, podSet := range provReq.Spec.PodSets {
+		if allowedPodSets[i] && podSet.Count > 0 {
+			count += int(podSet.Count)
+		}
+	}
+	return count
 }
 
 // DeleteOldProvReqs delete ProvReq that have terminal state (Provisioned/Failed == True) more than a week.

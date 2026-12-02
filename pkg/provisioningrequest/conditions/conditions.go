@@ -38,6 +38,11 @@ const (
 	CapacityIsFoundReason = "CapacityIsFound"
 	// CapacityIsFoundMsg is added when capacity was found in the cluster.
 	CapacityIsFoundMsg = "Capacity is found in the cluster"
+	// PartialCapacityIsFoundReason is added when capacity was found in the cluster for some but not all PodSets.
+	// Only used in check-capacity class when partialCapacityCheck parameter is enabled.
+	PartialCapacityIsFoundReason = "PartialCapacityIsFound"
+	// PartialCapacityIsFoundMsg is added when partial capacity was found in the cluster.
+	PartialCapacityIsFoundMsg = "Partial capacity is found in the cluster"
 	// CapacityIsProvisionedReason is added when capacity was requested successfully.
 	CapacityIsProvisionedReason = "CapacityIsProvisioned"
 	// CapacityIsProvisionedMsg is added when capacity was requested successfully.
@@ -62,6 +67,13 @@ const (
 	ExpiredReason = "Expired"
 	// ExpiredMsg is added if ProvisioningRequest is expired.
 	ExpiredMsg = "ProvisioningRequest is expired"
+	// SchedulablePodSetsDetailKey is the ProvisioningClassDetails key containing a JSON array
+	// of 0-based PodSet indices (into spec.podSets) that CA found full capacity for.
+	SchedulablePodSetsDetailKey = "schedulablePodSets"
+	// SchedulablePodCountsDetailKey is the ProvisioningClassDetails key containing a JSON array
+	// of schedulable pod counts aligned 1:1 with spec.podSets. Each PodSet is evaluated in spec
+	// order; counts are not additive across PodSets that did not fully fit.
+	SchedulablePodCountsDetailKey = "schedulablePodCounts"
 )
 
 // ShouldCapacityBeBooked returns whether capacity should be booked.

@@ -18,6 +18,7 @@ package checkcapacity
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/provreq"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	"sigs.k8s.io/cluster-autoscaler/pkg/provisioningrequest/conditions"
+	provreq_pods "sigs.k8s.io/cluster-autoscaler/pkg/provisioningrequest/pods"
 	"sigs.k8s.io/cluster-autoscaler/pkg/provisioningrequest/provreqclient"
 	"sigs.k8s.io/cluster-autoscaler/pkg/provisioningrequest/provreqwrapper"
 	"sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas"
@@ -53,6 +55,22 @@ const (
 	// Supported values are "true" and "false" - by default ProvisioningRequests are always retried.
 	// Currently supported only for checkcapacity class.
 	NoRetryParameterKey = "noRetry"
+
+	// PartialCapacityCheckKey is a key for ProvReq's Parameters that enables
+	// per-PodSet capacity evaluation. Supported values are "bookPartial" and "reportPartial".
+	// By default this is not set, and checkCapacity evaluates all pods atomically.
+	PartialCapacityCheckKey = "partialCapacityCheck"
+	// PartialCapacityCheckBookPartial is a value for the partialCapacityCheck Parameter
+	// that causes CA to set Provisioned=True (Reason=PartialCapacityIsFound) and book
+	// capacity for the schedulable PodSets when capacity is found for some, but not all, PodSets.
+	PartialCapacityCheckBookPartial = "bookPartial"
+	// PartialCapacityCheckReportPartial is a value for the partialCapacityCheck Parameter
+	// that causes CA to report partial capacity (via Reason=PartialCapacityIsFound and
+	// ProvisioningClassDetails) without booking capacity when only some PodSets fit.
+	// When all PodSets fit, CA still sets Provisioned=True and books full capacity.
+	// When combined with noRetry="true" and only partial capacity is found, CA sets
+	// Failed=True with Reason=PartialCapacityIsFound instead of retrying.
+	PartialCapacityCheckReportPartial = "reportPartial"
 )
 
 type checkCapacityProvClass struct {
@@ -179,9 +197,24 @@ func (o *checkCapacityProvClass) checkCapacityBatch(ctx context.Context, reqs []
 
 // checkCapacity checks if there is capacity, updates combinedStatus and Conditions. If capacity is found, it commits to the clusterSnapshot.
 func (o *checkCapacityProvClass) checkCapacity(ctx context.Context, unschedulablePods []*apiv1.Pod, provReq *provreqwrapper.ProvisioningRequest, combinedStatus *combinedStatusSet) error {
-	logger := klog.FromContext(ctx)
-	o.autoscalingCtx.ClusterSnapshot.Fork()
+	o.autoscalingCtx.ClusterSnapshot.Fork() // outer fork
 
+	if partialCapacityMode, ok := getPartialCapacityCheckMode(ctx, provReq); ok {
+		indices, counts, err := o.evaluatePartialCapacity(ctx, unschedulablePods, provReq)
+		if err != nil {
+			o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork
+			return err
+		}
+		details, detailErr := marshalSchedulableDetails(provReq.Name, indices, counts)
+		if detailErr != nil {
+			o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork
+			return detailErr
+		}
+		// resolvePartialCapacityResult commits or reverts the outer fork and applies details.
+		return o.resolvePartialCapacityResult(ctx, provReq, combinedStatus, partialCapacityMode, indices, details)
+	}
+
+	// Non-partial path: schedule all pods atomically and break on first failure.
 	// Case 1: Capacity fits.
 	schedulingResult, err := o.schedulingSimulator.TrySchedulePods(context.Background(), o.autoscalingCtx.ClusterSnapshot, unschedulablePods, true, clustersnapshot.SchedulingOptions{})
 	if err == nil && len(schedulingResult.Statuses) == len(unschedulablePods) {
@@ -197,17 +230,192 @@ func (o *checkCapacityProvClass) checkCapacity(ctx context.Context, unschedulabl
 	// Case 2: Capacity doesn't fit.
 	o.autoscalingCtx.ClusterSnapshot.Revert()
 	combinedStatus.Add(&status.ScaleUpStatus{Result: status.ScaleUpNoOptionsAvailable})
-	if noRetry, ok := provReq.Spec.Parameters[NoRetryParameterKey]; ok && noRetry == "true" {
+	setCapacityNotFoundCondition(ctx, provReq)
+	return err
+}
+
+// evaluatePartialCapacity schedules pods per PodSet using inner snapshot forks.
+// The caller must have already created an outer fork. This method only manages
+// inner forks (one per PodSet); the caller is responsible for the outer fork.
+func (o *checkCapacityProvClass) evaluatePartialCapacity(ctx context.Context, unschedulablePods []*apiv1.Pod, provReq *provreqwrapper.ProvisioningRequest) ([]int, []int, error) {
+	logger := klog.FromContext(ctx)
+	podsByPodSet := groupPodsByPodSet(unschedulablePods, provReq)
+	schedulablePodSetIndices := make([]int, 0, len(provReq.Spec.PodSets))
+	schedulablePodCounts := make([]int, len(provReq.Spec.PodSets))
+
+	// PodSets are evaluated in spec order. Earlier PodSets that fit consume
+	// capacity within the simulation, which may prevent later PodSets from
+	// scheduling. In reportPartial mode the outer fork is reverted if not all
+	// PodSets fit.
+	for i, podSetSpec := range provReq.Spec.PodSets {
+		pods := podsByPodSet[i]
+		if len(pods) != int(podSetSpec.Count) {
+			logger.Info("Unexpected pod count matched podset for ProvReq, treating as not schedulable", "podSetIndex", i, "matchedPods", len(pods), "expectedCount", podSetSpec.Count, "podTemplate", podSetSpec.PodTemplateRef.Name, "provReq", klog.KObj(provReq))
+			schedulablePodCounts[i] = 0
+			continue
+		}
+		if len(pods) == 0 {
+			schedulablePodSetIndices = append(schedulablePodSetIndices, i)
+			schedulablePodCounts[i] = 0
+			continue
+		}
+		o.autoscalingCtx.ClusterSnapshot.Fork() // inner fork: one per podset
+		schedulingResult, err := o.schedulingSimulator.TrySchedulePods(context.Background(), o.autoscalingCtx.ClusterSnapshot, pods, true, clustersnapshot.SchedulingOptions{})
+		if err != nil {
+			o.autoscalingCtx.ClusterSnapshot.Revert() // revert inner fork
+			return nil, nil, err
+		}
+		schedulablePodCounts[i] = len(schedulingResult.Statuses)
+		if len(schedulingResult.Statuses) == len(pods) {
+			schedulablePodSetIndices = append(schedulablePodSetIndices, i)
+			if commitErr := o.autoscalingCtx.ClusterSnapshot.Commit(); commitErr != nil { // commit inner fork
+				o.autoscalingCtx.ClusterSnapshot.Revert() // revert inner fork
+				return nil, nil, commitErr
+			}
+		} else {
+			o.autoscalingCtx.ClusterSnapshot.Revert() // revert inner fork
+		}
+	}
+
+	return schedulablePodSetIndices, schedulablePodCounts, nil
+}
+
+type schedulableDetails struct {
+	podSets   v1.Detail
+	podCounts v1.Detail
+}
+
+func (d schedulableDetails) apply(provReq *provreqwrapper.ProvisioningRequest) {
+	provReq.SetProvisioningClassDetail(conditions.SchedulablePodSetsDetailKey, d.podSets)
+	provReq.SetProvisioningClassDetail(conditions.SchedulablePodCountsDetailKey, d.podCounts)
+}
+
+// marshalSchedulableDetails marshals the schedulablePodSets and schedulablePodCounts details
+// without mutating provReq, so callers only write them after snapshot Commit/Revert succeeds.
+func marshalSchedulableDetails(provReqName string, podSetIndices []int, podCounts []int) (schedulableDetails, error) {
+	if podSetIndices == nil {
+		podSetIndices = []int{}
+	}
+	if podCounts == nil {
+		podCounts = []int{}
+	}
+	schedulablePodSetsJSON, err := json.Marshal(podSetIndices)
+	if err != nil {
+		return schedulableDetails{}, fmt.Errorf("failed to marshal schedulablePodSets for ProvReq %s: %w", provReqName, err)
+	}
+	schedulablePodCountsJSON, err := json.Marshal(podCounts)
+	if err != nil {
+		return schedulableDetails{}, fmt.Errorf("failed to marshal schedulablePodCounts for ProvReq %s: %w", provReqName, err)
+	}
+	return schedulableDetails{
+		podSets:   v1.Detail(schedulablePodSetsJSON),
+		podCounts: v1.Detail(schedulablePodCountsJSON),
+	}, nil
+}
+
+// resolvePartialCapacityResult commits or reverts the outer snapshot fork based on how many
+// PodSets were schedulable and the partialCapacityMode.
+func (o *checkCapacityProvClass) resolvePartialCapacityResult(ctx context.Context, provReq *provreqwrapper.ProvisioningRequest, combinedStatus *combinedStatusSet, partialCapacityMode string, schedulablePodSetIndices []int, details schedulableDetails) error {
+	// Case 1: All podsets fit (both bookPartial and reportPartial book full capacity).
+	if len(schedulablePodSetIndices) == len(provReq.Spec.PodSets) {
+		if commitErr := o.autoscalingCtx.ClusterSnapshot.Commit(); commitErr != nil { // commit outer fork
+			o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork
+			return commitErr
+		}
+		details.apply(provReq)
+		combinedStatus.Add(&status.ScaleUpStatus{Result: status.ScaleUpSuccessful})
+		conditions.AddOrUpdateCondition(ctx, provReq, v1.Provisioned, metav1.ConditionTrue, conditions.CapacityIsFoundReason, conditions.CapacityIsFoundMsg, metav1.Now())
+		return nil
+	}
+
+	// Case 2: Some podsets fit.
+	if len(schedulablePodSetIndices) > 0 {
+		if partialCapacityMode == PartialCapacityCheckBookPartial {
+			if commitErr := o.autoscalingCtx.ClusterSnapshot.Commit(); commitErr != nil { // commit outer fork
+				o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork
+				return commitErr
+			}
+			details.apply(provReq)
+			combinedStatus.Add(&status.ScaleUpStatus{Result: status.ScaleUpSuccessful})
+			conditions.AddOrUpdateCondition(ctx, provReq, v1.Provisioned, metav1.ConditionTrue, conditions.PartialCapacityIsFoundReason, conditions.PartialCapacityIsFoundMsg, metav1.Now())
+			return nil
+		}
+
+		// reportPartial mode: do not book capacity.
+		o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork
+		details.apply(provReq)
+		combinedStatus.Add(&status.ScaleUpStatus{Result: status.ScaleUpNoOptionsAvailable})
+		if isNoRetryEnabled(ctx, provReq) {
+			conditions.AddOrUpdateCondition(ctx, provReq, v1.Failed, metav1.ConditionTrue, conditions.PartialCapacityIsFoundReason, conditions.PartialCapacityIsFoundMsg, metav1.Now())
+		} else {
+			conditions.AddOrUpdateCondition(ctx, provReq, v1.Provisioned, metav1.ConditionFalse, conditions.PartialCapacityIsFoundReason, conditions.PartialCapacityIsFoundMsg, metav1.Now())
+		}
+		return nil
+	}
+
+	// Case 3: No podsets fit.
+	// Preserve schedulablePodSets (as []) and schedulablePodCounts so consumers can see
+	// per-PodSet partial counts even when no PodSet fully fit.
+	o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork
+	details.apply(provReq)
+	combinedStatus.Add(&status.ScaleUpStatus{Result: status.ScaleUpNoOptionsAvailable})
+	setCapacityNotFoundCondition(ctx, provReq)
+	return nil
+}
+
+// groupPodsByPodSet buckets pods by their 0-based PodSet index.
+// Pods not belonging to provReq are filtered out.
+func groupPodsByPodSet(pods []*apiv1.Pod, provReq *provreqwrapper.ProvisioningRequest) map[int][]*apiv1.Pod {
+	groups := make(map[int][]*apiv1.Pod, len(provReq.Spec.PodSets))
+	for _, pod := range pods {
+		if pod.Namespace != provReq.Namespace || pod.Annotations[v1.ProvisioningRequestPodAnnotationKey] != provReq.Name {
+			continue
+		}
+		if idx, ok := provreq_pods.PodSetIndexForPod(pod); ok {
+			groups[idx] = append(groups[idx], pod)
+		}
+	}
+	return groups
+}
+
+func isNoRetryEnabled(ctx context.Context, provReq *provreqwrapper.ProvisioningRequest) bool {
+	noRetry, ok := provReq.Spec.Parameters[NoRetryParameterKey]
+	if !ok {
+		return false
+	}
+	if noRetry == "true" {
+		return true
+	}
+	if noRetry != "false" {
+		klog.FromContext(ctx).Error(nil, "Ignoring Parameter with invalid value in ProvisioningRequest. Supported values are: \"true\", \"false\"", "parameter", NoRetryParameterKey, "value", noRetry, "provReq", klog.KObj(provReq))
+	}
+	return false
+}
+
+func setCapacityNotFoundCondition(ctx context.Context, provReq *provreqwrapper.ProvisioningRequest) {
+	if isNoRetryEnabled(ctx, provReq) {
 		// Failed=true condition triggers retry in Kueue. Otherwise ProvisioningRequest with Provisioned=Failed
 		// condition block capacity in Kueue even if it's in the middle of backoff waiting time.
 		conditions.AddOrUpdateCondition(ctx, provReq, v1.Failed, metav1.ConditionTrue, conditions.CapacityIsNotFoundReason, "CA could not find requested capacity", metav1.Now())
 	} else {
-		if noRetry, ok := provReq.Spec.Parameters[NoRetryParameterKey]; ok && noRetry != "false" {
-			logger.Error(nil, "Ignoring Parameter with invalid value in ProvisioningRequest. Supported values are: \"true\", \"false\"", "parameter", NoRetryParameterKey, "value", noRetry, "provReq", klog.KObj(provReq))
-		}
 		conditions.AddOrUpdateCondition(ctx, provReq, v1.Provisioned, metav1.ConditionFalse, conditions.CapacityIsNotFoundReason, "Capacity is not found, CA will try to find it later.", metav1.Now())
 	}
-	return err
+}
+
+func getPartialCapacityCheckMode(ctx context.Context, provReq *provreqwrapper.ProvisioningRequest) (string, bool) {
+	val, ok := provReq.Spec.Parameters[PartialCapacityCheckKey]
+	if !ok {
+		return "", false
+	}
+	switch val {
+	case PartialCapacityCheckBookPartial:
+		return PartialCapacityCheckBookPartial, true
+	case PartialCapacityCheckReportPartial:
+		return PartialCapacityCheckReportPartial, true
+	default:
+		klog.FromContext(ctx).Error(nil, "Ignoring Parameter with invalid value in ProvisioningRequest", "parameter", PartialCapacityCheckKey, "value", val, "supportedValues", []string{PartialCapacityCheckBookPartial, PartialCapacityCheckReportPartial}, "provReq", klog.KObj(provReq))
+		return "", false
+	}
 }
 
 // updateRequests calls the client to update ProvisioningRequests, in parallel.
