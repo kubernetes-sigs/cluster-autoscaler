@@ -102,7 +102,9 @@ func TestOKWithScaleUp(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: time.Minute}),
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeProvisionTime = time.Minute
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts),
 		&emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 			MaxTotalUnreadyPercentage: 10,
 			OkTotalUnreadyCount:       1,
@@ -143,7 +145,9 @@ func TestEmptyOK(t *testing.T) {
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
 
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: time.Minute}),
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeProvisionTime = time.Minute
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts),
 		&emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 			MaxTotalUnreadyPercentage: 10,
 			OkTotalUnreadyCount:       1,
@@ -186,7 +190,9 @@ func TestHasNodeGroupStartedScaleUp(t *testing.T) {
 			provider.AddNodeGroup("ng1", 0, 5, tc.initialSize)
 			fakeClient := &fake.Clientset{}
 			fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
-			clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: time.Minute}),
+			ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+			ngOpts.MaxNodeProvisionTime = time.Minute
+			clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts),
 				&emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 					MaxTotalUnreadyPercentage: 10,
 					OkTotalUnreadyCount:       1,
@@ -264,7 +270,7 @@ func TestRecalculateStateAfterNodeGroupSizeChanged(t *testing.T) {
 			provider.AddNodeGroup(ngName, 0, 1000, tc.newTarget)
 
 			fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
-			clusterState := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{}), &emptyTemplateNodeInfoRegistry{})
+			clusterState := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{})
 			clusterState.acceptableRanges = map[string]AcceptableRange{ngName: tc.acceptableRange}
 			clusterState.perNodeGroupReadiness = map[string]Readiness{ngName: tc.readiness}
 			if tc.scaleUpRequest != nil {
@@ -300,7 +306,7 @@ func TestOKOneUnreadyNode(t *testing.T) {
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
 
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}), withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
@@ -336,7 +342,7 @@ func TestNodeWithoutNodeGroupDontCrash(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}), withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
@@ -364,7 +370,7 @@ func TestOKOneUnreadyNodeWithScaleDownCandidate(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}), withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
@@ -419,7 +425,7 @@ func TestMissingNodes(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}), withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
@@ -460,7 +466,9 @@ func TestTooManyUnready(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 35 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeStartupTime = 35 * time.Minute
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}), withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
@@ -489,7 +497,7 @@ func TestUnreadyLongAfterCreation(t *testing.T) {
 	assert.NotNil(t, provider)
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "some-map")
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -520,7 +528,9 @@ func TestUnreadyAfterCreationWithIncreasedStartupTime(t *testing.T) {
 	assert.NotNil(t, provider)
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "some-map")
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 35 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeStartupTime = 35 * time.Minute
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -552,7 +562,9 @@ func TestNotStarted(t *testing.T) {
 	assert.NotNil(t, provider)
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "some-map")
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 35 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeStartupTime = 35 * time.Minute
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -598,7 +610,7 @@ func TestExpiredScaleUp(t *testing.T) {
 
 	clusterstate := newTestClusterStateRegistry(provider, fakeLogRecorder, withMetrics(mockMetrics, provider), withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
 
-	clusterstate.RegisterScaleUp(context.Background(), provider.GetNodeGroup("ng1"), 4, now.Add(-3*time.Minute))
+	clusterstate.RegisterScaleUp(context.Background(), provider.GetNodeGroup("ng1"), 4, now.Add(-16*time.Minute))
 	err := clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1}, now)
 	assert.NoError(t, err)
 
@@ -610,7 +622,7 @@ func TestExpiredScaleUp(t *testing.T) {
 		"ng1": {
 			{
 				Time:      now,
-				ErrorInfo: cloudprovider.InstanceErrorInfo{ErrorCode: string(metrics.Timeout), ErrorClass: cloudprovider.OtherErrorClass, ErrorMessage: fmt.Sprintf("Scale-up timed out for node group %v after %v", "ng1", now.Sub(now.Add(-3*time.Minute)))},
+				ErrorInfo: cloudprovider.InstanceErrorInfo{ErrorCode: string(metrics.Timeout), ErrorClass: cloudprovider.OtherErrorClass, ErrorMessage: fmt.Sprintf("Scale-up timed out for node group %v after %v", "ng1", now.Sub(now.Add(-16*time.Minute)))},
 				Delta:     4,
 			},
 		},
@@ -637,7 +649,7 @@ func TestLongUnregisteredScaleUpBacksOff(t *testing.T) {
 	fakeLogRecorder, err := utils.NewStatusMapRecorder(fakeClient, "kube-system", fakeRecorder, true, "my-cool-configmap")
 	assert.Nil(t, err)
 	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{"ng1": framework.NewTestNodeInfo(ng1_1)})
-	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions())
 	clusterstate := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodeGroupConfigProcessor, registry)
 
 	// ng1-2 never registers.
@@ -687,7 +699,7 @@ func TestLongUnregisteredNodesKeepExtendedScaleUpInProgress(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{"ng1": framework.NewTestNodeInfo(ng1_1)})
-	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions())
 	clusterstate := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodeGroupConfigProcessor, registry)
 
 	// ng1-2 never registers.
@@ -736,7 +748,7 @@ func TestLongUnregisteredNodeAboveTargetDoesNotKeepScaleUpOpen(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{"ng1": framework.NewTestNodeInfo(ng1_1)})
-	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions())
 	clusterstate := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodeGroupConfigProcessor, registry)
 
 	err := clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng1_2}, now)
@@ -773,7 +785,7 @@ func TestOlderLongUnregisteredNodeDoesNotBlockScaleUp(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{"ng1": framework.NewTestNodeInfo(ng1_2)})
-	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions())
 	clusterstate := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodeGroupConfigProcessor, registry)
 
 	err := clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{}, now.Add(-time.Hour))
@@ -815,7 +827,7 @@ func TestScaleUpKeptWhileTargetSizeIsUnknown(t *testing.T) {
 	broken.On("TargetSize", mock.Anything).Return(0, fmt.Errorf("rate limit exceeded"))
 	broken.On("Nodes", mock.Anything).Return([]cloudprovider.Instance{}, nil)
 	broken.On("Autoprovisioned").Return(false)
-	broken.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}, nil)
+	broken.On("GetOptions", mock.Anything).Return(nil, nil)
 	provider.InsertNodeGroup(broken)
 
 	fakeClient := &fake.Clientset{}
@@ -886,7 +898,7 @@ func TestRegisterRemovedUnregisteredNodes(t *testing.T) {
 			fakeClient := &fake.Clientset{}
 			fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 			registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{"ng1": framework.NewTestNodeInfo(BuildTestNode("ng1-template", 1000, 1000))})
-			nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+			nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions())
 			scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
 			clusterstate := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodeGroupConfigProcessor, registry, withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
 
@@ -930,7 +942,9 @@ func TestRegisterScaleDown(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 35 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeStartupTime = 35 * time.Minute
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}), withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
@@ -948,7 +962,7 @@ func TestNodeGroupScaleUpTime(t *testing.T) {
 
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -1024,7 +1038,7 @@ func TestUpcomingNodes(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}), withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
@@ -1075,7 +1089,7 @@ func TestTaintBasedNodeDeletion(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}), withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry))
@@ -1096,7 +1110,7 @@ func TestIncorrectSize(t *testing.T) {
 	assert.NotNil(t, provider)
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -1133,7 +1147,9 @@ func TestUnregisteredNodes(t *testing.T) {
 
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 10 * time.Second}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeProvisionTime = 10 * time.Second
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -1184,7 +1200,9 @@ func TestCloudProviderDeletedNodes(t *testing.T) {
 
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 10 * time.Second}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeProvisionTime = 10 * time.Second
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -1289,7 +1307,9 @@ func TestScaleUpBackoff(t *testing.T) {
 		"ng1": framework.NewNodeInfo(ng1_1, nil),
 	}
 	registry := newMockTemplateNodeInfoRegistry(nodeInfos)
-	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 2 * time.Minute})
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeProvisionTime = 2 * time.Minute
+	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts)
 	clusterstate := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodeGroupConfigProcessor, registry, withMetrics(mockMetrics, provider), WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
@@ -1419,7 +1439,7 @@ func TestGetClusterSize(t *testing.T) {
 
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -1462,11 +1482,13 @@ func TestUpdateScaleUp(t *testing.T) {
 	provider.AddNodeGroup("ng2", 1, 10, 5)
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeProvisionTime = 10 * time.Second
 	clusterstate := NewClusterStateRegistry(
 		provider,
 		fakeLogRecorder,
 		newBackoff(),
-		nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 10 * time.Second}),
+		nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts),
 		&emptyTemplateNodeInfoRegistry{},
 		WithConfig(ClusterStateRegistryConfig{
 			MaxTotalUnreadyPercentage: 10,
@@ -1918,7 +1940,7 @@ func TestIsNodeGroupRegistered(t *testing.T) {
 		provider,
 		fakeLogRecorder,
 		newBackoff(),
-		nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}),
+		nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()),
 		&emptyTemplateNodeInfoRegistry{},
 		WithConfig(ClusterStateRegistryConfig{MaxTotalUnreadyPercentage: 10, OkTotalUnreadyCount: 1}),
 	)
@@ -2004,7 +2026,7 @@ func TestUpcomingNodesFromUpcomingNodeGroups(t *testing.T) {
 			provider,
 			fakeLogRecorder,
 			newBackoff(),
-			nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}),
+			nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()),
 			&emptyTemplateNodeInfoRegistry{},
 			WithConfig(ClusterStateRegistryConfig{MaxTotalUnreadyPercentage: 10, OkTotalUnreadyCount: 1}),
 			WithAsyncNodeGroupStateChecker(&asyncnodegroups.MockAsyncNodeGroupStateChecker{IsUpcomingNodeGroup: tc.isUpcomingMockMap}),
@@ -2063,7 +2085,7 @@ func TestHandleInstanceCreationErrors(t *testing.T) {
 	mockedNodeGroup.On("TargetSize").Return(1, nil)
 	node := BuildTestNode("ng1_1", 1000, 1000)
 	mockedNodeGroup.On("TemplateNodeInfo").Return(framework.NewTestNodeInfo(node), nil)
-	mockedNodeGroup.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{}, nil)
+	mockedNodeGroup.On("GetOptions", mock.Anything).Return(nil, nil)
 	provider.InsertNodeGroup(mockedNodeGroup)
 
 	fakeClient := &fake.Clientset{}
@@ -2087,7 +2109,7 @@ func TestUpdateNodesNotifiesFailedScaleUpsWithoutLock(t *testing.T) {
 		scaleUpAge    time.Duration
 		instanceError *cloudprovider.InstanceErrorInfo
 	}{
-		{name: "scale-up timed out", scaleUpAge: 3 * time.Minute},
+		{name: "scale-up timed out", scaleUpAge: 16 * time.Minute},
 		{name: "instance creation error", instanceError: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass}},
 	}
 	for _, tc := range testCases {
@@ -2183,7 +2205,7 @@ func TestFailedScaleUpWithDra(t *testing.T) {
 		},
 	}
 	mockedNodeGroup.On("TemplateNodeInfo").Return(nodeInfo, nil)
-	mockedNodeGroup.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{}, nil)
+	mockedNodeGroup.On("GetOptions", mock.Anything).Return(nil, nil)
 	provider.InsertNodeGroup(mockedNodeGroup)
 
 	fakeClient := &fake.Clientset{}
@@ -2244,7 +2266,7 @@ func TestFailedScaleUpWithDraAndGpu(t *testing.T) {
 		},
 	}
 	mockedNodeGroup.On("TemplateNodeInfo").Return(nodeInfo, nil)
-	mockedNodeGroup.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{}, nil)
+	mockedNodeGroup.On("GetOptions", mock.Anything).Return(nil, nil)
 	provider.InsertNodeGroup(mockedNodeGroup)
 
 	fakeClient := &fake.Clientset{}
@@ -2281,7 +2303,7 @@ func TestGetUpcomingNodesSkipsWithoutScaleUpRequestOrBackoff(t *testing.T) {
 	t.Run("no scale-up request means no upcoming nodes", func(t *testing.T) {
 		clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(),
 			nodegroupconfig.NewDefaultNodeGroupConfigProcessor(
-				config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
+				config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{
 				MaxTotalUnreadyPercentage: 10,
 				OkTotalUnreadyCount:       1,
 			}))
@@ -2299,7 +2321,7 @@ func TestGetUpcomingNodesSkipsWithoutScaleUpRequestOrBackoff(t *testing.T) {
 	t.Run("with active scale-up request upcoming nodes are counted", func(t *testing.T) {
 		clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(),
 			nodegroupconfig.NewDefaultNodeGroupConfigProcessor(
-				config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{},
+				config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{},
 			WithConfig(ClusterStateRegistryConfig{
 				MaxTotalUnreadyPercentage: 10,
 				OkTotalUnreadyCount:       1,
@@ -2324,7 +2346,9 @@ func TestGetUpcomingNodesSkipsWithoutScaleUpRequestOrBackoff(t *testing.T) {
 			"ng1": framework.NewNodeInfo(ng1_1, nil),
 		}
 		registry := newMockTemplateNodeInfoRegistry(nodeInfos)
-		nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 2 * time.Minute})
+		ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+		ngOpts.MaxNodeProvisionTime = 2 * time.Minute
+		nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(ngOpts)
 		clusterstate := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodeGroupConfigProcessor, registry, withMetrics(mockMetrics, provider), WithConfig(ClusterStateRegistryConfig{
 			MaxTotalUnreadyPercentage: 10,
 			OkTotalUnreadyCount:       1,
@@ -2495,7 +2519,7 @@ func TestGetUpcomingNodesBackedVsUnbacked(t *testing.T) {
 				ngId: framework.NewNodeInfo(BuildTestNode("ng1-template", 1000, 1000), nil),
 			})
 			clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(),
-				nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 15 * time.Minute}),
+				nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()),
 				templateNodeInfoRegistry, WithConfig(ClusterStateRegistryConfig{OkTotalUnreadyCount: 100}))
 
 			nodeGroup := provider.GetNodeGroup(ngId)
@@ -2559,7 +2583,7 @@ func TestGetUpcomingNodesAfterRestart(t *testing.T) {
 	newCSR := func() *ClusterStateRegistry {
 		fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 		return NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(),
-			nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 15 * time.Minute}),
+			nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()),
 			&emptyTemplateNodeInfoRegistry{}, WithConfig(ClusterStateRegistryConfig{OkTotalUnreadyCount: 100}))
 	}
 
@@ -2616,7 +2640,7 @@ func TestSuspendedNodes(t *testing.T) {
 
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
-	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), &emptyTemplateNodeInfoRegistry{},
+	clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), &emptyTemplateNodeInfoRegistry{},
 		WithConfig(ClusterStateRegistryConfig{MaxTotalUnreadyPercentage: 10, OkTotalUnreadyCount: 1}))
 
 	err := clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng1_2}, now)
@@ -2723,7 +2747,7 @@ func TestExpiredScaleUpRevertsTargetSize(t *testing.T) {
 	mockedNodeGroup.On("TargetSize").Return(5, nil)
 	node := BuildTestNode("ng1_1", 1000, 1000)
 	mockedNodeGroup.On("TemplateNodeInfo").Return(framework.NewTestNodeInfo(node), nil)
-	mockedNodeGroup.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{}, nil)
+	mockedNodeGroup.On("GetOptions", mock.Anything).Return(nil, nil)
 	mockedNodeGroup.On("DecreaseTargetSize", -4).Return(nil)
 	provider.InsertNodeGroup(mockedNodeGroup)
 
@@ -2744,8 +2768,8 @@ func TestExpiredScaleUpRevertsTargetSize(t *testing.T) {
 		withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry),
 	)
 
-	// Register scale up that started 3 minutes ago (exceeded 2 min max provision time)
-	clusterstate.RegisterScaleUp(context.Background(), mockedNodeGroup, 4, now.Add(-3*time.Minute))
+	// Register scale up that started 16 minutes ago (exceeded 15 min default max provision time)
+	clusterstate.RegisterScaleUp(context.Background(), mockedNodeGroup, 4, now.Add(-16*time.Minute))
 
 	// UpdateNodes should detect the timeout and call DecreaseTargetSize
 	err := clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{}, now)
@@ -2765,7 +2789,7 @@ func TestExpiredScaleUpRevertsTargetSize(t *testing.T) {
 				ErrorInfo: cloudprovider.InstanceErrorInfo{
 					ErrorClass:   cloudprovider.OtherErrorClass,
 					ErrorCode:    string(metrics.Timeout),
-					ErrorMessage: "Scale-up timed out for node group ng1 after 3m0s",
+					ErrorMessage: "Scale-up timed out for node group ng1 after 16m0s",
 				},
 				Delta: 4,
 				Time:  now,
@@ -2785,7 +2809,7 @@ func TestExpiredScaleUpRevertsTargetSizeHandlesError(t *testing.T) {
 	mockedNodeGroup.On("TargetSize").Return(5, nil)
 	node := BuildTestNode("ng1_1", 1000, 1000)
 	mockedNodeGroup.On("TemplateNodeInfo").Return(framework.NewTestNodeInfo(node), nil)
-	mockedNodeGroup.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{}, nil)
+	mockedNodeGroup.On("GetOptions", mock.Anything).Return(nil, nil)
 	// Simulate an error when trying to decrease target size
 	mockedNodeGroup.On("DecreaseTargetSize", -4).Return(fmt.Errorf("cloud provider error"))
 	provider.InsertNodeGroup(mockedNodeGroup)
@@ -2811,8 +2835,8 @@ func TestExpiredScaleUpRevertsTargetSizeHandlesError(t *testing.T) {
 		withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry),
 	)
 
-	// Register scale up that started 3 minutes ago (exceeded 2 min max provision time)
-	clusterstate.RegisterScaleUp(context.Background(), mockedNodeGroup, 4, now.Add(-3*time.Minute))
+	// Register scale up that started 16 minutes ago (exceeded 15 min default max provision time)
+	clusterstate.RegisterScaleUp(context.Background(), mockedNodeGroup, 4, now.Add(-16*time.Minute))
 
 	// UpdateNodes should detect the timeout and attempt to call DecreaseTargetSize
 	err = clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{}, now)
@@ -2828,7 +2852,7 @@ func TestExpiredScaleUpRevertsTargetSizeHandlesError(t *testing.T) {
 
 	// verify two events were recorded: one for `ScaleUpTimeOut` and one for the `FailedToRevertScaleUp` error
 	expectedErrors := []string{
-		"Warning ScaleUpTimedOut Nodes added to group ng1 failed to register within 3m0s",
+		"Warning ScaleUpTimedOut Nodes added to group ng1 failed to register within 16m0s",
 		"Warning FailedToRevertScaleUp Failed to decrease target size for group ng1 after scale-up timeout: cloud provider error",
 	}
 
@@ -2851,7 +2875,7 @@ func TestExpiredScaleUpRevertsTargetSizeHandlesError(t *testing.T) {
 				ErrorInfo: cloudprovider.InstanceErrorInfo{
 					ErrorClass:   cloudprovider.OtherErrorClass,
 					ErrorCode:    string(metrics.Timeout),
-					ErrorMessage: "Scale-up timed out for node group ng1 after 3m0s",
+					ErrorMessage: "Scale-up timed out for node group ng1 after 16m0s",
 				},
 				Delta: 4,
 				Time:  now,
@@ -2881,7 +2905,7 @@ func TestExpiredScaleUpRevertsPartialIncrease(t *testing.T) {
 	node2 := BuildTestNode("ng1_2", 1000, 1000)
 	SetNodeReadyState(node2, true, now.Add(-2*time.Minute))
 	mockedNodeGroup.On("TemplateNodeInfo").Return(framework.NewTestNodeInfo(node), nil)
-	mockedNodeGroup.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{}, nil)
+	mockedNodeGroup.On("GetOptions", mock.Anything).Return(nil, nil)
 	mockedNodeGroup.On("DecreaseTargetSize", -4).Return(nil)
 	provider.InsertNodeGroup(mockedNodeGroup)
 
@@ -2902,8 +2926,8 @@ func TestExpiredScaleUpRevertsPartialIncrease(t *testing.T) {
 		withNotifiedScaleUpFailuresRegistry(scaleUpFailuresRegistry),
 	)
 
-	// Register scale up requesting 4 nodes that started 3 minutes ago
-	clusterstate.RegisterScaleUp(context.Background(), mockedNodeGroup, 4, now.Add(-3*time.Minute))
+	// Register scale up requesting 4 nodes that started 16 minutes ago
+	clusterstate.RegisterScaleUp(context.Background(), mockedNodeGroup, 4, now.Add(-16*time.Minute))
 
 	// UpdateNodes should detect the timeout and revert the _entire_ recorded increase
 	err := clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{node, node2}, now)
@@ -2924,7 +2948,7 @@ func TestExpiredScaleUpRevertsPartialIncrease(t *testing.T) {
 				ErrorInfo: cloudprovider.InstanceErrorInfo{
 					ErrorClass:   cloudprovider.OtherErrorClass,
 					ErrorCode:    string(metrics.Timeout),
-					ErrorMessage: "Scale-up timed out for node group ng1 after 3m0s",
+					ErrorMessage: "Scale-up timed out for node group ng1 after 16m0s",
 				},
 				Delta: 4,
 				Time:  now,
@@ -2952,7 +2976,7 @@ func withMetrics(m *mockMetrics, cloudProvider cloudprovider.CloudProvider) Opti
 
 // newTestClusterStateRegistry creates new ClusterStateRegistry object and registers mock metrics observers.
 func newTestClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecorder *utils.LogEventRecorder, opts ...Option) *ClusterStateRegistry {
-	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 2 * time.Minute})
+	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions())
 	return NewNotifiedClusterStateRegistry(cloudProvider, logRecorder, newBackoff(), nodeGroupConfigProcessor, &emptyTemplateNodeInfoRegistry{}, opts...)
 }
 
@@ -2962,7 +2986,7 @@ func failingTargetSizeNodeGroup(id string, targetSizeErr error) *mockprovider.No
 	ng.On("TargetSize", mock.Anything).Return(0, targetSizeErr)
 	ng.On("Nodes", mock.Anything).Return([]cloudprovider.Instance{}, nil)
 	ng.On("Autoprovisioned").Return(false)
-	ng.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{}, nil)
+	ng.On("GetOptions", mock.Anything).Return(nil, nil)
 	return ng
 }
 
