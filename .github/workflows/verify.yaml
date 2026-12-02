@@ -39,7 +39,9 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.sum
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
 
       - name: Apt-get
         run: sudo apt-get install libseccomp-dev -qq
@@ -49,12 +51,5 @@ jobs:
         with:
           version: v2.15.0
 
-      - name: Prepare
-        run: hack/install-verify-tools.sh
-        env:
-          GO111MODULE: auto
-
       - name: Verify
         run: hack/verify-all.sh -v
-        env:
-          GO111MODULE: auto
