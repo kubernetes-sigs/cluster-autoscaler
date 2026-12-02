@@ -33,17 +33,21 @@ const (
 	MaxNodesLoggedV5 = 1000
 )
 
-// PodsLoggingQuota returns a new quota with default limit for pods at current verbosity.
+// PodsLoggingQuota returns a new quota with default limit for pods at the caller's verbosity.
 func PodsLoggingQuota() *Quota {
-	if klog.V(5).Enabled() {
+	// Depth 1 skips this wrapper, so -vmodule is matched against the caller's
+	// file rather than defaults.go.
+	if klog.VDepth(1, 5).Enabled() {
 		return NewLoggingQuota(MaxPodsLoggedV5)
 	}
 	return NewLoggingQuota(MaxPodsLogged)
 }
 
-// NodesLoggingQuota returns a new quota with default limit for nodes at current verbosity.
+// NodesLoggingQuota returns a new quota with default limit for nodes at the caller's verbosity.
 func NodesLoggingQuota() *Quota {
-	if klog.V(5).Enabled() {
+	// Depth 1 skips this wrapper, so -vmodule is matched against the caller's
+	// file rather than defaults.go.
+	if klog.VDepth(1, 5).Enabled() {
 		return NewLoggingQuota(MaxNodesLoggedV5)
 	}
 	return NewLoggingQuota(MaxNodesLogged)
