@@ -34,9 +34,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/informers"
+	clientsetfake "k8s.io/client-go/kubernetes/fake"
 	featuretesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/features"
+	scheduler_config_latest "k8s.io/kubernetes/pkg/scheduler/apis/config/latest"
 	schedulerimpl "k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/store"
 	csisnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/csi/snapshot"
@@ -2159,6 +2163,79 @@ func TestSetClusterStateMissingCSINode(t *testing.T) {
 					t.Errorf("GetNodeInfo(%q): unexpected CSINode (-want +got): %s", node.Name, diff)
 				}
 			})
+		}
+	}
+}
+
+func TestSchedulePodWithClaimsDoesNotAssumePodVolumes(t *testing.T) {
+	ctx := t.Context()
+	nodeA := BuildTestNode("node-a", 10, 100)
+	nodeB := BuildTestNode("node-b", 10, 100)
+
+	storageClass := &storagev1.StorageClass{
+		ObjectMeta:        metav1.ObjectMeta{Name: "wffc"},
+		Provisioner:       "provisioner.example.com",
+		VolumeBindingMode: ptr.To(storagev1.VolumeBindingWaitForFirstConsumer),
+	}
+	pvc := &apiv1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "default"},
+		Spec: apiv1.PersistentVolumeClaimSpec{
+			StorageClassName: &storageClass.Name,
+			AccessModes:      []apiv1.PersistentVolumeAccessMode{apiv1.ReadWriteOnce},
+		},
+	}
+	informerFactory := informers.NewSharedInformerFactory(clientsetfake.NewSimpleClientset(storageClass, pvc), 0)
+	schedConfig, err := scheduler_config_latest.Default()
+	if err != nil {
+		t.Fatalf("scheduler_config_latest.Default(): unexpected error: %v", err)
+	}
+	fwHandle, err := framework.NewHandle(ctx, informerFactory, schedConfig, true, true)
+	if err != nil {
+		t.Fatalf("NewHandle(): unexpected error: %v", err)
+	}
+	informerFactory.Start(ctx.Done())
+	informerFactory.WaitForCacheSync(ctx.Done())
+
+	pod := BuildTestPod("pod", 1, 1, WithResourceClaim("gpu", "gpu-claim", ""))
+	pod.Spec.Volumes = []apiv1.Volume{{
+		Name:         "cache",
+		VolumeSource: apiv1.VolumeSource{PersistentVolumeClaim: &apiv1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name}},
+	}}
+	claim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-claim", UID: "gpu-claim-uid", Namespace: "default"},
+		Spec: resourceapi.ResourceClaimSpec{
+			Devices: resourceapi.DeviceClaim{
+				Requests: []resourceapi.DeviceRequest{{
+					Name:    "req",
+					Exactly: &resourceapi.ExactDeviceRequest{DeviceClassName: "gpu", AllocationMode: resourceapi.DeviceAllocationModeExactCount, Count: 1},
+				}},
+			},
+		},
+	}
+	resourceSlices := map[string][]*resourceapi.ResourceSlice{}
+	for _, node := range []*apiv1.Node{nodeA, nodeB} {
+		resourceSlices[node.Name] = []*resourceapi.ResourceSlice{{
+			ObjectMeta: metav1.ObjectMeta{Name: node.Name + "-slice", UID: types.UID(node.Name + "-slice-uid")},
+			Spec: resourceapi.ResourceSliceSpec{
+				NodeName: &node.Name,
+				Driver:   "driver.example.com",
+				Pool:     resourceapi.ResourcePool{Name: node.Name, ResourceSliceCount: 1},
+				Devices:  []resourceapi.Device{{Name: "gpu-0"}},
+			},
+		}}
+	}
+	deviceClasses := map[string]*resourceapi.DeviceClass{"gpu": {ObjectMeta: metav1.ObjectMeta{Name: "gpu", UID: "gpu-uid"}}}
+
+	snapshot := NewPredicateSnapshot(store.NewBasicSnapshotStore(), fwHandle, true, 1, true, 0)
+	for _, nodeName := range []string{nodeA.Name, nodeB.Name} {
+		draSnapshot := drasnapshot.NewSnapshot(
+			map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{drasnapshot.GetClaimId(claim): claim.DeepCopy()},
+			resourceSlices, nil, deviceClasses)
+		if err := snapshot.SetClusterState(ctx, []*apiv1.Node{nodeA, nodeB}, nil, draSnapshot, createCSISnapshot(BuildCSINode(nodeA), BuildCSINode(nodeB))); err != nil {
+			t.Fatalf("SetClusterState(): unexpected error: %v", err)
+		}
+		if err := snapshot.SchedulePod(pod, nodeName); err != nil {
+			t.Errorf("SchedulePod(%q): unexpected error: %v", nodeName, err)
 		}
 	}
 }
