@@ -31,6 +31,7 @@ import (
 	apiv1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/util/feature"
@@ -2161,4 +2162,126 @@ func TestSetClusterStateMissingCSINode(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestPredicateSnapshotSetClusterStateBundleReuseAndFastPaths(t *testing.T) {
+	fwHandle, err := framework.NewTestFrameworkHandle()
+	assert.NoError(t, err)
+
+	ps := NewPredicateSnapshot(store.NewDeltaSnapshotStore(), fwHandle, false, 4, true, 0)
+	node0 := BuildTestNode("n0", 2000, 4096)
+	node1 := BuildTestNode("n1", 2000, 4096)
+	pod0 := BuildTestPod("p0", 500, 1024, WithNodeName("n0"))
+	pod1 := BuildTestPod("p1", 500, 1024, WithNodeName("n1"))
+	csi0 := BuildCSINode(node0)
+	csiSnap := createCSISnapshot(csi0)
+
+	// Cycle 1: initial SetClusterState populates prevNodeBundles.
+	assert.NoError(t, ps.SetClusterState(t.Context(), []*apiv1.Node{node0, node1}, []*apiv1.Pod{pod0, pod1}, nil, csiSnap))
+	ni0Cycle1, err := ps.GetNodeInfo("n0")
+	assert.NoError(t, err)
+	assert.Len(t, ni0Cycle1.Pods(), 1)
+	assert.Equal(t, int64(2000), ni0Cycle1.Allocatable.MilliCPU)
+
+	// Cycle 2: same nodes, pod0 removed (0-pod transition), node1 Allocatable mutated in place.
+	node1.Status.Allocatable[apiv1.ResourceCPU] = resource.MustParse("4")
+	assert.NoError(t, ps.SetClusterState(t.Context(), []*apiv1.Node{node0, node1}, []*apiv1.Pod{pod1}, nil, csiSnap))
+	ni0Cycle2, err := ps.GetNodeInfo("n0")
+	assert.NoError(t, err)
+	assert.Empty(t, ni0Cycle2.Pods())
+	ni1Cycle2, err := ps.GetNodeInfo("n1")
+	assert.NoError(t, err)
+	assert.Len(t, ni1Cycle2.Pods(), 1)
+	assert.Equal(t, int64(4000), ni1Cycle2.Allocatable.MilliCPU)
+
+	// Cycle 3: pods restored -> exercises ping-pong PutPodsBuf/TakePodsBuf reuse.
+	assert.NoError(t, ps.SetClusterState(t.Context(), []*apiv1.Node{node0, node1}, []*apiv1.Pod{pod0, pod1}, nil, csiSnap))
+	ni0Cycle3, err := ps.GetNodeInfo("n0")
+	assert.NoError(t, err)
+	assert.Len(t, ni0Cycle3.Pods(), 1)
+
+	// ReplaceNodeInfo inside a fork swaps n0 cleanly and Revert restores original n0.
+	ps.Fork()
+	ghostNode := node0.DeepCopy()
+	ghostNode.Spec.Taints = []apiv1.Taint{{Key: "ghost", Effect: apiv1.TaintEffectNoSchedule}}
+	ghostNI := framework.NewNodeInfo(ghostNode, nil)
+	ghostNI.SetCSINode(csi0)
+	assert.NoError(t, ps.ReplaceNodeInfo(t.Context(), ghostNI))
+	gotGhost, err := ps.GetNodeInfo("n0")
+	assert.NoError(t, err)
+	assert.Empty(t, gotGhost.Pods())
+	assert.Len(t, gotGhost.Node().Spec.Taints, 1)
+
+	// SchedulePodWithPodInfoFast with skipFailureReason=true returns zero-alloc sentinel on failure.
+	candPod := BuildTestPod("cand", 100, 128)
+	fastErr := ps.SchedulePodWithPodInfoFast(candPod, nil, "n0", true)
+	assert.Error(t, fastErr)
+	assert.Equal(t, clustersnapshot.FailingPredicateError, fastErr.Type())
+	assert.NotEmpty(t, fastErr.Error())
+
+	// PrepareFastFilterForPod + SchedulePodOnAnyOfNodes probes only listed nodes and skips excludeNodeName.
+	var fs framework.FastPodFilterState
+	assert.True(t, ps.PrepareFastFilterForPod(candPod, &fs))
+	defer fs.Reset()
+	chosen, proto, schedErr := ps.SchedulePodOnAnyOfNodes(&fs, candPod, nil, []string{"n0", "n1"}, "n0", true)
+	assert.NoError(t, schedErr)
+	assert.Equal(t, "n1", chosen)
+	assert.NotNil(t, proto)
+
+	// Excluding the only passing node fails with NoNodesPassingPredicatesFoundError sentinel.
+	_, _, noMatchErr := ps.SchedulePodOnAnyOfNodes(&fs, candPod, proto, []string{"n0", "n1"}, "n1", true)
+	assert.Error(t, noMatchErr)
+	assert.Equal(t, clustersnapshot.NoNodesPassingPredicatesFoundError, noMatchErr.Type())
+	assert.NotEmpty(t, noMatchErr.Error())
+
+	ps.Revert()
+	restored0, err := ps.GetNodeInfo("n0")
+	assert.NoError(t, err)
+	assert.Len(t, restored0.Pods(), 1)
+	assert.Empty(t, restored0.Node().Spec.Taints)
+
+	ps.TrimPoolsForReuse()
+	ps.TrimPools()
+}
+
+func TestSetClusterStateInPlacePodMutationInvalidatesCachedPodInfo(t *testing.T) {
+	fwHandle, err := framework.NewTestFrameworkHandle()
+	assert.NoError(t, err)
+	ps := NewPredicateSnapshot(store.NewDeltaSnapshotStore(), fwHandle, false, 2, false, 0)
+
+	node := BuildTestNode("n0", 4000, 8192)
+	node.Labels[apiv1.LabelHostname] = "n0"
+	pod := BuildTestPod("mutable-pod", 1000, 1024, WithNodeName("n0"))
+	pod.ResourceVersion = "1"
+	pod.Labels = map[string]string{"app": "worker"}
+
+	// Cycle 1: 1000m requested -> a 1000m probe pod fits cleanly.
+	assert.NoError(t, ps.SetClusterState(t.Context(), []*apiv1.Node{node}, []*apiv1.Pod{pod}, nil, nil))
+	ni1, err := ps.GetNodeInfo("n0")
+	assert.NoError(t, err)
+	assert.Equal(t, int64(1000), ni1.GetRequested().GetMilliCPU())
+	probe := BuildTestPod("probe", 1000, 512)
+	probe.Labels = map[string]string{"app": "blocked-peer"}
+	assert.NoError(t, ps.CheckPredicates(probe, "n0"))
+
+	// Cycle 2: mutate the SAME *apiv1.Pod pointer in place (even without bumping ResourceVersion) from 1000m -> 3500m.
+	pod.Spec.Containers[0].Resources.Requests[apiv1.ResourceCPU] = *resource.NewMilliQuantity(3500, resource.DecimalSI)
+	assert.NoError(t, ps.SetClusterState(t.Context(), []*apiv1.Node{node}, []*apiv1.Pod{pod}, nil, nil))
+	ni2, err := ps.GetNodeInfo("n0")
+	assert.NoError(t, err)
+	assert.Equal(t, int64(3500), ni2.GetRequested().GetMilliCPU())
+	assert.Error(t, ps.CheckPredicates(probe, "n0"), "1000m probe must fail when in-place mutated pod consumes 3500m/4000m")
+
+	// Cycle 3: lower CPU back to 1000m and mutate Spec.Affinity in place to add hostname required anti-affinity against probe.
+	pod.Spec.Containers[0].Resources.Requests[apiv1.ResourceCPU] = *resource.NewMilliQuantity(1000, resource.DecimalSI)
+	pod.Spec.Affinity = &apiv1.Affinity{
+		PodAntiAffinity: &apiv1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []apiv1.PodAffinityTerm{{
+				TopologyKey:   apiv1.LabelHostname,
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "blocked-peer"}},
+			}},
+		},
+	}
+	assert.NoError(t, ps.SetClusterState(t.Context(), []*apiv1.Node{node}, []*apiv1.Pod{pod}, nil, nil))
+	assert.Error(t, ps.CheckPredicates(probe, "n0"), "probe matching newly added required anti-affinity must be rejected")
 }

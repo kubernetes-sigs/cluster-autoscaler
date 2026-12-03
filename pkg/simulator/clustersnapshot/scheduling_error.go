@@ -52,8 +52,10 @@ type SchedulingError interface {
 }
 
 type schedulingError struct {
-	errorType SchedulingErrorType
-	pod       *apiv1.Pod
+	errorType    SchedulingErrorType
+	hasPod       bool
+	podNamespace string
+	podName      string
 
 	// Only applicable to SchedulingInternalError:
 	internalErrorMsg string
@@ -65,6 +67,19 @@ type schedulingError struct {
 	// debugInfo contains additional info that predicate doesn't include,
 	// but may be useful for debugging (e.g. taints on node blocking scale-up)
 	failingPredicateDebugInfo string
+	// Lazy debugInfo fields formatted only when Error() is called.
+	failingNodeName   string
+	hasFailingNode    bool
+	hasFailingTaints  bool
+	failingNodeTaints []apiv1.Taint
+}
+
+func setErrorPod(se *schedulingError, pod *apiv1.Pod) {
+	if pod != nil {
+		se.hasPod = true
+		se.podNamespace = pod.Namespace
+		se.podName = pod.Name
+	}
 }
 
 // Type returns if error was internal of names predicate failure.
@@ -92,8 +107,16 @@ func (se *schedulingError) Error() string {
 		details := []string{
 			fmt.Sprintf("predicateReasons=[%s]", strings.Join(se.FailingPredicateReasons(), ", ")),
 		}
-		if se.failingPredicateDebugInfo != "" {
-			details = append(details, fmt.Sprintf("debugInfo=%s", se.failingPredicateDebugInfo))
+		debugInfo := se.failingPredicateDebugInfo
+		if debugInfo == "" && se.hasFailingNode {
+			if se.hasFailingTaints {
+				debugInfo = fmt.Sprintf("nodeName: %q, nodeTaints: %#v", se.failingNodeName, se.failingNodeTaints)
+			} else {
+				debugInfo = fmt.Sprintf("nodeName: %q", se.failingNodeName)
+			}
+		}
+		if debugInfo != "" {
+			details = append(details, fmt.Sprintf("debugInfo=%s", debugInfo))
 		}
 		if se.failingPredicateUnexpectedErrMsg != "" {
 			details = append(details, fmt.Sprintf("unexpectedError=%s", se.failingPredicateUnexpectedErrMsg))
@@ -105,7 +128,10 @@ func (se *schedulingError) Error() string {
 		msg = fmt.Sprintf("SchedulingErrorType type %v unknown - this shouldn't happen", se.errorType)
 	}
 
-	return fmt.Sprintf("can't schedule pod %s/%s: %s", se.pod.Namespace, se.pod.Name, msg)
+	if !se.hasPod {
+		return fmt.Sprintf("can't schedule pod: %s", msg)
+	}
+	return fmt.Sprintf("can't schedule pod %s/%s: %s", se.podNamespace, se.podName, msg)
 }
 
 // Reasons returns a list of human-readable reasons for the error.
@@ -130,29 +156,70 @@ func (se *schedulingError) FailingPredicateReasons() []string {
 
 // NewSchedulingInternalError creates a new schedulingError with SchedulingInternalError type.
 func NewSchedulingInternalError(pod *apiv1.Pod, errMsg string) SchedulingError {
-	return &schedulingError{
+	se := &schedulingError{
 		errorType:        SchedulingInternalError,
-		pod:              pod,
 		internalErrorMsg: errMsg,
 	}
+	setErrorPod(se, pod)
+	return se
 }
 
 // NewFailingPredicateError creates a new schedulingError with FailingPredicateError type.
 func NewFailingPredicateError(pod *apiv1.Pod, predicateName string, predicateReasons []string, unexpectedErrMsg string, debugInfo string) SchedulingError {
-	return &schedulingError{
+	se := &schedulingError{
 		errorType:                        FailingPredicateError,
-		pod:                              pod,
 		failingPredicateName:             predicateName,
 		failingPredicateReasons:          predicateReasons,
 		failingPredicateUnexpectedErrMsg: unexpectedErrMsg,
 		failingPredicateDebugInfo:        debugInfo,
 	}
+	setErrorPod(se, pod)
+	return se
 }
+
+// NewLazyFailingPredicateError creates a FailingPredicateError whose debugInfo string is formatted
+// lazily inside Error(). Callers passing failingNodeTaints must pass an owned/cloned slice.
+func NewLazyFailingPredicateError(pod *apiv1.Pod, predicateName string, predicateReasons []string, unexpectedErrMsg string, failingNodeName string, hasFailingNode bool, includeNodeTaints bool, failingNodeTaints []apiv1.Taint) SchedulingError {
+	se := &schedulingError{
+		errorType:                        FailingPredicateError,
+		failingPredicateName:             predicateName,
+		failingPredicateReasons:          predicateReasons,
+		failingPredicateUnexpectedErrMsg: unexpectedErrMsg,
+		failingNodeName:                  failingNodeName,
+		hasFailingNode:                   hasFailingNode,
+		hasFailingTaints:                 includeNodeTaints,
+		failingNodeTaints:                failingNodeTaints,
+	}
+	setErrorPod(se, pod)
+	return se
+}
+
+var (
+	errFastFilterFailed = &schedulingError{
+		errorType: FailingPredicateError,
+	}
+	errFastNoNodesPassingPredicatesFound = &schedulingError{
+		errorType: NoNodesPassingPredicatesFoundError,
+	}
+)
 
 // NewNoNodesPassingPredicatesFoundError creates a new schedulingError with NoNodesPassingPredicatesFoundError type.
 func NewNoNodesPassingPredicatesFoundError(pod *apiv1.Pod) SchedulingError {
-	return &schedulingError{
+	se := &schedulingError{
 		errorType: NoNodesPassingPredicatesFoundError,
-		pod:       pod,
 	}
+	setErrorPod(se, pod)
+	return se
+}
+
+// NewFastFilterFailedError returns a shared zero-allocation FailingPredicateError sentinel
+// for callers that only check error presence and error Type().
+func NewFastFilterFailedError() SchedulingError {
+	return errFastFilterFailed
+}
+
+// NewFastNoNodesPassingPredicatesFoundError returns a shared zero-allocation
+// NoNodesPassingPredicatesFoundError sentinel for callers that only check error presence and Type().
+func NewFastNoNodesPassingPredicatesFoundError() SchedulingError {
+	return errFastNoNodesPassingPredicatesFound
 }

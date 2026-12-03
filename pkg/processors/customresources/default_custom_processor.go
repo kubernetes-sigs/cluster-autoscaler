@@ -56,6 +56,16 @@ func (p *DefaultCustomResourcesProcessor) FilterOutNodesWithUnreadyResources(ctx
 
 // GetNodeResourceTargets calls the corresponding method for internal custom resources processors in order.
 func (p *DefaultCustomResourcesProcessor) GetNodeResourceTargets(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, node *apiv1.Node, nodeGroup cloudprovider.NodeGroup) ([]CustomResourceTarget, errors.AutoscalerError) {
+	if len(p.customResourcesProcessors) == 1 {
+		targets, err := p.customResourcesProcessors[0].GetNodeResourceTargets(ctx, autoscalingCtx, node, nodeGroup)
+		if err != nil {
+			return nil, err
+		}
+		if targets == nil {
+			return []CustomResourceTarget{}, nil
+		}
+		return targets, nil
+	}
 	customResourcesTargets := []CustomResourceTarget{}
 	for _, processor := range p.customResourcesProcessors {
 		targets, err := processor.GetNodeResourceTargets(ctx, autoscalingCtx, node, nodeGroup)

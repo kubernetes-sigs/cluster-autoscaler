@@ -17,16 +17,25 @@ limitations under the License.
 package framework
 
 import (
+	"context"
 	"fmt"
 	"testing"
+	"unsafe"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	apiv1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/informers"
+	clientsetfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/klog/v2"
+	schedulerinterface "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/features"
+	scheduler_config_latest "k8s.io/kubernetes/pkg/scheduler/apis/config/latest"
 	schedulerimpl "k8s.io/kubernetes/pkg/scheduler/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
@@ -330,4 +339,564 @@ func newSchedNodeInfo(node *apiv1.Node, pods []*apiv1.Pod) *schedulerimpl.NodeIn
 	result := schedulerimpl.NewNodeInfo(pods...)
 	result.SetNode(node)
 	return result
+}
+
+func TestPodInfoCalculateResourceParity(t *testing.T) {
+	restartAlways := apiv1.ContainerRestartPolicyAlways
+	pods := []*apiv1.Pod{
+		test.BuildTestPod("single", 250, 512000),
+		test.BuildTestPod("zero-req", 0, 0),
+		test.BuildTestPod("missing-req", -1, -1),
+		{
+			ObjectMeta: v1.ObjectMeta{Name: "multi-sidecar-init"},
+			Spec: apiv1.PodSpec{
+				Containers: []apiv1.Container{
+					{
+						Name: "c1",
+						Resources: apiv1.ResourceRequirements{
+							Requests: apiv1.ResourceList{
+								apiv1.ResourceCPU:              resource.MustParse("100m"),
+								apiv1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+							},
+						},
+					},
+					{
+						Name: "c2",
+						Resources: apiv1.ResourceRequirements{
+							Requests: apiv1.ResourceList{
+								apiv1.ResourceMemory: resource.MustParse("256Mi"),
+								"nvidia.com/gpu":     resource.MustParse("1"),
+							},
+						},
+					},
+				},
+				InitContainers: []apiv1.Container{
+					{
+						Name:          "sidecar",
+						RestartPolicy: &restartAlways,
+						Resources: apiv1.ResourceRequirements{
+							Requests: apiv1.ResourceList{
+								apiv1.ResourceCPU:    resource.MustParse("50m"),
+								apiv1.ResourceMemory: resource.MustParse("64Mi"),
+							},
+						},
+					},
+					{
+						Name: "init-big",
+						Resources: apiv1.ResourceRequirements{
+							Requests: apiv1.ResourceList{
+								apiv1.ResourceCPU:    resource.MustParse("400m"),
+								apiv1.ResourceMemory: resource.MustParse("512Mi"),
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			ObjectMeta: v1.ObjectMeta{Name: "overhead-pod"},
+			Spec: apiv1.PodSpec{
+				Overhead: apiv1.ResourceList{
+					apiv1.ResourceCPU:    resource.MustParse("50m"),
+					apiv1.ResourceMemory: resource.MustParse("32Mi"),
+				},
+				Containers: []apiv1.Container{
+					{
+						Name: "c1",
+						Resources: apiv1.ResourceRequirements{
+							Requests: apiv1.ResourceList{
+								apiv1.ResourceCPU:    resource.MustParse("100m"),
+								apiv1.ResourceMemory: resource.MustParse("128Mi"),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, pod := range pods {
+		t.Run(pod.Name, func(t *testing.T) {
+			pi := NewPodInfo(pod, nil)
+			want := pi.PodInfo.CalculateResource()
+			got := pi.CalculateResource()
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("PodInfo.CalculateResource() mismatch (-want +got): %s", diff)
+			}
+			// Verify cached second call matches too.
+			got2 := pi.CalculateResource()
+			if diff := cmp.Diff(want, got2); diff != "" {
+				t.Errorf("PodInfo.CalculateResource() cached mismatch (-want +got): %s", diff)
+			}
+		})
+	}
+}
+
+func TestNodeInfoSnapshotAndBundledNilMapSafety(t *testing.T) {
+	node := test.BuildTestNode("node-a", 4000, 8192)
+	restartAlways := apiv1.ContainerRestartPolicyAlways
+
+	hostPortPod := test.BuildTestPod("hp-pod", 100, 128, test.WithHostPort(8080))
+	initHostPortPod := test.BuildTestPod("init-hp-pod", 100, 128)
+	initHostPortPod.Spec.InitContainers = []apiv1.Container{
+		{
+			Name:          "sidecar",
+			RestartPolicy: &restartAlways,
+			Ports:         []apiv1.ContainerPort{{HostPort: 9090, Protocol: apiv1.ProtocolTCP}},
+		},
+	}
+	pvcPod := test.BuildTestPod("pvc-pod", 100, 128)
+	pvcPod.Spec.Volumes = []apiv1.Volume{
+		{
+			Name: "data",
+			VolumeSource: apiv1.VolumeSource{
+				PersistentVolumeClaim: &apiv1.PersistentVolumeClaimVolumeSource{ClaimName: "claim-1"},
+			},
+		},
+	}
+	regularPod := test.BuildTestPod("reg-pod", 100, 128)
+
+	// 1. Nil-node constructors must always produce non-zero Generation.
+	if g := NewNodeInfoBundled(nil, nil).GetGeneration(); g == 0 {
+		t.Fatalf("NewNodeInfoBundled(nil, nil) produced zero Generation")
+	}
+	if g := NewNodeInfoFromTemplate(nil, nil, nil, nil).GetGeneration(); g == 0 {
+		t.Fatalf("NewNodeInfoFromTemplate(nil, nil, nil, nil) produced zero Generation")
+	}
+
+	// 2. Verify AddPod, AddPodInfo, and RemovePod safely materialize UsedPorts & PVCRefCounts
+	// on NewNodeInfoBundled, Snapshot, and NewNodeInfoFromTemplate (both fast and fallback).
+	templateRegular := NewNodeInfo(node, nil, NewPodInfo(regularPod, nil))
+	templateHostPort := NewNodeInfo(node, nil, NewPodInfo(hostPortPod, nil))
+
+	constructors := map[string]func() *NodeInfo{
+		"bundled": func() *NodeInfo {
+			return NewNodeInfoBundled(node, nil)
+		},
+		"snapshot": func() *NodeInfo {
+			return NewNodeInfoBundled(node, nil).Snapshot().(*NodeInfo)
+		},
+		"from-template-fast": func() *NodeInfo {
+			return NewNodeInfoFromTemplate(templateRegular, node, nil, []schedulerinterface.PodInfo{NewPodInfo(regularPod, nil)})
+		},
+		"from-template-fallback": func() *NodeInfo {
+			return NewNodeInfoFromTemplate(templateHostPort, node, nil, []schedulerinterface.PodInfo{NewPodInfo(hostPortPod, nil)})
+		},
+	}
+
+	for name, ctor := range constructors {
+		t.Run(name, func(t *testing.T) {
+			ni := ctor()
+			if ni.GetGeneration() == 0 {
+				t.Fatalf("%s: expected non-zero Generation", name)
+			}
+			if ni.ImageStates != nil {
+				t.Fatalf("%s: expected nil ImageStates, got %v", name, ni.ImageStates)
+			}
+			// Add and remove HostPort container pod, sidecar initContainer HostPort pod, and PVC pod.
+			for _, p := range []*apiv1.Pod{hostPortPod, initHostPortPod, pvcPod} {
+				if name == "from-template-fallback" && p == hostPortPod {
+					// Already added by fallback path; remove and re-add via AddPodInfo.
+					if err := ni.RemovePod(klog.Background(), p); err != nil {
+						t.Fatalf("%s: RemovePod(%s) failed: %v", name, p.Name, err)
+					}
+					ni.AddPodInfo(NewPodInfo(p, nil))
+					continue
+				}
+				ni.AddPod(NewPodInfo(p, nil))
+				if err := ni.RemovePod(klog.Background(), p); err != nil {
+					t.Fatalf("%s: RemovePod(%s) failed: %v", name, p.Name, err)
+				}
+			}
+			// Removing a PVC pod from a NodeInfo whose PVCRefCounts was nil must not panic.
+			emptyNI := NewNodeInfoBundled(node, nil)
+			_ = emptyNI.RemovePod(klog.Background(), pvcPod)
+
+			// NodeInfoCmpOptions must equate nil lazy maps with upstream NewNodeInfo empty maps.
+			want := NewNodeInfo(node, nil)
+			got := NewNodeInfoBundled(node, nil)
+			if diff := cmp.Diff(want, got, NodeInfoCmpOptions()...); diff != "" {
+				t.Errorf("NodeInfoCmpOptions mismatch between NewNodeInfo and NewNodeInfoBundled (-want +got): %s", diff)
+			}
+		})
+	}
+}
+
+func TestPrepareFastFilterGuards(t *testing.T) {
+	unschedPod := test.BuildTestPod("unsched", 100, 128)
+	unschedPod.Status.Conditions = []apiv1.PodCondition{
+		{Type: apiv1.PodScheduled, Status: apiv1.ConditionFalse, Reason: apiv1.PodReasonUnschedulable},
+	}
+	if isPodResizeDeferred(unschedPod) {
+		t.Errorf("expected isPodResizeDeferred=false for PodScheduled=False pod")
+	}
+
+	deferredResizePod := test.BuildTestPod("deferred-resize", 100, 128)
+	deferredResizePod.Status.Conditions = []apiv1.PodCondition{
+		{Type: apiv1.PodResizePending, Status: apiv1.ConditionTrue, Reason: apiv1.PodReasonDeferred},
+	}
+	if !isPodResizeDeferred(deferredResizePod) {
+		t.Errorf("expected isPodResizeDeferred=true for PodResizePending/Deferred pod even with empty Spec.NodeName")
+	}
+
+	infeasibleResizePod := test.BuildTestPod("infeasible-resize", 100, 128)
+	infeasibleResizePod.Status.Conditions = []apiv1.PodCondition{
+		{Type: apiv1.PodResizePending, Status: apiv1.ConditionTrue, Reason: apiv1.PodReasonInfeasible},
+	}
+	if isPodResizeDeferred(infeasibleResizePod) {
+		t.Errorf("expected isPodResizeDeferred=false for PodResizePending/Infeasible pod")
+	}
+
+	if podHasComparisonToleration([]apiv1.Toleration{{Key: "k", Operator: apiv1.TolerationOpEqual, Value: "v"}}) {
+		t.Errorf("expected podHasComparisonToleration=false for Equal toleration")
+	}
+	if !podHasComparisonToleration([]apiv1.Toleration{{Key: "k", Operator: apiv1.TolerationOpLt, Value: "5"}}) {
+		t.Errorf("expected podHasComparisonToleration=true for Lt toleration")
+	}
+	if !podHasComparisonToleration([]apiv1.Toleration{{Key: "k", Operator: apiv1.TolerationOpGt, Value: "5"}}) {
+		t.Errorf("expected podHasComparisonToleration=true for Gt toleration")
+	}
+}
+
+func TestPodInfoCachedCPUMemoryRequests(t *testing.T) {
+	standardPod := test.BuildTestPod("std", 250, 128*1024*1024)
+	if cpu, mem, ok := NewPodInfo(standardPod, nil).CachedCPUMemoryRequests(); !ok || cpu != 250 || mem != 128*1024*1024 {
+		t.Fatalf("standardPod CachedCPUMemoryRequests() = (%d, %d, %v), want (250, %d, true)", cpu, mem, ok, 128*1024*1024)
+	}
+
+	subMilliCPUPod := &apiv1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "sub-milli-cpu"},
+		Spec: apiv1.PodSpec{
+			Containers: []apiv1.Container{{
+				Name: "c1",
+				Resources: apiv1.ResourceRequirements{
+					Requests: apiv1.ResourceList{
+						apiv1.ResourceCPU:    resource.MustParse("500u"),
+						apiv1.ResourceMemory: resource.MustParse("64Mi"),
+					},
+				},
+			}},
+		},
+	}
+	if _, _, ok := NewPodInfo(subMilliCPUPod, nil).CachedCPUMemoryRequests(); ok {
+		t.Fatalf("subMilliCPUPod CachedCPUMemoryRequests() unexpectedly returned ok=true")
+	}
+
+	subByteMemPod := &apiv1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "sub-byte-mem"},
+		Spec: apiv1.PodSpec{
+			Containers: []apiv1.Container{{
+				Name: "c1",
+				Resources: apiv1.ResourceRequirements{
+					Requests: apiv1.ResourceList{
+						apiv1.ResourceCPU:    resource.MustParse("100m"),
+						apiv1.ResourceMemory: resource.MustParse("500m"),
+					},
+				},
+			}},
+		},
+	}
+	if _, _, ok := NewPodInfo(subByteMemPod, nil).CachedCPUMemoryRequests(); ok {
+		t.Fatalf("subByteMemPod CachedCPUMemoryRequests() unexpectedly returned ok=true")
+	}
+}
+
+func TestCachedPodResourceSizeAndBundleLifecycle(t *testing.T) {
+	if sz := unsafe.Sizeof(cachedPodResource{}); sz > 64 {
+		t.Fatalf("sizeof(cachedPodResource) = %d, want <= 64 bytes", sz)
+	}
+
+	node := test.BuildTestNode("bundle-node", 4000, 8192)
+	node.Status.DeclaredFeatures = []string{"RestartAllContainersOnContainerExits"}
+	dsPod := test.BuildTestPod("ds-pod", 100, 128)
+	extraPod := test.BuildTestPod("extra-pod", 200, 256)
+
+	// SnapshotInto + Reset preserves podsBuf reuse and resets fields cleanly.
+	src := NewNodeInfo(node, nil, NewPodInfo(dsPod, nil))
+	var snapBundle NodeInfoBundle
+	cloned := SnapshotInto(&snapBundle, src, 4)
+	if cloned.Node() != node || len(cloned.Pods()) != 1 || cloned.GetGeneration() != src.GetGeneration() {
+		t.Fatalf("SnapshotInto mismatch: node=%v pods=%d gen=%d", cloned.Node(), len(cloned.Pods()), cloned.GetGeneration())
+	}
+	cloned.AddPod(NewPodInfo(extraPod, nil))
+	if len(cloned.Pods()) != 2 || len(src.Pods()) != 1 {
+		t.Fatalf("SnapshotInto mutation leaked: cloned=%d src=%d", len(cloned.Pods()), len(src.Pods()))
+	}
+	snapBundle.Reset(128)
+	if snapBundle.ca.NodeInfo != nil || snapBundle.sched.Node() != nil || snapBundle.podsBuf == nil {
+		t.Fatalf("Reset did not clear NodeInfo or retain bounded podsBuf")
+	}
+	// Empty source SnapshotInto keeps Pods nil while retaining podsBuf.
+	emptySrc := NewNodeInfo(node, nil)
+	emptyClone := SnapshotInto(&snapBundle, emptySrc, 4)
+	if emptyClone.NodeInfo.Pods != nil || len(emptyClone.Pods()) != 0 {
+		t.Fatalf("expected nil Pods on empty SnapshotInto, got %v", emptyClone.NodeInfo.Pods)
+	}
+
+	// InitFromTemplate + ResetPreservingNode skips SetNode while refreshing Allocatable/DeclaredFeatures/Generation.
+	template := NewNodeInfo(node, nil, NewPodInfo(dsPod, nil))
+	var slotBundle NodeInfoBundle
+	slotNode := *node
+	slotNode.Name = "sanitized-0"
+	ni1 := slotBundle.InitFromTemplate(template, &slotNode, nil, []schedulerinterface.PodInfo{template.Pods()[0]})
+	gen1 := ni1.GetGeneration()
+	if gen1 == 0 || ni1.Node() != &slotNode || ni1.Allocatable.MilliCPU != 4000 {
+		t.Fatalf("InitFromTemplate #1 invalid state: gen=%d alloc=%v", gen1, ni1.Allocatable)
+	}
+	if !ni1.DeclaredFeatures.Equal(template.DeclaredFeatures) {
+		t.Fatalf("InitFromTemplate #1 DeclaredFeatures mismatch")
+	}
+
+	keptPods := slotBundle.ResetPreservingNode(128)
+	if slotBundle.sched.Node() != &slotNode {
+		t.Fatalf("ResetPreservingNode dropped bound node pointer")
+	}
+	if len(keptPods) != 0 || cap(keptPods) == 0 {
+		t.Fatalf("ResetPreservingNode did not return cleared reusable pods slice")
+	}
+	slotNode = *node
+	slotNode.Name = "sanitized-1"
+	ni2 := slotBundle.InitFromTemplate(template, &slotNode, nil, append(keptPods, template.Pods()[0]))
+	if ni2.GetGeneration() == 0 || ni2.GetGeneration() == gen1 {
+		t.Fatalf("InitFromTemplate #2 did not advance Generation: gen1=%d gen2=%d", gen1, ni2.GetGeneration())
+	}
+	if ni2.Node().Name != "sanitized-1" || ni2.Allocatable.MilliCPU != 4000 || ni2.ImageStates != nil {
+		t.Fatalf("InitFromTemplate #2 unexpected state: name=%s alloc=%v", ni2.Node().Name, ni2.Allocatable)
+	}
+	if !ni2.DeclaredFeatures.Equal(template.DeclaredFeatures) {
+		t.Fatalf("InitFromTemplate #2 DeclaredFeatures mismatch")
+	}
+
+	// InitGhost produces an empty-pod NodeInfo with non-zero Generation.
+	var ghostBundle NodeInfoBundle
+	ghostNode := *node
+	ghostNI := ghostBundle.InitGhost(template, &ghostNode, nil, nil)
+	if ghostNI.Node() != &ghostNode || len(ghostNI.Pods()) != 0 || ghostNI.GetGeneration() == 0 {
+		t.Fatalf("InitGhost invalid state: pods=%d gen=%d", len(ghostNI.Pods()), ghostNI.GetGeneration())
+	}
+}
+
+type noopNodeInfoLister struct {
+	schedulerinterface.NodeInfoLister
+}
+
+func (noopNodeInfoLister) HavePodsWithRequiredAntiAffinityList() ([]schedulerinterface.NodeInfo, error) {
+	return nil, nil
+}
+
+type noopSharedLister struct {
+	schedulerinterface.SharedLister
+}
+
+func (noopSharedLister) NodeInfos() schedulerinterface.NodeInfoLister {
+	return noopNodeInfoLister{}
+}
+
+func TestFlattenedNodeSelectorAndDirectResourceReqs(t *testing.T) {
+	// Verify computeFastPodResourceReqs direct-key fast path across single/multi/init/scalar/negative pods.
+	singleStd := &apiv1.Pod{
+		Spec: apiv1.PodSpec{
+			Containers: []apiv1.Container{{
+				Name: "c0",
+				Resources: apiv1.ResourceRequirements{
+					Requests: apiv1.ResourceList{
+						apiv1.ResourceCPU:              resource.MustParse("250m"),
+						apiv1.ResourceMemory:           resource.MustParse("512Mi"),
+						apiv1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+					},
+				},
+			}},
+		},
+	}
+	cpu, mem, eph, scalars, ok := computeFastPodResourceReqs(singleStd)
+	if !ok || cpu != 250 || mem != 512*1024*1024 || eph != 1024*1024*1024 || len(scalars) != 0 {
+		t.Fatalf("singleStd unexpected: cpu=%d mem=%d eph=%d scalars=%v ok=%v", cpu, mem, eph, scalars, ok)
+	}
+
+	singleScalar := &apiv1.Pod{
+		Spec: apiv1.PodSpec{
+			Containers: []apiv1.Container{{
+				Name: "c0",
+				Resources: apiv1.ResourceRequirements{
+					Requests: apiv1.ResourceList{
+						apiv1.ResourceCPU:                    resource.MustParse("1"),
+						apiv1.ResourceMemory:                 resource.MustParse("2Gi"),
+						apiv1.ResourceName("nvidia.com/gpu"): resource.MustParse("2"),
+					},
+				},
+			}},
+		},
+	}
+	cpu, mem, eph, scalars, ok = computeFastPodResourceReqs(singleScalar)
+	if !ok || cpu != 1000 || mem != 2*1024*1024*1024 || eph != 0 || scalars["nvidia.com/gpu"] != 2 {
+		t.Fatalf("singleScalar unexpected: cpu=%d mem=%d eph=%d scalars=%v ok=%v", cpu, mem, eph, scalars, ok)
+	}
+
+	negExtra := &apiv1.Pod{
+		Spec: apiv1.PodSpec{
+			Containers: []apiv1.Container{{
+				Name: "c0",
+				Resources: apiv1.ResourceRequirements{
+					Requests: apiv1.ResourceList{
+						apiv1.ResourceCPU:                   resource.MustParse("100m"),
+						apiv1.ResourceName("example.com/x"): resource.MustParse("-1"),
+					},
+				},
+			}},
+		},
+	}
+	if _, _, _, _, ok := computeFastPodResourceReqs(negExtra); ok {
+		t.Fatalf("expected negative extra resource to fall back (ok=false)")
+	}
+
+	multiWithInit := &apiv1.Pod{
+		Spec: apiv1.PodSpec{
+			Containers: []apiv1.Container{
+				{Name: "c0", Resources: apiv1.ResourceRequirements{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("200m"), apiv1.ResourceMemory: resource.MustParse("100")}}},
+				{Name: "c1", Resources: apiv1.ResourceRequirements{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("300m"), apiv1.ResourceMemory: resource.MustParse("200"), apiv1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}}},
+			},
+			InitContainers: []apiv1.Container{
+				{Name: "i0", Resources: apiv1.ResourceRequirements{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("800m"), apiv1.ResourceMemory: resource.MustParse("50")}}},
+			},
+		},
+	}
+	cpu, mem, eph, scalars, ok = computeFastPodResourceReqs(multiWithInit)
+	if !ok || cpu != 800 || mem != 300 || eph != 0 || scalars["nvidia.com/gpu"] != 1 {
+		t.Fatalf("multiWithInit unexpected: cpu=%d mem=%d eph=%d scalars=%v ok=%v", cpu, mem, eph, scalars, ok)
+	}
+
+	// Verify inline (<=2) and overflow (>2) flattened NodeSelector matching and Reset().
+	handle, err := NewTestFrameworkHandle()
+	if err != nil {
+		t.Fatalf("NewTestFrameworkHandle: %v", err)
+	}
+	lister := noopSharedLister{}
+	nodeMatch := &apiv1.Node{
+		ObjectMeta: v1.ObjectMeta{
+			Name:   "n1",
+			Labels: map[string]string{"a": "1", "b": "2", "c": "3"},
+		},
+	}
+	nodeMiss := &apiv1.Node{
+		ObjectMeta: v1.ObjectMeta{
+			Name:   "n2",
+			Labels: map[string]string{"a": "1", "b": "2", "c": "wrong"},
+		},
+	}
+
+	var st FastPodFilterState
+	podInline := &apiv1.Pod{Spec: apiv1.PodSpec{NodeSelector: map[string]string{"a": "1", "b": "2"}}}
+	if !handle.PrepareFastFilterInto(context.Background(), podInline, lister, false, false, &st) {
+		t.Fatalf("expected inline NodeSelector pod to use fast filter")
+	}
+	if st.nodeSelectorLen != 2 || len(st.nodeSelectorOverflow) != 0 {
+		t.Fatalf("expected inline storage for 2 selectors, got len=%d overflow=%d", st.nodeSelectorLen, len(st.nodeSelectorOverflow))
+	}
+	if !st.matchNodeAffinity(nodeMatch) || !st.matchNodeAffinity(nodeMiss) {
+		t.Fatalf("expected inline 2-key selector to match both nodes")
+	}
+
+	podOverflow := &apiv1.Pod{Spec: apiv1.PodSpec{NodeSelector: map[string]string{"a": "1", "b": "2", "c": "3"}}}
+	if !handle.PrepareFastFilterInto(context.Background(), podOverflow, lister, false, false, &st) {
+		t.Fatalf("expected overflow NodeSelector pod to use fast filter")
+	}
+	if st.nodeSelectorLen != 3 || len(st.nodeSelectorOverflow) != 3 {
+		t.Fatalf("expected overflow storage for 3 selectors, got len=%d overflow=%d", st.nodeSelectorLen, len(st.nodeSelectorOverflow))
+	}
+	if !st.matchNodeAffinity(nodeMatch) || st.matchNodeAffinity(nodeMiss) {
+		t.Fatalf("unexpected overflow 3-key selector match results")
+	}
+
+	st.Reset()
+	if st.pod != nil || st.hasNodeSelector || st.nodeSelectorLen != 0 || st.nodeSelectorOverflow != nil {
+		t.Fatalf("Reset did not clear FastPodFilterState cleanly")
+	}
+}
+
+func TestNewHandleNoDRAFastStubAndDirectNodeInfoLifecycle(t *testing.T) {
+	// 1. !draEnabled handle uses fastNoDRADynamicResources, sets Framework == NoDRAFramework,
+	// preserves DefaultProfileFastPath, and rejects DRA pods with UnschedulableAndUnresolvable.
+	defaultConfig, err := scheduler_config_latest.Default()
+	if err != nil {
+		t.Fatalf("scheduler_config_latest.Default: %v", err)
+	}
+	noDRAHandle, err := NewHandle(
+		context.Background(),
+		informers.NewSharedInformerFactory(clientsetfake.NewSimpleClientset(), 0),
+		defaultConfig,
+		false,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("NewHandle(draEnabled=false): %v", err)
+	}
+	if !noDRAHandle.DefaultProfileFastPath {
+		t.Fatalf("expected DefaultProfileFastPath=true when draEnabled=false")
+	}
+	if noDRAHandle.Framework != noDRAHandle.NoDRAFramework {
+		t.Fatalf("expected Framework == NoDRAFramework when draEnabled=false")
+	}
+	// The no-DRA DynamicResources stub must skip pods without claims (and skip everything when the DRA feature is off).
+	noClaimPod := test.BuildTestPod("no-claim-pod", 100, 128)
+	if _, st := (&fastNoDRADynamicResources{}).PreFilter(context.Background(), nil, noClaimPod, nil); st.Code() != schedulerinterface.Skip {
+		t.Fatalf("expected Skip from disabled no-DRA stub PreFilter, got %v", st.Code())
+	}
+
+	// 2. AddPodInfoDirect + BumpGeneration parity with schedulerimpl.NodeInfo.AddPodInfo.
+	node := test.BuildTestNode("direct-node", 4000, 8192)
+	pods := []*apiv1.Pod{
+		test.BuildTestPod("reg-1", 250, 1024),
+		test.BuildTestPod("aff-1", 100, 512, test.WithPodAffinity(map[string]string{"app": "a"}, apiv1.LabelHostname)),
+		test.BuildTestPod("anti-host", 100, 512, test.WithPodAntiAffinity(map[string]string{"app": "b"}, apiv1.LabelHostname)),
+		test.BuildTestPod("anti-zone", 100, 512, test.WithPodAntiAffinity(map[string]string{"app": "c"}, "topology.kubernetes.io/zone")),
+		test.BuildTestPod("hp-1", 50, 256, test.WithHostPort(8080)),
+		test.BuildTestPod("pvc-1", 50, 256, test.WithPVC("claim-a")),
+	}
+
+	ref := schedulerimpl.NewNodeInfo()
+	ref.SetNode(node)
+	var b NodeInfoBundle
+	direct := b.InitFromNode(node, nil, nil)
+	direct.NodeInfo.Pods = b.TakePodsBuf(len(pods))
+	needBump := false
+	hostnameFastPath := utilfeature.DefaultFeatureGate.Enabled(features.InterPodAffinityHostnameFastPath)
+	for _, p := range pods {
+		pi := NewPodInfo(p, nil)
+		ref.AddPodInfo(pi)
+		if direct.AddPodInfoDirect(pi, hostnameFastPath) {
+			needBump = true
+		}
+	}
+	if needBump {
+		direct.BumpGeneration()
+	}
+	if diff := cmp.Diff(ref, direct.NodeInfo, NodeInfoCmpOptions()...); diff != "" {
+		t.Fatalf("AddPodInfoDirect mismatch vs schedulerimpl.NodeInfo.AddPodInfo (-want +got): %s", diff)
+	}
+
+	// 3. DetachPods / InitFromNode reuse / PutPodsBuf ping-pong + in-place Allocatable mutation detection.
+	detached := b.DetachPods()
+	if len(detached) != len(pods) {
+		t.Fatalf("DetachPods len=%d, want %d", len(detached), len(pods))
+	}
+	genBefore := direct.GetGeneration()
+	reused := b.InitFromNode(node, nil, nil)
+	if reused.GetGeneration() == genBefore || reused.Allocatable.MilliCPU != 4000 {
+		t.Fatalf("InitFromNode reuse failed: genBefore=%d genAfter=%d alloc=%v", genBefore, reused.GetGeneration(), reused.Allocatable)
+	}
+	b.PutPodsBuf(detached, 256)
+	if detached[0] != nil {
+		t.Fatalf("PutPodsBuf must clear live elements of detached slice")
+	}
+	reusedBuf := b.TakePodsBuf(len(pods))
+	if cap(reusedBuf) != cap(detached) || len(reusedBuf) != 0 {
+		t.Fatalf("TakePodsBuf did not reuse pooled slice: got cap=%d len=%d, want cap=%d", cap(reusedBuf), len(reusedBuf), cap(detached))
+	}
+
+	// Mutate node.Status.Allocatable in place and verify InitFromNode refreshes Allocatable via SetNode.
+	node.Status.Allocatable[apiv1.ResourceCPU] = resource.MustParse("8")
+	refreshed := b.InitFromNode(node, nil, nil)
+	if refreshed.Allocatable.MilliCPU != 8000 {
+		t.Fatalf("InitFromNode did not detect in-place Allocatable change: got %d, want 8000", refreshed.Allocatable.MilliCPU)
+	}
 }

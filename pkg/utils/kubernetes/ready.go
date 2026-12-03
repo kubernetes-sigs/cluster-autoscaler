@@ -106,13 +106,10 @@ func GetNodeReadiness(node *apiv1.Node) (NodeReadiness, error) {
 		}
 	}
 
-	notReadyTaints := map[string]bool{
-		apiv1.TaintNodeNotReady:           true,
-		apiv1.TaintNodeDiskPressure:       true,
-		apiv1.TaintNodeNetworkUnavailable: true,
-	}
-	for _, taint := range node.Spec.Taints {
-		if notReadyTaints[taint.Key] {
+	for i := range node.Spec.Taints {
+		taint := &node.Spec.Taints[i]
+		switch taint.Key {
+		case apiv1.TaintNodeNotReady, apiv1.TaintNodeDiskPressure, apiv1.TaintNodeNetworkUnavailable:
 			canNodeBeReady = false
 			if taint.TimeAdded != nil && lastTransitionTime.Before(taint.TimeAdded.Time) {
 				lastTransitionTime = taint.TimeAdded.Time
@@ -132,19 +129,20 @@ func GetNodeReadiness(node *apiv1.Node) (NodeReadiness, error) {
 
 // GetUnreadyNodeCopy create a copy of the given node and override its NodeReady condition to False
 func GetUnreadyNodeCopy(node *apiv1.Node, reason NodeNotReadyReason) *apiv1.Node {
-	newNode := node.DeepCopy()
+	newNode := *node
 	newReadyCondition := apiv1.NodeCondition{
 		Type:               apiv1.NodeReady,
 		Status:             apiv1.ConditionFalse,
 		LastTransitionTime: node.CreationTimestamp,
 		Reason:             string(reason),
 	}
-	newNodeConditions := []apiv1.NodeCondition{newReadyCondition}
-	for _, condition := range newNode.Status.Conditions {
+	newNodeConditions := make([]apiv1.NodeCondition, 1, len(node.Status.Conditions)+1)
+	newNodeConditions[0] = newReadyCondition
+	for _, condition := range node.Status.Conditions {
 		if condition.Type != apiv1.NodeReady {
 			newNodeConditions = append(newNodeConditions, condition)
 		}
 	}
 	newNode.Status.Conditions = newNodeConditions
-	return newNode
+	return &newNode
 }
