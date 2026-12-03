@@ -255,6 +255,9 @@ func (e *Evaluator) processJob(ctx context.Context, j *job) int {
 				return evaluated
 			}
 			schedErr := snapshot.CheckPredicates(group.exemplarPod, nodeName)
+			// We store the verdict per each pod since the equivalence group building process is not reliable across the loops
+			// and we want to ensure that we are able to regenerate the podgroup results across multiple loops even if exemplarPod is not longer here.
+			// Will be addressed later by storing verdicts per podGroupSignature instead of individual podUIDs.
 			for _, uid := range group.podUIDs {
 				results[verdictKey{podUID: uid, nodeGroupId: ngTemplate.nodeGroupId}] = schedErr
 			}
