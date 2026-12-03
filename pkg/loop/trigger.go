@@ -78,26 +78,26 @@ func (t *LoopTrigger) Wait(lastRun time.Time) {
 	// To improve scale-up throughput, Cluster Autoscaler starts new iteration
 	// immediately if the previous one was productive.
 	if !t.scalingTimesGetter.LastScaleUpTime().Before(lastRun) {
-		t.logTriggerReason("Autoscaler loop triggered immediately after a scale up")
+		t.logTriggerReason("immediately after a scale up")
 		return
 	}
 
 	if !t.scalingTimesGetter.LastScaleDownDeleteTime().Before(lastRun) {
-		t.logTriggerReason("Autoscaler loop triggered immediately after a scale down")
+		t.logTriggerReason("immediately after a scale down")
 		return
 	}
 
 	if t.provisioningRequestWasProcessed(lastRun) {
-		t.logTriggerReason("Autoscaler loop triggered immediately after a provisioning request was processed")
+		t.logTriggerReason("immediately after a provisioning request was processed")
 		return
 	}
 
 	// Unschedulable pod triggers autoscaling immediately.
 	select {
 	case <-time.After(t.scanInterval):
-		klog.Infof("Autoscaler loop triggered by a %v timer", t.scanInterval)
+		klog.InfoS("Autoscaler loop triggered", "reason", "timer", "scanInterval", t.scanInterval)
 	case <-t.podObserver.unschedulablePodChan:
-		klog.Info("Autoscaler loop triggered by unschedulable pod appearing")
+		klog.InfoS("Autoscaler loop triggered", "reason", "unschedulable pod appearing")
 	}
 }
 
@@ -115,7 +115,7 @@ func StartPodObserver(ctx context.Context, kubeClient kube_client.Interface) *Un
 	informer := cache.NewSharedInformer(listWatch, &apiv1.Pod{}, time.Hour)
 	addEventHandlerFunc := func(obj any) {
 		if isRecentUnschedulablePod(obj) {
-			klog.V(5).Infof(" filterPodChanUntilClose emits signal")
+			klog.V(5).InfoS("filterPodChanUntilClose emits signal")
 			select {
 			case podChan <- struct{}{}:
 			default:
@@ -133,13 +133,13 @@ func StartPodObserver(ctx context.Context, kubeClient kube_client.Interface) *Un
 	}
 }
 
-// logTriggerReason logs a message if the next iteration was not triggered by unschedulable pods appearing, else it logs a message that the next iteration was triggered by unschedulable pods appearing
-func (t *LoopTrigger) logTriggerReason(message string) {
+// logTriggerReason logs the given reason if the next iteration was not triggered by unschedulable pods appearing, else it logs that the next iteration was triggered by unschedulable pods appearing.
+func (t *LoopTrigger) logTriggerReason(reason string) {
 	select {
 	case <-t.podObserver.unschedulablePodChan:
-		klog.Info("Autoscaler loop triggered by unschedulable pod appearing")
+		klog.InfoS("Autoscaler loop triggered", "reason", "unschedulable pod appearing")
 	default:
-		klog.Info(message)
+		klog.InfoS("Autoscaler loop triggered", "reason", reason)
 	}
 }
 
@@ -148,7 +148,7 @@ func (t *LoopTrigger) provisioningRequestWasProcessed(lastRun time.Time) bool {
 		return !t.provisioningRequestProcessTimeGetter.LastProvisioningRequestProcessTime().Before(lastRun)
 	}
 
-	klog.V(5).Infof("provisioningRequestProcessTimeGetter is unset")
+	klog.V(5).InfoS("provisioningRequestProcessTimeGetter is unset")
 	return false
 }
 

@@ -18,7 +18,6 @@ package grpcplugin
 
 import (
 	"context"
-	"log"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -51,23 +50,26 @@ func NewFilter(expanderCert string, expanderUrl string) expander.Filter {
 
 func createGRPCClient(expanderCert string, expanderUrl string) protos.ExpanderClient {
 	if expanderCert == "" {
-		log.Fatalf("GRPC Expander Cert not specified, insecure connections not allowed")
+		klog.ErrorS(nil, "GRPC Expander Cert not specified, insecure connections not allowed")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 		return nil
 	}
 	creds, err := credentials.NewClientTLSFromFile(expanderCert, "")
 	if err != nil {
-		log.Fatalf("Failed to create TLS credentials %v", err)
+		klog.ErrorS(err, "Failed to create TLS credentials")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 		return nil
 	}
 	dialOpts := []grpc.DialOption{
 		grpc.WithTransportCredentials(creds),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(gRPCMaxRecvMsgSize)),
 	}
-	klog.V(2).Infof("Dialing: %s with dialopt: %v", expanderUrl, dialOpts)
+	klog.V(2).InfoS("Dialing gRPC expander", "url", expanderUrl, "maxCallRecvMsgSize", gRPCMaxRecvMsgSize)
 	//nolint:staticcheck // SA1019: grpc.NewClient defaults to the "dns" resolver instead of "passthrough" and connects lazily.
 	conn, err := grpc.Dial(expanderUrl, dialOpts...)
 	if err != nil {
-		log.Fatalf("Fail to dial server: %v", err)
+		klog.ErrorS(err, "Fail to dial server")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 		return nil
 	}
 	return protos.NewExpanderClient(conn)
