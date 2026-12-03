@@ -287,10 +287,13 @@ func TestRemovableAt(t *testing.T) {
 
 			as := &fakeActuationStatus{deletionCount: map[string]int{"ng": tc.numOngoingDeletions}}
 
+			options := config.DefaultAutoscalingOptions()
+			options.ScaleDownSimulationTimeout = testScaleDownTimeout
+
 			rsLister, err := kube_util.NewTestReplicaSetLister(nil)
 			assert.NoError(t, err)
 			registry := kube_util.NewListerRegistry(nil, nil, nil, nil, nil, nil, nil, rsLister, nil)
-			autoscalingCtx, err := NewScaleTestAutoscalingContext(config.AutoscalingOptions{ScaleDownSimulationTimeout: 5 * time.Minute}, &fake.Clientset{}, registry, provider, nil, nil, nil)
+			autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, registry, provider, nil, nil, nil)
 			assert.NoError(t, err)
 			expectedThreshold := 5 * time.Minute
 			fakeTimeGetter := &fakeScaleDownTimeGetter{
@@ -480,11 +483,11 @@ func TestRemovableAt_UnremovableReasons(t *testing.T) {
 				provider.AddNode("ng", node)
 			}
 
+			options := config.DefaultAutoscalingOptions()
+			options.ScaleDownSimulationTimeout = testScaleDownTimeout
 			autoscalingCtx := ca_context.AutoscalingContext{
-				CloudProvider: provider,
-				AutoscalingOptions: config.AutoscalingOptions{
-					ScaleDownSimulationTimeout: testScaleDownTimeout,
-				},
+				CloudProvider:      provider,
+				AutoscalingOptions: options,
 			}
 
 			var timeGetter scaleDownTimeGetter
@@ -604,7 +607,14 @@ func TestNodeLoadFromExistingTaints(t *testing.T) {
 			readyNodeLister.SetNodes(tc.allNodes)
 
 			provider := testprovider.NewTestCloudProviderBuilder().Build()
-			ctx := &ca_context.AutoscalingContext{CloudProvider: provider, AutoscalingOptions: config.AutoscalingOptions{NodeDeletionCandidateTTL: tc.nodeDeletionCandidateTTL}}
+
+			options := config.DefaultAutoscalingOptions()
+			options.NodeDeletionCandidateTTL = tc.nodeDeletionCandidateTTL
+			ctx := &ca_context.AutoscalingContext{
+				CloudProvider:      provider,
+				AutoscalingOptions: options,
+			}
+
 			ctx.ListerRegistry = kube_util.NewListerRegistry(allNodeLister, readyNodeLister,
 				nil, nil, nil, nil, nil, nil, nil)
 			assert.NoError(t, nodes.LoadFromExistingTaints(ctx, currentTime))
@@ -835,12 +845,13 @@ func TestRemovableAtPreservesOrder(t *testing.T) {
 				addNode(drainNames[i], []*apiv1.Pod{BuildTestPod(fmt.Sprintf("pod-%02d", i), 1, 1)})
 			}
 
+			options := config.DefaultAutoscalingOptions()
+			options.ScaleDownSimulationTimeout = testScaleDownTimeout
 			autoscalingCtx := ca_context.AutoscalingContext{
-				CloudProvider: provider,
-				AutoscalingOptions: config.AutoscalingOptions{
-					ScaleDownSimulationTimeout: testScaleDownTimeout,
-				},
+				CloudProvider:      provider,
+				AutoscalingOptions: options,
 			}
+
 			n := NewNodes(&fakeScaleDownTimeGetter{unneededTime: 5 * time.Minute, unreadyTime: 5 * time.Minute})
 			n.Update(t.Context(), &autoscalingCtx, candidates, now.Add(-10*time.Minute))
 

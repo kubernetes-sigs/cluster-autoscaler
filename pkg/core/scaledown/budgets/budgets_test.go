@@ -445,12 +445,9 @@ func TestCropNodesToBudgets(t *testing.T) {
 				allNodes = append(allNodes, bucket.Nodes...)
 			}
 
-			options := config.AutoscalingOptions{
-				MaxScaleDownParallelism:     10,
-				MaxDrainParallelism:         5,
-				NodeDeletionBatcherInterval: 0 * time.Second,
-				NodeDeleteDelayAfterTaint:   1 * time.Second,
-			}
+			options := config.DefaultAutoscalingOptions()
+			options.MaxDrainParallelism = 5
+			options.NodeDeleteDelayAfterTaint = 1 * time.Second
 
 			autoscalingCtx, err := test.NewScaleTestAutoscalingContext(options, &fake.Clientset{}, nil, provider, nil, nil, nil)
 			assert.NoError(t, err)
@@ -501,10 +498,10 @@ var transformNodeGroupView = cmp.Transformer("transformNodeGroupView", func(b No
 })
 
 func sizedNodeGroup(id string, size int, atomic bool) cloudprovider.NodeGroup {
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.ZeroOrMaxNodeScaling = atomic
 	ng := testprovider.NewTestNodeGroup(id, 10000, 0, size, true, false, "n1-standard-2", nil, nil)
-	ng.SetOptions(&config.NodeGroupAutoscalingOptions{
-		ZeroOrMaxNodeScaling: atomic,
-	})
+	ng.SetOptions(&ngOpts)
 	return ng
 }
 
