@@ -80,11 +80,12 @@ func TestFilterOutExpendable(t *testing.T) {
 			err := snapshot.SetClusterState(context.Background(), tc.nodes, nil, nil, nil)
 			assert.NoError(t, err)
 
+			opts := config.DefaultAutoscalingOptions()
+			opts.ExpendablePodsPriorityCutoff = tc.priorityCutoff
+
 			pods, err := processor.Process(context.Background(), &ca_context.AutoscalingContext{
-				ClusterSnapshot: snapshot,
-				AutoscalingOptions: config.AutoscalingOptions{
-					ExpendablePodsPriorityCutoff: tc.priorityCutoff,
-				},
+				ClusterSnapshot:    snapshot,
+				AutoscalingOptions: opts,
 				AutoscalingKubeClients: ca_context.AutoscalingKubeClients{
 					ListerRegistry: newMockListerRegistry(tc.nodes),
 				},
