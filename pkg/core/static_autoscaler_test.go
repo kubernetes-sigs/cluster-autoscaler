@@ -4454,15 +4454,15 @@ func TestStaticAutoscalerNoDeadlockBetweenCSRAndScaleStateNotifier(t *testing.T)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	locked := make(chan struct{})
-	scaleDownDone := make(chan struct{})
+	scaleUpDone := make(chan struct{})
 	go func() {
-		defer close(scaleDownDone)
+		defer close(scaleUpDone)
 		probe.mu.Lock()
 		defer probe.mu.Unlock()
 		close(locked)
 		select {
 		case <-probe.inFailedScaleUp:
-			processors.ScaleStateNotifier.RegisterScaleDown(ng1, n1.Name, now, now.Add(time.Minute))
+			processors.ScaleStateNotifier.RegisterScaleUp(ctx, ng1, 0, now)
 		case <-ctx.Done():
 		}
 	}()
@@ -4475,7 +4475,7 @@ func TestStaticAutoscalerNoDeadlockBetweenCSRAndScaleStateNotifier(t *testing.T)
 	select {
 	case err := <-runOnceDone:
 		cancel()
-		<-scaleDownDone
+		<-scaleUpDone
 		assert.NoError(t, err)
 		assert.True(t, csr.BackoffStatusForNodeGroup(context.Background(), ng1, now).IsBackedOff)
 	case <-time.After(10 * time.Second):
