@@ -65,20 +65,21 @@ type replicasInfo struct {
 
 // Planner is responsible for deciding which nodes should be deleted during scale down.
 type Planner struct {
-	autoscalingCtx        *ca_context.AutoscalingContext
-	unremovableNodes      *unremovable.Nodes
-	unneededNodes         *unneeded.Nodes
-	rs                    removalSimulator
-	actuationInjector     *scheduling.HintingSimulator
-	latestUpdate          time.Time
-	minUpdateInterval     time.Duration
-	eligibilityChecker    eligibilityChecker
-	nodeUtilizationMap    map[string]utilization.Info
-	cc                    controllerReplicasCalculator
-	quotasTrackerFactory  *resourcequotas.TrackerFactory
-	scaleDownSetProcessor nodes.ScaleDownSetProcessor
-	scaleDownContext      *nodes.ScaleDownContext
-	maxNodeSkipEvalTime   *nodeevaltracker.MaxNodeSkipEvalTime
+	autoscalingCtx         *ca_context.AutoscalingContext
+	unremovableNodes       *unremovable.Nodes
+	unneededNodes          *unneeded.Nodes
+	rs                     removalSimulator
+	actuationInjector      *scheduling.HintingSimulator
+	latestUpdate           time.Time
+	minUpdateInterval      time.Duration
+	eligibilityChecker     eligibilityChecker
+	nodeUtilizationMap     map[string]utilization.Info
+	cc                     controllerReplicasCalculator
+	quotasTrackerFactory   *resourcequotas.TrackerFactory
+	scaleDownSetProcessor  nodes.ScaleDownSetProcessor
+	scaleDownContext       *nodes.ScaleDownContext
+	maxNodeSkipEvalTime    *nodeevaltracker.MaxNodeSkipEvalTime
+	podDestinationsScratch map[string]bool
 }
 
 // New creates a new Planner object.
@@ -130,16 +131,43 @@ func (p *Planner) UpdateClusterState(ctx context.Context, podDestinations, scale
 	p.scaleDownContext.ActuationStatus = as
 	// Avoid persisting changes done by the simulation.
 	p.autoscalingCtx.ClusterSnapshot.Fork()
-	defer p.autoscalingCtx.ClusterSnapshot.Revert()
+	defer func() {
+		p.autoscalingCtx.ClusterSnapshot.Revert()
+		if rs, ok := p.rs.(interface{ ResetScratch() }); ok {
+			rs.ResetScratch()
+		}
+		if trimmer, ok := p.autoscalingCtx.ClusterSnapshot.(interface{ TrimPoolsForReuse() }); ok {
+			trimmer.TrimPoolsForReuse()
+		} else if trimmer, ok := p.autoscalingCtx.ClusterSnapshot.(interface{ TrimPools() }); ok {
+			trimmer.TrimPools()
+		}
+	}()
 	err := p.injectRecentlyEvictedPods()
 	if err != nil {
 		logger.Info("Not all recently evicted pods could be injected", "err", err)
 
 	}
-	deletions := asMap(merged(as.DeletionsInProgress()))
-	podDestinations = filterOutOngoingDeletions(podDestinations, deletions)
-	scaleDownCandidates = filterOutOngoingDeletions(scaleDownCandidates, deletions)
-	p.categorizeNodes(ctx, asMap(nodeNames(podDestinations)), scaleDownCandidates)
+	emptyDel, drainDel := as.DeletionsInProgress()
+	if len(emptyDel) > 0 || len(drainDel) > 0 {
+		deletions := make(map[string]bool, len(emptyDel)+len(drainDel))
+		for _, s := range emptyDel {
+			deletions[s] = true
+		}
+		for _, s := range drainDel {
+			deletions[s] = true
+		}
+		podDestinations = filterOutOngoingDeletions(podDestinations, deletions)
+		scaleDownCandidates = filterOutOngoingDeletions(scaleDownCandidates, deletions)
+	}
+	if p.podDestinationsScratch == nil {
+		p.podDestinationsScratch = make(map[string]bool, len(podDestinations))
+	} else {
+		clear(p.podDestinationsScratch)
+	}
+	for _, node := range podDestinations {
+		p.podDestinationsScratch[node.Name] = true
+	}
+	p.categorizeNodes(ctx, p.podDestinationsScratch, scaleDownCandidates)
 	p.rs.DropOldHints()
 	p.actuationInjector.DropOldHints()
 	return nil
@@ -154,8 +182,11 @@ func (p *Planner) CleanUpUnneededNodes(ctx context.Context) {
 // NodesToDelete returns all Nodes that could be removed right now, according
 // to the Planner.
 func (p *Planner) NodesToDelete(ctx context.Context, _ time.Time) (empty, needDrain []*apiv1.Node) {
-	logger := klog.FromContext(ctx)
 	empty, needDrain = []*apiv1.Node{}, []*apiv1.Node{}
+	if p.unneededNodes.Len() == 0 {
+		return empty, needDrain
+	}
+	logger := klog.FromContext(ctx)
 
 	nodes, err := allNodes(p.autoscalingCtx.ClusterSnapshot)
 	if err != nil {
@@ -206,7 +237,7 @@ func (p *Planner) addUnremovableNodes(unremovableNodes []simulator.UnremovableNo
 }
 
 func allNodes(s clustersnapshot.ClusterSnapshot) ([]*apiv1.Node, error) {
-	nodeInfos, err := s.ListNodeInfos()
+	nodeInfos, err := s.NodeInfos().List()
 	if err != nil {
 		// This should never happen, List() returns err only because scheduler interface requires it.
 		return nil, err
@@ -243,7 +274,14 @@ func (p *Planner) NodeUtilizationMap() map[string]utilization.Info {
 // For pods that are controlled by controller known by CA, it will check whether
 // they have been recreated and will inject only not yet recreated pods.
 func (p *Planner) injectRecentlyEvictedPods() error {
-	recentlyEvictedRecreatablePods := pod_util.FilterRecreatablePods(p.scaleDownContext.ActuationStatus.RecentEvictions())
+	recentEvictions := p.scaleDownContext.ActuationStatus.RecentEvictions()
+	if len(recentEvictions) == 0 {
+		return nil
+	}
+	recentlyEvictedRecreatablePods := pod_util.FilterRecreatablePods(recentEvictions)
+	if len(recentlyEvictedRecreatablePods) == 0 {
+		return nil
+	}
 	return p.injectPods(filterOutRecreatedPods(recentlyEvictedRecreatablePods, p.cc))
 }
 
@@ -274,6 +312,9 @@ func filterOutRecreatedPods(pods []*apiv1.Pod, cc controllerReplicasCalculator) 
 }
 
 func (p *Planner) injectPods(pods []*apiv1.Pod) error {
+	if len(pods) == 0 {
+		return nil
+	}
 	pods = pod_util.ClearPodNodeNames(pods)
 	// Note: We're using ScheduleAnywhere, but the pods won't schedule back
 	// on the drained nodes due to taints.
@@ -294,7 +335,6 @@ func (p *Planner) categorizeNodes(ctx context.Context, podDestinations map[strin
 	logger := klog.FromContext(ctx)
 	unremovableTimeout := p.latestUpdate.Add(p.autoscalingCtx.UnremovableNodeRecheckTimeout)
 	unremovableCount := 0
-	var removableList []simulator.NodeToBeRemoved
 	atomicScaleDownNodesCount := 0
 	p.unremovableNodes.Update(ctx, p.autoscalingCtx.ClusterSnapshot, p.latestUpdate)
 	currentlyUnneededNodeNames, utilizationMap, ineligible := p.eligibilityChecker.FilterOutUnremovable(ctx, p.autoscalingCtx, scaleDownCandidates, p.latestUpdate, p.unremovableNodes)
@@ -303,7 +343,18 @@ func (p *Planner) categorizeNodes(ctx context.Context, podDestinations map[strin
 	}
 	p.nodeUtilizationMap = utilizationMap
 	timer := time.NewTimer(p.autoscalingCtx.ScaleDownSimulationTimeout)
+	defer timer.Stop()
 	var skippedNodes []string
+	unneededLimit := p.unneededNodesLimit()
+	capHint := len(currentlyUnneededNodeNames)
+	if unneededLimit > 0 && unneededLimit < capHint {
+		capHint = unneededLimit
+	}
+	var removableList []simulator.NodeToBeRemoved
+	if capHint > 0 {
+		removableList = make([]simulator.NodeToBeRemoved, 0, capHint)
+	}
+	var zeroOrMaxByNG map[string]bool
 
 	for i, node := range currentlyUnneededNodeNames {
 		if timedOut(timer) {
@@ -311,7 +362,7 @@ func (p *Planner) categorizeNodes(ctx context.Context, podDestinations map[strin
 			logger.Info("Some nodes skipped in scale down simulation due to timeout", "skippedNodesCount", len(currentlyUnneededNodeNames)-i, "nodesCount", len(currentlyUnneededNodeNames))
 			break
 		}
-		if len(removableList)-atomicScaleDownNodesCount >= p.unneededNodesLimit() {
+		if len(removableList)-atomicScaleDownNodesCount >= unneededLimit {
 			skippedNodes = currentlyUnneededNodeNames[i:]
 			logger.V(4).Info("Some nodes skipped in scale down simulation: unneeded nodes count already exceeded limit so no point in looking for more.", "skippedNodesCount", len(currentlyUnneededNodeNames)-i, "nodesCount", len(currentlyUnneededNodeNames), "unneededNodesCount", len(removableList), "atomicScaleDownNodesCount", atomicScaleDownNodesCount)
 			break
@@ -326,7 +377,7 @@ func (p *Planner) categorizeNodes(ctx context.Context, podDestinations map[strin
 			delete(podDestinations, removable.Node.Name)
 			p.autoscalingCtx.RemainingPdbTracker.RemovePods(removable.PodsToReschedule)
 			removableList = append(removableList, *removable)
-			if p.atomicScaleDownNode(ctx, removable) {
+			if p.atomicScaleDownNodeCached(ctx, removable, &zeroOrMaxByNG) {
 				atomicScaleDownNodesCount++
 				logger.V(2).Info("Considering node for atomic scale down", "node", klog.KObj(removable.Node), "atomicScaleDownNodesCount", atomicScaleDownNodesCount)
 			}
@@ -343,27 +394,41 @@ func (p *Planner) categorizeNodes(ctx context.Context, podDestinations map[strin
 	}
 }
 
-// atomicScaleDownNode checks if the removable node would be considered for atomic scale down.
-func (p *Planner) atomicScaleDownNode(ctx context.Context, node *simulator.NodeToBeRemoved) bool {
-	logger := klog.FromContext(ctx)
+// atomicScaleDownNodeCached checks if the removable node would be considered for atomic scale down,
+// caching successful per-NodeGroup GetOptions results for the duration of categorizeNodes.
+func (p *Planner) atomicScaleDownNodeCached(ctx context.Context, node *simulator.NodeToBeRemoved, cache *map[string]bool) bool {
 	nodeGroup, err := p.autoscalingCtx.CloudProvider.NodeGroupForNode(ctx, node.Node)
 	if err != nil {
-		logger.Error(err, "Failed to get node info", "node", klog.KObj(node.Node))
+		klog.FromContext(ctx).Error(err, "Failed to get node info", "node", klog.KObj(node.Node))
 		return false
 	}
 	if nodeGroup == nil {
-		logger.Error(nil, "Node group not found for node", "node", klog.KObj(node.Node))
+		klog.FromContext(ctx).Error(nil, "Node group not found for node", "node", klog.KObj(node.Node))
 		return false
+	}
+	ngID := nodeGroup.Id()
+	if *cache != nil {
+		if val, ok := (*cache)[ngID]; ok {
+			return val
+		}
 	}
 	autoscalingOptions, err := nodeGroup.GetOptions(ctx, p.autoscalingCtx.NodeGroupDefaults)
 	if err != nil && err != cloudprovider.ErrNotImplemented {
-		logger.Error(err, "Failed to get autoscaling options for node group", "nodeGroupId", nodeGroup.Id())
+		klog.FromContext(ctx).Error(err, "Failed to get autoscaling options for node group", "nodeGroupId", ngID)
 		return false
 	}
-	if autoscalingOptions != nil && autoscalingOptions.ZeroOrMaxNodeScaling {
-		return true
+	val := autoscalingOptions != nil && autoscalingOptions.ZeroOrMaxNodeScaling
+	if *cache == nil {
+		*cache = make(map[string]bool, 8)
 	}
-	return false
+	(*cache)[ngID] = val
+	return val
+}
+
+// atomicScaleDownNode checks if the removable node would be considered for atomic scale down.
+func (p *Planner) atomicScaleDownNode(ctx context.Context, node *simulator.NodeToBeRemoved) bool {
+	var cache map[string]bool
+	return p.atomicScaleDownNodeCached(ctx, node, &cache)
 }
 
 // unneededNodesLimit returns the number of nodes after which calculating more
@@ -394,7 +459,7 @@ func (p *Planner) atomicScaleDownNode(ctx context.Context, node *simulator.NodeT
 func (p *Planner) unneededNodesLimit() int {
 	n := p.autoscalingCtx.MaxScaleDownParallelism
 	extraBuffer := n
-	limit := len(p.unneededNodes.AsList()) + n + extraBuffer
+	limit := p.unneededNodes.Len() + n + extraBuffer
 	// TODO(x13n): Use moving average instead of min.
 	loopInterval := int64(p.minUpdateInterval)
 	u := int64(p.autoscalingCtx.NodeGroupDefaults.ScaleDownUnneededTime)
@@ -428,10 +493,6 @@ func getKnownOwnerRef(ownerRefs []metav1.OwnerReference) *metav1.OwnerReference 
 	return nil
 }
 
-func merged(a, b []string) []string {
-	return append(append(make([]string, 0, len(a)+len(b)), a...), b...)
-}
-
 func asMap(strs []string) map[string]bool {
 	m := make(map[string]bool, len(strs))
 	for _, s := range strs {
@@ -460,8 +521,11 @@ func filterOutOngoingDeletions(ns []*apiv1.Node, deleted map[string]bool) []*api
 }
 
 func sortByRisk(nodes []simulator.NodeToBeRemoved) []simulator.NodeToBeRemoved {
+	if len(nodes) <= 1 {
+		return nodes
+	}
 	riskyNodes := []simulator.NodeToBeRemoved{}
-	okNodes := []simulator.NodeToBeRemoved{}
+	okNodes := make([]simulator.NodeToBeRemoved, 0, len(nodes))
 	for _, nodeToRemove := range nodes {
 		if nodeToRemove.IsRisky {
 			riskyNodes = append(riskyNodes, nodeToRemove)

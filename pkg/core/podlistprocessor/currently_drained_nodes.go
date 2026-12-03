@@ -36,7 +36,14 @@ func NewCurrentlyDrainedNodesPodListProcessor() *currentlyDrainedNodesPodListPro
 
 // Process adds recreatable pods from currently drained nodes
 func (p *currentlyDrainedNodesPodListProcessor) Process(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, unschedulablePods []*apiv1.Pod) ([]*apiv1.Pod, error) {
-	recreatablePods := pod_util.FilterRecreatablePods(currentlyDrainedPods(ctx, autoscalingCtx))
+	drainedPods := currentlyDrainedPods(ctx, autoscalingCtx)
+	if len(drainedPods) == 0 {
+		return unschedulablePods, nil
+	}
+	recreatablePods := pod_util.FilterRecreatablePods(drainedPods)
+	if len(recreatablePods) == 0 {
+		return unschedulablePods, nil
+	}
 	return append(unschedulablePods, pod_util.ClearPodNodeNames(recreatablePods)...), nil
 }
 
@@ -44,22 +51,26 @@ func (p *currentlyDrainedNodesPodListProcessor) CleanUp() {
 }
 
 func currentlyDrainedPods(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext) []*apiv1.Pod {
+	_, nodeNames := autoscalingCtx.ScaleDownActuator.CheckStatus().DeletionsInProgress()
+	if len(nodeNames) == 0 {
+		return nil
+	}
 	logger := klog.FromContext(ctx)
 	var pods []*apiv1.Pod
-	_, nodeNames := autoscalingCtx.ScaleDownActuator.CheckStatus().DeletionsInProgress()
 	for _, nodeName := range nodeNames {
 		nodeInfo, err := autoscalingCtx.ClusterSnapshot.GetNodeInfo(nodeName)
 		if err != nil {
-			logger.Info("Couldn't get node info, assuming the node got deleted already", "node", klog.KObj(nodeInfo.Node()), "err", err)
+			logger.Info("Couldn't get node info, assuming the node got deleted already", "node", nodeName, "err", err)
 			continue
 		}
-		for _, podInfo := range nodeInfo.Pods() {
+		for _, rawPodInfo := range nodeInfo.GetPods() {
+			pod := rawPodInfo.GetPod()
 			// Filter out pods that has deletion timestamp set
-			if podInfo.DeletionTimestamp != nil {
-				logger.Info("Pod has deletion timestamp set, skipping injection to unschedulable pods list", "pod", klog.KObj(podInfo.Pod))
+			if pod.DeletionTimestamp != nil {
+				logger.Info("Pod has deletion timestamp set, skipping injection to unschedulable pods list", "pod", klog.KObj(pod))
 				continue
 			}
-			pods = append(pods, podInfo.Pod)
+			pods = append(pods, pod)
 		}
 	}
 	return pods

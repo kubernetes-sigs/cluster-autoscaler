@@ -25,7 +25,6 @@ import (
 	klog "k8s.io/klog/v2"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
-	"sigs.k8s.io/cluster-autoscaler/pkg/utils/scheduler"
 )
 
 // BasicIgnoredLabels define a set of basic labels that should be ignored when comparing the similarity
@@ -45,46 +44,51 @@ var BasicIgnoredLabels = map[string]bool{
 // similar enough to be considered a part of a single NodeGroupSet.
 type NodeInfoComparator func(n1, n2 *framework.NodeInfo) bool
 
-func resourceMapsWithinTolerance(resources map[apiv1.ResourceName][]resource.Quantity,
-	maxDifferenceRatio float64) bool {
-	for _, qtyList := range resources {
-		if !resourceListWithinTolerance(qtyList, maxDifferenceRatio) {
-			return false
-		}
-	}
-	return true
-}
-
-func resourceListWithinTolerance(qtyList []resource.Quantity, maxDifferenceRatio float64) bool {
-	if len(qtyList) != 2 {
-		return false
-	}
-	larger := math.Max(float64(qtyList[0].MilliValue()), float64(qtyList[1].MilliValue()))
-	smaller := math.Min(float64(qtyList[0].MilliValue()), float64(qtyList[1].MilliValue()))
+func quantitiesWithinTolerance(q1, q2 resource.Quantity, maxDifferenceRatio float64) bool {
+	m1 := float64(q1.MilliValue())
+	m2 := float64(q2.MilliValue())
+	larger := math.Max(m1, m2)
+	smaller := math.Min(m1, m2)
 	return larger-smaller <= larger*maxDifferenceRatio
 }
 
-func compareLabels(nodes []*framework.NodeInfo, ignoredLabels map[string]bool) bool {
-	labels := make(map[string][]string)
-	for _, node := range nodes {
-		for label, value := range node.Node().Labels {
-			ignore, _ := ignoredLabels[label]
-			if !ignore {
-				labels[label] = append(labels[label], value)
-			}
-		}
+func freeQuantityWithinTolerance(alloc1, alloc2 apiv1.ResourceList, res apiv1.ResourceName, req1, req2 int64, isMilli bool, maxDifferenceRatio float64) bool {
+	f1 := alloc1[res].DeepCopy()
+	f2 := alloc2[res].DeepCopy()
+	if isMilli {
+		f1.Sub(*resource.NewMilliQuantity(req1, resource.DecimalSI))
+		f2.Sub(*resource.NewMilliQuantity(req2, resource.DecimalSI))
+	} else {
+		f1.Sub(*resource.NewQuantity(req1, resource.BinarySI))
+		f2.Sub(*resource.NewQuantity(req2, resource.BinarySI))
 	}
-	for _, labelValues := range labels {
-		if len(labelValues) != 2 || labelValues[0] != labelValues[1] {
+	return quantitiesWithinTolerance(f1, f2, maxDifferenceRatio)
+}
+
+func compareLabelsPair(l1, l2 map[string]string, ignoredLabels map[string]bool) bool {
+	count1 := 0
+	for k, v1 := range l1 {
+		if ignoredLabels[k] {
+			continue
+		}
+		v2, ok := l2[k]
+		if !ok || v1 != v2 {
 			return false
 		}
+		count1++
 	}
-	return true
+	count2 := 0
+	for k := range l2 {
+		if !ignoredLabels[k] {
+			count2++
+		}
+	}
+	return count1 == count2
 }
 
 // CreateGenericNodeInfoComparator returns a generic comparator that checks for node group similarity
 func CreateGenericNodeInfoComparator(extraIgnoredLabels []string, ratioOpts config.NodeGroupDifferenceRatios) NodeInfoComparator {
-	genericIgnoredLabels := make(map[string]bool)
+	genericIgnoredLabels := make(map[string]bool, len(BasicIgnoredLabels)+len(extraIgnoredLabels))
 	for k, v := range BasicIgnoredLabels {
 		genericIgnoredLabels[k] = v
 	}
@@ -104,58 +108,96 @@ func CreateGenericNodeInfoComparator(extraIgnoredLabels []string, ratioOpts conf
 // is the same (except for a set of labels passed in to be ignored like hostname or zone).
 func IsCloudProviderNodeInfoSimilar(
 	n1, n2 *framework.NodeInfo, ignoredLabels map[string]bool, ratioOpts config.NodeGroupDifferenceRatios) bool {
-	capacity := make(map[apiv1.ResourceName][]resource.Quantity)
-	allocatable := make(map[apiv1.ResourceName][]resource.Quantity)
-	free := make(map[apiv1.ResourceName][]resource.Quantity)
-	nodes := []*framework.NodeInfo{n1, n2}
-	for _, node := range nodes {
-		for res, quantity := range node.Node().Status.Capacity {
-			capacity[res] = append(capacity[res], quantity)
+	node1 := n1.Node()
+	node2 := n2.Node()
+	cap1 := node1.Status.Capacity
+	cap2 := node2.Status.Capacity
+
+	if len(cap1) != len(cap2) {
+		if klog.V(5).Enabled() {
+			for kind := range cap1 {
+				if _, ok := cap2[kind]; !ok {
+					dissimilarNodesLog(node1.Name, node2.Name, fmt.Sprintf("missing capacity %q", kind))
+					return false
+				}
+			}
+			for kind := range cap2 {
+				if _, ok := cap1[kind]; !ok {
+					dissimilarNodesLog(node1.Name, node2.Name, fmt.Sprintf("missing capacity %q", kind))
+					return false
+				}
+			}
 		}
-		for res, quantity := range node.Node().Status.Allocatable {
-			allocatable[res] = append(allocatable[res], quantity)
-		}
-		for res, quantity := range scheduler.ResourceToResourceList(node.GetRequested()) {
-			freeRes := node.Node().Status.Allocatable[res].DeepCopy()
-			freeRes.Sub(quantity)
-			free[res] = append(free[res], freeRes)
-		}
+		return false
 	}
 
-	for kind, qtyList := range capacity {
-		if len(qtyList) != 2 {
-			dissimilarNodesLog(n1.Node().Name, n2.Node().Name, fmt.Sprintf("missing capacity %q", kind))
+	for kind, q1 := range cap1 {
+		q2, ok := cap2[kind]
+		if !ok {
+			if klog.V(5).Enabled() {
+				dissimilarNodesLog(node1.Name, node2.Name, fmt.Sprintf("missing capacity %q", kind))
+			}
 			return false
 		}
 		switch kind {
 		case apiv1.ResourceMemory:
-			if !resourceListWithinTolerance(qtyList, ratioOpts.MaxCapacityMemoryDifferenceRatio) {
-				dissimilarNodesLog(n1.Node().Name, n2.Node().Name, "memory not within tolerance")
+			if !quantitiesWithinTolerance(q1, q2, ratioOpts.MaxCapacityMemoryDifferenceRatio) {
+				dissimilarNodesLog(node1.Name, node2.Name, "memory not within tolerance")
 				return false
 			}
 		default:
 			// For other capacity types we require exact match.
 			// If this is ever changed, enforcing MaxCoresTotal limits
 			// as it is now may no longer work.
-			if qtyList[0].Cmp(qtyList[1]) != 0 {
-				dissimilarNodesLog(n1.Node().Name, n2.Node().Name, fmt.Sprintf("capacity resource %q does not match", kind))
+			if q1.Cmp(q2) != 0 {
+				if klog.V(5).Enabled() {
+					dissimilarNodesLog(node1.Name, node2.Name, fmt.Sprintf("capacity resource %q does not match", kind))
+				}
 				return false
 			}
 		}
 	}
 
-	// For allocatable and free we allow resource quantities to be within a few % of each other
-	if !resourceMapsWithinTolerance(allocatable, ratioOpts.MaxAllocatableDifferenceRatio) {
-		dissimilarNodesLog(n1.Node().Name, n2.Node().Name, "allocatable resources not within tolerance")
+	// For allocatable and free we allow resource quantities to be within a few % of each other.
+	alloc1 := node1.Status.Allocatable
+	alloc2 := node2.Status.Allocatable
+	if len(alloc1) != len(alloc2) {
+		dissimilarNodesLog(node1.Name, node2.Name, "allocatable resources not within tolerance")
 		return false
 	}
-	if !resourceMapsWithinTolerance(free, ratioOpts.MaxFreeDifferenceRatio) {
-		dissimilarNodesLog(n1.Node().Name, n2.Node().Name, "free resources not within tolerance")
-		return false
+	for res, q1 := range alloc1 {
+		q2, ok := alloc2[res]
+		if !ok || !quantitiesWithinTolerance(q1, q2, ratioOpts.MaxAllocatableDifferenceRatio) {
+			dissimilarNodesLog(node1.Name, node2.Name, "allocatable resources not within tolerance")
+			return false
+		}
 	}
 
-	if !compareLabels(nodes, ignoredLabels) {
-		dissimilarNodesLog(n1.Node().Name, n2.Node().Name, "labels do not match")
+	req1 := n1.GetRequested()
+	req2 := n2.GetRequested()
+	if !freeQuantityWithinTolerance(alloc1, alloc2, apiv1.ResourceCPU, req1.GetMilliCPU(), req2.GetMilliCPU(), true, ratioOpts.MaxFreeDifferenceRatio) ||
+		!freeQuantityWithinTolerance(alloc1, alloc2, apiv1.ResourceMemory, req1.GetMemory(), req2.GetMemory(), false, ratioOpts.MaxFreeDifferenceRatio) ||
+		!freeQuantityWithinTolerance(alloc1, alloc2, apiv1.ResourcePods, int64(req1.GetAllowedPodNumber()), int64(req2.GetAllowedPodNumber()), false, ratioOpts.MaxFreeDifferenceRatio) ||
+		!freeQuantityWithinTolerance(alloc1, alloc2, apiv1.ResourceEphemeralStorage, req1.GetEphemeralStorage(), req2.GetEphemeralStorage(), false, ratioOpts.MaxFreeDifferenceRatio) {
+		dissimilarNodesLog(node1.Name, node2.Name, "free resources not within tolerance")
+		return false
+	}
+	scalars1 := req1.GetScalarResources()
+	scalars2 := req2.GetScalarResources()
+	if len(scalars1) != len(scalars2) {
+		dissimilarNodesLog(node1.Name, node2.Name, "free resources not within tolerance")
+		return false
+	}
+	for res, v1 := range scalars1 {
+		v2, ok := scalars2[res]
+		if !ok || !freeQuantityWithinTolerance(alloc1, alloc2, res, v1, v2, false, ratioOpts.MaxFreeDifferenceRatio) {
+			dissimilarNodesLog(node1.Name, node2.Name, "free resources not within tolerance")
+			return false
+		}
+	}
+
+	if !compareLabelsPair(node1.Labels, node2.Labels, ignoredLabels) {
+		dissimilarNodesLog(node1.Name, node2.Name, "labels do not match")
 		return false
 	}
 
@@ -163,5 +205,7 @@ func IsCloudProviderNodeInfoSimilar(
 }
 
 func dissimilarNodesLog(node1, node2, message string) {
-	klog.V(5).Infof("nodes %q and %q are not similar, %s", node1, node2, message)
+	if klog.V(5).Enabled() {
+		klog.V(5).Infof("nodes %q and %q are not similar, %s", node1, node2, message)
+	}
 }

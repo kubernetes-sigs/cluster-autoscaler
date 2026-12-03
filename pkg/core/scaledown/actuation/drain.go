@@ -20,12 +20,14 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	apiv1 "k8s.io/api/core/v1"
 	policyv1beta1 "k8s.io/api/policy/v1beta1"
 	kube_errors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/klog/v2"
 	kubelet_config "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"sigs.k8s.io/cluster-autoscaler/pkg/metrics"
@@ -106,21 +108,61 @@ func (e Evictor) EvictDaemonSetPods(ctx context.Context, autoscalingCtx *ca_cont
 	return e.drainNodeWithPodsBasedOnPodPriority(ctx, autoscalingCtx, node, nil, dsPods, false) // force option applies only to full eviction pods
 }
 
+type podClientCache struct {
+	coreV1     corev1client.CoreV1Interface
+	lastNS     string
+	lastClient corev1client.PodInterface
+	byNS       map[string]corev1client.PodInterface
+}
+
+func (c *podClientCache) forNamespace(ns string) corev1client.PodInterface {
+	if c.lastClient != nil && c.lastNS == ns {
+		return c.lastClient
+	}
+	if c.byNS != nil {
+		if client, ok := c.byNS[ns]; ok {
+			c.lastNS = ns
+			c.lastClient = client
+			return client
+		}
+	}
+	client := c.coreV1.Pods(ns)
+	if c.lastClient != nil {
+		if c.byNS == nil {
+			c.byNS = make(map[string]corev1client.PodInterface, 4)
+			c.byNS[c.lastNS] = c.lastClient
+		}
+		c.byNS[ns] = client
+	}
+	c.lastNS = ns
+	c.lastClient = client
+	return client
+}
+
+func populateUnattemptedEvictions(evictionResults map[string]status.PodEvictionResult, remainingGroups []podEvictionGroup) {
+	for _, group := range remainingGroups {
+		for _, pod := range group.FullEvictionPods {
+			if _, exists := evictionResults[pod.Name]; !exists {
+				evictionResults[pod.Name] = status.PodEvictionResult{
+					Pod:      pod,
+					TimedOut: false,
+					Err:      errors.NewAutoscalerErrorf(errors.UnexpectedScaleDownStateError, "Eviction did not attempted for the pod %s because some of the previous evictions failed", pod.Name),
+				}
+			}
+		}
+	}
+}
+
 // drainNodeWithPodsBasedOnPodPriority performs drain logic on the node based on pod priorities.
 // Removes all pods, giving each pod group up to ShutdownGracePeriodSeconds to finish. The list of pods to evict has to be provided.
 func (e Evictor) drainNodeWithPodsBasedOnPodPriority(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, node *apiv1.Node, fullEvictionPods, bestEffortEvictionPods []*apiv1.Pod, force bool) (map[string]status.PodEvictionResult, error) {
 	logger := klog.FromContext(ctx)
-	evictionResults := make(map[string]status.PodEvictionResult)
+	evictionResults := make(map[string]status.PodEvictionResult, len(fullEvictionPods))
+	podClients := &podClientCache{coreV1: autoscalingCtx.ClientSet.CoreV1()}
 
 	groups := groupByPriority(e.shutdownGracePeriodByPodPriority, fullEvictionPods, bestEffortEvictionPods)
-	for _, group := range groups {
-		for _, pod := range group.FullEvictionPods {
-			evictionResults[pod.Name] = status.PodEvictionResult{Pod: pod, TimedOut: false,
-				Err: errors.NewAutoscalerErrorf(errors.UnexpectedScaleDownStateError, "Eviction did not attempted for the pod %s because some of the previous evictions failed", pod.Name)}
-		}
-	}
 
-	for _, group := range groups {
+	for i, group := range groups {
 		// If there are no pods in a particular range,
 		// then do not wait for pods in that priority range.
 		if len(group.FullEvictionPods) == 0 && len(group.BestEffortEvictionPods) == 0 {
@@ -128,31 +170,40 @@ func (e Evictor) drainNodeWithPodsBasedOnPodPriority(ctx context.Context, autosc
 		}
 
 		var err error
-		evictionResults, err = e.initiateEviction(ctx, autoscalingCtx, node, group.FullEvictionPods, group.BestEffortEvictionPods, evictionResults, group.ShutdownGracePeriodSeconds, force)
+		evictionResults, err = e.initiateEviction(ctx, autoscalingCtx, podClients, node, group.FullEvictionPods, group.BestEffortEvictionPods, evictionResults, group.ShutdownGracePeriodSeconds, force)
 		if err != nil {
+			populateUnattemptedEvictions(evictionResults, groups[i+1:])
 			return evictionResults, err
 		}
 
 		// Evictions created successfully, wait ShutdownGracePeriodSeconds + podEvictionHeadroom to see if fullEviction pods really disappeared.
-		evictionResults, err = e.waitPodsToDisappear(ctx, autoscalingCtx, node, group.FullEvictionPods, evictionResults, group.ShutdownGracePeriodSeconds)
+		evictionResults, err = e.waitPodsToDisappear(ctx, podClients, node, group.FullEvictionPods, evictionResults, group.ShutdownGracePeriodSeconds)
 		if err != nil {
+			populateUnattemptedEvictions(evictionResults, groups[i+1:])
 			return evictionResults, err
 		}
 	}
-	logger.V(1).Info("All pods removed node", "node", klog.KObj(node))
+	if logger.V(1).Enabled() {
+		logger.V(1).Info("All pods removed node", "node", klog.KObj(node))
+	}
 	return evictionResults, nil
 }
 
-func (e Evictor) waitPodsToDisappear(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, node *apiv1.Node, pods []*apiv1.Pod, evictionResults map[string]status.PodEvictionResult,
+func (e Evictor) waitPodsToDisappear(ctx context.Context, podClients *podClientCache, node *apiv1.Node, pods []*apiv1.Pod, evictionResults map[string]status.PodEvictionResult,
 	maxTermination int64) (map[string]status.PodEvictionResult, error) {
+	if len(pods) == 0 {
+		return evictionResults, nil
+	}
 	logger := klog.FromContext(ctx)
 	var allGone bool
 	for start := time.Now(); time.Since(start) < time.Duration(maxTermination)*time.Second+e.PodEvictionHeadroom; time.Sleep(5 * time.Second) {
 		allGone = true
 		for _, pod := range pods {
-			podReturned, err := autoscalingCtx.ClientSet.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+			podReturned, err := podClients.forNamespace(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 			if err == nil && (podReturned == nil || podReturned.Spec.NodeName == node.Name) {
-				logger.V(1).Info("Not deleted yet", "pod", klog.KObj(pod))
+				if logger.V(1).Enabled() {
+					logger.V(1).Info("Not deleted yet", "pod", klog.KObj(pod))
+				}
 				allGone = false
 				break
 			}
@@ -168,7 +219,7 @@ func (e Evictor) waitPodsToDisappear(ctx context.Context, autoscalingCtx *ca_con
 	}
 
 	for _, pod := range pods {
-		podReturned, err := autoscalingCtx.ClientSet.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+		podReturned, err := podClients.forNamespace(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 		if err == nil && (podReturned == nil || podReturned.Name == "" || podReturned.Spec.NodeName == node.Name) {
 			evictionResults[pod.Name] = status.PodEvictionResult{Pod: pod, TimedOut: true, Err: nil}
 		} else if err != nil && !kube_errors.IsNotFound(err) {
@@ -181,45 +232,69 @@ func (e Evictor) waitPodsToDisappear(ctx context.Context, autoscalingCtx *ca_con
 	return evictionResults, errors.NewAutoscalerErrorf(errors.TransientError, "Failed to drain node %s/%s: pods remaining after timeout", node.Namespace, node.Name)
 }
 
-func (e Evictor) initiateEviction(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, node *apiv1.Node, fullEvictionPods, bestEffortEvictionPods []*apiv1.Pod, evictionResults map[string]status.PodEvictionResult,
+func (e Evictor) initiateEviction(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, podClients *podClientCache, node *apiv1.Node, fullEvictionPods, bestEffortEvictionPods []*apiv1.Pod, evictionResults map[string]status.PodEvictionResult,
 	maxTermination int64, force bool) (map[string]status.PodEvictionResult, error) {
 
 	retryUntil := time.Now().Add(autoscalingCtx.MaxPodEvictionTime)
-	fullEvictionConfirmations := make(chan status.PodEvictionResult, len(fullEvictionPods))
-	bestEffortEvictionConfirmations := make(chan status.PodEvictionResult, len(bestEffortEvictionPods))
+	totalPods := len(fullEvictionPods) + len(bestEffortEvictionPods)
+	if totalPods == 1 {
+		if len(fullEvictionPods) == 1 {
+			pod := fullEvictionPods[0]
+			podClient := podClients.forNamespace(pod.Namespace)
+			res := e.evictPod(ctx, autoscalingCtx, podClient, pod, retryUntil, maxTermination, true, force)
+			evictionResults[pod.Name] = res
+			if res.WasEvictionSuccessful() {
+				metrics.RegisterEvictions(1, metrics.PodEvictionSucceed)
+				return evictionResults, nil
+			}
+			metrics.RegisterEvictions(1, metrics.PodEvictionFailed)
+			return evictionResults, errors.NewAutoscalerErrorf(errors.ApiCallError, "Failed to drain node %s/%s, due to following errors: %v", node.Namespace, node.Name, []error{res.Err})
+		}
+		pod := bestEffortEvictionPods[0]
+		podClient := podClients.forNamespace(pod.Namespace)
+		_ = e.evictPod(ctx, autoscalingCtx, podClient, pod, retryUntil, maxTermination, false, false)
+		return evictionResults, nil
+	}
 
-	for _, pod := range fullEvictionPods {
-		evictionResults[pod.Name] = status.PodEvictionResult{Pod: pod, TimedOut: true, Err: nil}
-		go func(pod *apiv1.Pod) {
-			fullEvictionConfirmations <- e.evictPod(ctx, autoscalingCtx, pod, retryUntil, maxTermination, true, force)
-		}(pod)
+	results := make([]status.PodEvictionResult, len(fullEvictionPods))
+	var wg sync.WaitGroup
+	wg.Add(totalPods)
+
+	for i, pod := range fullEvictionPods {
+		podClient := podClients.forNamespace(pod.Namespace)
+		go func(idx int, pod *apiv1.Pod, podClient corev1client.PodInterface) {
+			defer wg.Done()
+			results[idx] = e.evictPod(ctx, autoscalingCtx, podClient, pod, retryUntil, maxTermination, true, force)
+		}(i, pod, podClient)
 	}
 
 	for _, pod := range bestEffortEvictionPods {
-		go func(pod *apiv1.Pod) {
-			bestEffortEvictionConfirmations <- e.evictPod(ctx, autoscalingCtx, pod, retryUntil, maxTermination, false, false) // force option applies only to full eviction pods
-		}(pod)
+		podClient := podClients.forNamespace(pod.Namespace)
+		go func(pod *apiv1.Pod, podClient corev1client.PodInterface) {
+			defer wg.Done()
+			_ = e.evictPod(ctx, autoscalingCtx, podClient, pod, retryUntil, maxTermination, false, false) // force option applies only to full eviction pods
+		}(pod, podClient)
 	}
 
-	for i := 0; i < len(fullEvictionPods)+len(bestEffortEvictionPods); i++ {
-		select {
-		case evictionResult := <-fullEvictionConfirmations:
-			evictionResults[evictionResult.Pod.Name] = evictionResult
-			if evictionResult.WasEvictionSuccessful() {
-				metrics.RegisterEvictions(1, metrics.PodEvictionSucceed)
-			} else {
-				metrics.RegisterEvictions(1, metrics.PodEvictionFailed)
-			}
-		case <-bestEffortEvictionConfirmations:
+	wg.Wait()
+
+	var evictionErrs []error
+	succeeded := 0
+	failed := 0
+	for _, evictionResult := range results {
+		evictionResults[evictionResult.Pod.Name] = evictionResult
+		if evictionResult.WasEvictionSuccessful() {
+			succeeded++
+		} else {
+			failed++
+			evictionErrs = append(evictionErrs, evictionResult.Err)
 		}
 	}
-
-	evictionErrs := make([]error, 0)
-	for _, pod := range fullEvictionPods {
-		result := evictionResults[pod.Name]
-		if !result.WasEvictionSuccessful() {
-			evictionErrs = append(evictionErrs, result.Err)
-		}
+	if succeeded > 0 {
+		metrics.RegisterEvictions(succeeded, metrics.PodEvictionSucceed)
+	}
+	if failed > 0 {
+		metrics.RegisterEvictions(failed, metrics.PodEvictionFailed)
 	}
 	if len(evictionErrs) != 0 {
 		return evictionResults, errors.NewAutoscalerErrorf(errors.ApiCallError, "Failed to drain node %s/%s, due to following errors: %v", node.Namespace, node.Name, evictionErrs)
@@ -227,7 +302,7 @@ func (e Evictor) initiateEviction(ctx context.Context, autoscalingCtx *ca_contex
 	return evictionResults, nil
 }
 
-func (e Evictor) evictPod(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, podToEvict *apiv1.Pod, retryUntil time.Time, maxTermination int64, fullEvictionPod bool, force bool) status.PodEvictionResult {
+func (e Evictor) evictPod(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, podClient corev1client.PodInterface, podToEvict *apiv1.Pod, retryUntil time.Time, maxTermination int64, fullEvictionPod bool, force bool) status.PodEvictionResult {
 	logger := klog.FromContext(ctx)
 	autoscalingCtx.Recorder.Eventf(podToEvict, apiv1.EventTypeNormal, "ScaleDown", "deleting pod for node scale down")
 
@@ -251,7 +326,7 @@ func (e Evictor) evictPod(ctx context.Context, autoscalingCtx *ca_context.Autosc
 				GracePeriodSeconds: &termination,
 			},
 		}
-		lastError = autoscalingCtx.ClientSet.CoreV1().Pods(podToEvict.Namespace).Evict(ctx, eviction)
+		lastError = podClient.Evict(ctx, eviction)
 		if lastError == nil || kube_errors.IsNotFound(lastError) {
 			if e.evictionRegister != nil {
 				e.evictionRegister.RegisterEviction(podToEvict)
@@ -262,7 +337,7 @@ func (e Evictor) evictPod(ctx context.Context, autoscalingCtx *ca_context.Autosc
 	logger.Error(lastError, "Failed to evict pod", "pod", klog.KObj(podToEvict))
 	if force {
 		// If eviction failed, forcefully delete the pod
-		if err := forceDeletePod(ctx, autoscalingCtx, podToEvict); err != nil {
+		if err := forceDeletePod(ctx, autoscalingCtx, podClient, podToEvict); err != nil {
 			return status.PodEvictionResult{Pod: podToEvict, TimedOut: false, Err: err}
 		}
 		if e.evictionRegister != nil {
@@ -277,7 +352,8 @@ func (e Evictor) evictPod(ctx context.Context, autoscalingCtx *ca_context.Autosc
 }
 
 func podsToEvict(nodeInfo *framework.NodeInfo, evictDsByDefault bool) (dsPods, nonDsPods []*apiv1.Pod) {
-	for _, podInfo := range nodeInfo.Pods() {
+	nodePods := nodeInfo.Pods()
+	for i, podInfo := range nodePods {
 		if pod_util.IsMirrorPod(podInfo.Pod) {
 			continue
 		} else if fake.IsFake(podInfo.Pod) {
@@ -287,6 +363,9 @@ func podsToEvict(nodeInfo *framework.NodeInfo, evictDsByDefault bool) (dsPods, n
 		} else if pod_util.IsDaemonSetPod(podInfo.Pod) {
 			dsPods = append(dsPods, podInfo.Pod)
 		} else {
+			if nonDsPods == nil {
+				nonDsPods = make([]*apiv1.Pod, 0, len(nodePods)-i)
+			}
 			nonDsPods = append(nonDsPods, podInfo.Pod)
 		}
 	}
@@ -294,10 +373,10 @@ func podsToEvict(nodeInfo *framework.NodeInfo, evictDsByDefault bool) (dsPods, n
 	return dsPodsToEvict, nonDsPods
 }
 
-func forceDeletePod(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, pod *apiv1.Pod) error {
+func forceDeletePod(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, podClient corev1client.PodInterface, pod *apiv1.Pod) error {
 	logger := klog.FromContext(ctx)
 	logger.Info("Starting force deletion of pod", "pod", klog.KObj(pod))
-	if err := autoscalingCtx.ClientSet.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+	if err := podClient.Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
 		logger.Error(err, "Failed to forcefully delete pod", "pod", klog.KObj(pod))
 		autoscalingCtx.Recorder.Eventf(pod, apiv1.EventTypeWarning, "ScaleDownFailed", "failed to forcefully delete pod for ScaleDown")
 		return fmt.Errorf("failed to forcefully delete unevicted pod %s/%s (last error: %v)", pod.Namespace, pod.Name, err)

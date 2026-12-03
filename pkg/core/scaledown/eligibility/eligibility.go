@@ -60,6 +60,15 @@ func NewChecker(configGetter nodeGroupConfigGetter) *Checker {
 	}
 }
 
+type ngEligibilityConfig struct {
+	hasIgnoreDS  bool
+	ignoreDS     bool
+	hasThreshold bool
+	threshold    float64
+	hasGpuThresh bool
+	gpuThreshold float64
+}
+
 // FilterOutUnremovable accepts a list of nodes that are candidates for
 // scale down and filters out nodes that cannot be removed, along with node
 // utilization info.
@@ -68,123 +77,192 @@ func NewChecker(configGetter nodeGroupConfigGetter) *Checker {
 func (c *Checker) FilterOutUnremovable(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, scaleDownCandidates []*apiv1.Node, timestamp time.Time, unremovableNodes *unremovable.Nodes) ([]string, map[string]utilization.Info, []*simulator.UnremovableNode) {
 	logger := klog.FromContext(ctx)
 	ineligible := []*simulator.UnremovableNode{}
+	var ineligibleSlab []simulator.UnremovableNode
 	skipped := 0
-	utilizationMap := make(map[string]utilization.Info)
+	utilizationMap := make(map[string]utilization.Info, len(scaleDownCandidates))
 	currentlyUnneededNodeNames := make([]string, 0, len(scaleDownCandidates))
-	utilLogsQuota := klogx.NewLoggingQuota(20)
+
+	v1Enabled := logger.V(1).Enabled()
+	v4Enabled := logger.V(4).Enabled()
+	klogV4Enabled := klog.V(4).Enabled()
+	var utilLogsQuota *klogx.Quota
+	if klogV4Enabled {
+		utilLogsQuota = klogx.NewLoggingQuota(20)
+	}
+	var ngConfigs map[string]ngEligibilityConfig
+
+	appendIneligible := func(node *apiv1.Node, reason simulator.UnremovableReason) {
+		if ineligibleSlab == nil {
+			ineligibleSlab = make([]simulator.UnremovableNode, 0, len(scaleDownCandidates))
+			ineligible = make([]*simulator.UnremovableNode, 0, len(scaleDownCandidates))
+		}
+		ineligibleSlab = append(ineligibleSlab, simulator.UnremovableNode{Node: node, Reason: reason})
+		ineligible = append(ineligible, &ineligibleSlab[len(ineligibleSlab)-1])
+	}
 
 	for _, node := range scaleDownCandidates {
 		nodeInfo, err := autoscalingCtx.ClusterSnapshot.GetNodeInfo(node.Name)
 		if err != nil {
 			logger.Error(err, "Can't retrieve scale-down candidate from snapshot", "node", klog.KObj(node))
-			ineligible = append(ineligible, &simulator.UnremovableNode{Node: node, Reason: simulator.UnexpectedError})
+			appendIneligible(node, simulator.UnexpectedError)
 			continue
 		}
 
 		// Skip nodes that were recently checked.
 		if unremovableNodes.IsRecent(node.Name) {
-			ineligible = append(ineligible, &simulator.UnremovableNode{Node: node, Reason: simulator.RecentlyUnremovable})
+			appendIneligible(node, simulator.RecentlyUnremovable)
 			skipped++
 			continue
 		}
 
-		reason, utilInfo := c.unremovableReasonAndNodeUtilization(ctx, autoscalingCtx, timestamp, nodeInfo, utilLogsQuota)
-		if utilInfo != nil {
-			utilizationMap[node.Name] = *utilInfo
+		if ngConfigs == nil {
+			ngConfigs = make(map[string]ngEligibilityConfig, 8)
+		}
+		reason, utilInfo, hasUtilInfo := c.unremovableReasonAndNodeUtilization(ctx, logger, v1Enabled, v4Enabled, klogV4Enabled, autoscalingCtx, timestamp, nodeInfo, utilLogsQuota, ngConfigs)
+		if hasUtilInfo {
+			utilizationMap[node.Name] = utilInfo
 		}
 		if reason != simulator.NoReason {
-			ineligible = append(ineligible, &simulator.UnremovableNode{Node: node, Reason: reason})
+			appendIneligible(node, reason)
 			continue
 		}
 
 		currentlyUnneededNodeNames = append(currentlyUnneededNodeNames, node.Name)
 	}
 
-	klogx.V(4).Over(utilLogsQuota).Infof("Skipped logging utilization for %d other nodes", -utilLogsQuota.Left())
-	if skipped > 0 {
+	if klogV4Enabled {
+		klogx.V(4).Over(utilLogsQuota).Infof("Skipped logging utilization for %d other nodes", -utilLogsQuota.Left())
+	}
+	if skipped > 0 && v1Enabled {
 		logger.V(1).Info("Scale-down calculation: ignoring unremovable nodes", "nodesCount", skipped, "timeout", autoscalingCtx.UnremovableNodeRecheckTimeout)
 	}
 	return currentlyUnneededNodeNames, utilizationMap, ineligible
 }
 
-func (c *Checker) unremovableReasonAndNodeUtilization(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, timestamp time.Time, nodeInfo *framework.NodeInfo, utilLogsQuota *klogx.Quota) (simulator.UnremovableReason, *utilization.Info) {
-	logger := klog.FromContext(ctx)
+func (c *Checker) unremovableReasonAndNodeUtilization(ctx context.Context, logger klog.Logger, v1Enabled, v4Enabled, klogV4Enabled bool, autoscalingCtx *ca_context.AutoscalingContext, timestamp time.Time, nodeInfo *framework.NodeInfo, utilLogsQuota *klogx.Quota, ngConfigs map[string]ngEligibilityConfig) (simulator.UnremovableReason, utilization.Info, bool) {
 	node := nodeInfo.Node()
 
 	if actuation.IsNodeBeingDeleted(node, timestamp) {
-		logger.V(1).Info("Skipping node from delete consideration - it is currently being deleted", "node", klog.KObj(node))
-		return simulator.CurrentlyBeingDeleted, nil
+		if v1Enabled {
+			logger.V(1).Info("Skipping node from delete consideration - it is currently being deleted", "node", klog.KObj(node))
+		}
+		return simulator.CurrentlyBeingDeleted, utilization.Info{}, false
 	}
 
 	// Skip nodes marked with no scale down annotation
 	if HasNoScaleDownAnnotation(node) {
-		logger.V(1).Info("Skipping node from delete consideration - it is marked as no scale down", "node", klog.KObj(node))
-		return simulator.ScaleDownDisabledAnnotation, nil
+		if v1Enabled {
+			logger.V(1).Info("Skipping node from delete consideration - it is marked as no scale down", "node", klog.KObj(node))
+		}
+		return simulator.ScaleDownDisabledAnnotation, utilization.Info{}, false
 	}
 
 	nodeGroup, err := autoscalingCtx.CloudProvider.NodeGroupForNode(ctx, node)
 	if err != nil {
 		logger.Info("Node group not found for node", "node", klog.KObj(node), "err", err)
-		return simulator.UnexpectedError, nil
+		return simulator.UnexpectedError, utilization.Info{}, false
 	}
 	if nodeGroup == nil {
 		// We should never get here as non-autoscaled nodes should not be included in scaleDownCandidates list
 		// (and the default PreFilteringScaleDownNodeProcessor would indeed filter them out).
 		logger.Info("Skipped node from delete consideration - it is not autoscaled", "node", klog.KObj(node))
-		return simulator.NotAutoscaled, nil
+		return simulator.NotAutoscaled, utilization.Info{}, false
 	}
 
-	ignoreDaemonSetsUtilization, err := c.configGetter.GetIgnoreDaemonSetsUtilization(ctx, nodeGroup)
-	if err != nil {
-		logger.Info("Couldn't retrieve `IgnoreDaemonSetsUtilization` option for node", "node", klog.KObj(node), "err", err)
-		return simulator.UnexpectedError, nil
+	ngID := nodeGroup.Id()
+	cfg := ngConfigs[ngID]
+	var ignoreDaemonSetsUtilization bool
+	if cfg.hasIgnoreDS {
+		ignoreDaemonSetsUtilization = cfg.ignoreDS
+	} else {
+		ignoreDaemonSetsUtilization, err = c.configGetter.GetIgnoreDaemonSetsUtilization(ctx, nodeGroup)
+		if err != nil {
+			logger.Info("Couldn't retrieve `IgnoreDaemonSetsUtilization` option for node", "node", klog.KObj(node), "err", err)
+			return simulator.UnexpectedError, utilization.Info{}, false
+		}
+		cfg.hasIgnoreDS = true
+		cfg.ignoreDS = ignoreDaemonSetsUtilization
+		ngConfigs[ngID] = cfg
+	}
+
+	// If scale down of unready nodes is disabled, skip clearly unready nodes before computing utilization.
+	// When readiness status itself is missing (errReady != nil), defer until after utilization.Calculate
+	// so nodes with broken capacity still surface UnexpectedError.
+	unreadyWithMissingCondition := false
+	if !autoscalingCtx.ScaleDownUnreadyEnabled {
+		readiness, errReady := kube_util.GetNodeReadiness(node)
+		if !readiness.Ready {
+			if errReady == nil {
+				if v4Enabled {
+					logger.V(4).Info("Skipping unready node from delete consideration - scale-down of unready nodes is disabled", "node", klog.KObj(node))
+				}
+				return simulator.ScaleDownUnreadyDisabled, utilization.Info{}, false
+			}
+			unreadyWithMissingCondition = true
+		}
 	}
 
 	gpuConfig := autoscalingCtx.CloudProvider.GetNodeGpuConfig(ctx, node)
 	utilInfo, err := utilization.Calculate(ctx, nodeInfo, ignoreDaemonSetsUtilization, autoscalingCtx.IgnoreMirrorPodsUtilization, autoscalingCtx.DynamicResourceAllocationEnabled, gpuConfig, timestamp)
 	if err != nil {
 		logger.Info("Failed to calculate utilization for node", "node", klog.KObj(node), "err", err)
-		return simulator.UnexpectedError, nil
+		return simulator.UnexpectedError, utilization.Info{}, false
 	}
 
-	// If scale down of unready nodes is disabled, skip the node if it is unready
-	if !autoscalingCtx.ScaleDownUnreadyEnabled {
-		readiness, _ := kube_util.GetNodeReadiness(node)
-		if !readiness.Ready {
+	if unreadyWithMissingCondition {
+		if v4Enabled {
 			logger.V(4).Info("Skipping unready node from delete consideration - scale-down of unready nodes is disabled", "node", klog.KObj(node))
-			return simulator.ScaleDownUnreadyDisabled, nil
 		}
+		return simulator.ScaleDownUnreadyDisabled, utilization.Info{}, false
 	}
 
-	underutilized, err := c.isNodeAtOrBelowUtilizationThreshold(ctx, autoscalingCtx, node, nodeGroup, utilInfo)
+	underutilized, err := c.isNodeAtOrBelowUtilizationThreshold(ctx, nodeGroup, ngID, gpuConfig, utilInfo, ngConfigs)
 	if err != nil {
 		logger.Info("Failed to check utilization thresholds for node", "node", klog.KObj(node), "err", err)
-		return simulator.UnexpectedError, nil
+		return simulator.UnexpectedError, utilization.Info{}, false
 	}
 	if !underutilized {
-		logger.V(4).Info("Node unremovable: resource utilization is above the scale-down utilization threshold", "node", klog.KObj(node), "resource", utilInfo.ResourceName, "utilization", utilInfo.Utilization*100)
-		return simulator.NotUnderutilized, &utilInfo
+		if v4Enabled {
+			logger.V(4).Info("Node unremovable: resource utilization is above the scale-down utilization threshold", "node", klog.KObj(node), "resource", utilInfo.ResourceName, "utilization", utilInfo.Utilization*100)
+		}
+		return simulator.NotUnderutilized, utilInfo, true
 	}
 
-	klogx.V(4).UpTo(utilLogsQuota).Infof("Node %s - %s requested is %.6g%% of allocatable", node.Name, utilInfo.ResourceName, utilInfo.Utilization*100)
+	if klogV4Enabled {
+		klogx.V(4).UpTo(utilLogsQuota).Infof("Node %s - %s requested is %.6g%% of allocatable", node.Name, utilInfo.ResourceName, utilInfo.Utilization*100)
+	}
 
-	return simulator.NoReason, &utilInfo
+	return simulator.NoReason, utilInfo, true
 }
 
 // isNodeAtOrBelowUtilizationThreshold determines if a given node utilization is at or below threshold.
-func (c *Checker) isNodeAtOrBelowUtilizationThreshold(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, node *apiv1.Node, nodeGroup cloudprovider.NodeGroup, utilInfo utilization.Info) (bool, error) {
+func (c *Checker) isNodeAtOrBelowUtilizationThreshold(ctx context.Context, nodeGroup cloudprovider.NodeGroup, ngID string, gpuConfig *cloudprovider.GpuConfig, utilInfo utilization.Info, ngConfigs map[string]ngEligibilityConfig) (bool, error) {
+	cfg := ngConfigs[ngID]
 	var threshold float64
 	var err error
-	gpuConfig := autoscalingCtx.CloudProvider.GetNodeGpuConfig(ctx, node)
 	if gpuConfig != nil {
-		threshold, err = c.configGetter.GetScaleDownGpuUtilizationThreshold(ctx, nodeGroup)
-		if err != nil {
-			return false, err
+		if cfg.hasGpuThresh {
+			threshold = cfg.gpuThreshold
+		} else {
+			threshold, err = c.configGetter.GetScaleDownGpuUtilizationThreshold(ctx, nodeGroup)
+			if err != nil {
+				return false, err
+			}
+			cfg.hasGpuThresh = true
+			cfg.gpuThreshold = threshold
+			ngConfigs[ngID] = cfg
 		}
 	} else {
-		threshold, err = c.configGetter.GetScaleDownUtilizationThreshold(ctx, nodeGroup)
-		if err != nil {
-			return false, err
+		if cfg.hasThreshold {
+			threshold = cfg.threshold
+		} else {
+			threshold, err = c.configGetter.GetScaleDownUtilizationThreshold(ctx, nodeGroup)
+			if err != nil {
+				return false, err
+			}
+			cfg.hasThreshold = true
+			cfg.threshold = threshold
+			ngConfigs[ngID] = cfg
 		}
 	}
 	if utilInfo.Utilization > threshold {
