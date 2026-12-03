@@ -71,65 +71,66 @@ func (p *MixedTemplateNodeInfoProvider) isCacheItemExpired(now time.Time, added 
 func (p *MixedTemplateNodeInfoProvider) CleanUp() {
 }
 
+type badCandidate struct {
+	node *apiv1.Node
+	id   string
+}
+
 // Process returns the nodeInfos set for this cluster
 func (p *MixedTemplateNodeInfoProvider) Process(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, nodes []*apiv1.Node, daemonsets []*appsv1.DaemonSet, taintConfig taints.TaintConfig, now time.Time) (map[string]*framework.NodeInfo, caerror.AutoscalerError) {
 	// TODO(mwielgus): This returns map keyed by url, while most code (including scheduler) uses node.Name for a key.
 	// TODO(mwielgus): Review error policy - sometimes we may continue with partial errors.
 	logger := klog.FromContext(ctx)
-	result := make(map[string]*framework.NodeInfo)
-	seenGroups := make(map[string]bool)
+	result := make(map[string]*framework.NodeInfo, len(p.nodeInfoCache))
+	var badCandidates []badCandidate
 
-	// sort nodes into those good and bad candidates for templates. the bad candidates will be processed
-	// at the end of this function as a last resort for a node info template.
-	goodCandidates := make([]*apiv1.Node, 0)
-	badCandidates := make([]*apiv1.Node, 0)
-	for _, node := range nodes {
-		if isNodeGoodTemplateCandidate(node, now) {
-			goodCandidates = append(goodCandidates, node)
-		} else {
-			badCandidates = append(badCandidates, node)
+	buildTemplate := func(node *apiv1.Node, id string) (*framework.NodeInfo, caerror.AutoscalerError) {
+		nodeInfo, err := autoscalingCtx.ClusterSnapshot.GetNodeInfo(node.Name)
+		if err != nil {
+			return nil, caerror.NewAutoscalerErrorf(caerror.InternalError, "error while retrieving node %s from cluster snapshot - this shouldn't happen: %v", node.Name, err)
 		}
+		return simulator.SanitizedTemplateNodeInfoFromNodeInfo(ctx, nodeInfo, id, daemonsets, p.forceDaemonSets, taintConfig)
 	}
 
-	// processNode returns information whether the nodeTemplate was generated and if there was an error.
-	processNode := func(node *apiv1.Node) (bool, string, caerror.AutoscalerError) {
+	// Single pass over nodes: populate templates from the first good candidate per node group
+	// immediately and skip subsequent nodes belonging to already-resolved groups; defer bad
+	// candidates as a last resort.
+	for _, node := range nodes {
 		nodeGroup, err := autoscalingCtx.CloudProvider.NodeGroupForNode(ctx, node)
 		if err != nil {
 			logger.Info("Failed to find node group for node", "node", klog.KObj(node), "err", err)
-			return false, "", nil
+			continue
 		}
 		if nodeGroup == nil {
-			return false, "", nil
+			continue
 		}
 		id := nodeGroup.Id()
-		if _, found := result[id]; !found {
-			nodeInfo, err := autoscalingCtx.ClusterSnapshot.GetNodeInfo(node.Name)
-			if err != nil {
-				return false, "", caerror.NewAutoscalerErrorf(caerror.InternalError, "error while retrieving node %s from cluster snapshot - this shouldn't happen: %v", node.Name, err)
-			}
-			templateNodeInfo, caErr := simulator.SanitizedTemplateNodeInfoFromNodeInfo(ctx, nodeInfo, id, daemonsets, p.forceDaemonSets, taintConfig)
-			if caErr != nil {
-				return false, "", caErr
-			}
-			result[id] = templateNodeInfo
-			return true, id, nil
+		if _, found := result[id]; found {
+			continue
 		}
-		return false, "", nil
+		if !isNodeGoodTemplateCandidate(node, now) {
+			badCandidates = append(badCandidates, badCandidate{node: node, id: id})
+			continue
+		}
+		templateNodeInfo, caErr := buildTemplate(node, id)
+		if caErr != nil {
+			return map[string]*framework.NodeInfo{}, caErr
+		}
+		result[id] = templateNodeInfo
+		if p.nodeInfoCache != nil {
+			// Template NodeInfos are treated as immutable read-only templates by consumers
+			// (mutators like AnnotationNodeInfoProvider / AsgTagResourceNodeInfoProvider use
+			// copy-on-write, and simulation clones them via SanitizedNodeInfo), avoiding a
+			// redundant DeepCopy on cache store and retrieval.
+			p.nodeInfoCache[id] = cacheItem{NodeInfo: templateNodeInfo, added: now}
+		}
 	}
 
-	for _, node := range goodCandidates {
-		added, id, typedErr := processNode(node)
-		if typedErr != nil {
-			return map[string]*framework.NodeInfo{}, typedErr
-		}
-		if added && p.nodeInfoCache != nil {
-			nodeInfoCopy := result[id].DeepCopy()
-			p.nodeInfoCache[id] = cacheItem{NodeInfo: nodeInfoCopy, added: now}
-		}
-	}
-	for _, nodeGroup := range autoscalingCtx.CloudProvider.NodeGroups(ctx) {
+	nodeGroups := autoscalingCtx.CloudProvider.NodeGroups(ctx)
+	seenGroups := make(map[string]struct{}, len(nodeGroups))
+	for _, nodeGroup := range nodeGroups {
 		id := nodeGroup.Id()
-		seenGroups[id] = true
+		seenGroups[id] = struct{}{}
 		if _, found := result[id]; found {
 			continue
 		}
@@ -140,7 +141,7 @@ func (p *MixedTemplateNodeInfoProvider) Process(ctx context.Context, autoscaling
 				if p.isCacheItemExpired(now, cacheItem.added) {
 					delete(p.nodeInfoCache, id)
 				} else {
-					result[id] = cacheItem.DeepCopy()
+					result[id] = cacheItem.NodeInfo
 					continue
 				}
 			}
@@ -166,34 +167,30 @@ func (p *MixedTemplateNodeInfoProvider) Process(ctx context.Context, autoscaling
 	}
 
 	// Last resort - unready/unschedulable nodes.
-	for _, node := range badCandidates {
-		added, _, typedErr := processNode(node)
-		if typedErr != nil {
-			return map[string]*framework.NodeInfo{}, typedErr
+	for _, bc := range badCandidates {
+		if _, found := result[bc.id]; found {
+			continue
 		}
-		if added {
-			nodeGroup, err := autoscalingCtx.CloudProvider.NodeGroupForNode(ctx, node)
-			if nodeGroup == nil || err != nil {
-				logger.Info("Failed to find node group for node", "node", klog.KObj(node), "err", err)
-				continue
-			}
-			logger.Info("Built template based on unready/unschedulable node", "nodeGroupId", nodeGroup.Id(), "node", klog.KObj(node))
+		templateNodeInfo, caErr := buildTemplate(bc.node, bc.id)
+		if caErr != nil {
+			return map[string]*framework.NodeInfo{}, caErr
 		}
+		result[bc.id] = templateNodeInfo
+		logger.Info("Built template based on unready/unschedulable node", "nodeGroupId", bc.id, "node", klog.KObj(bc.node))
 	}
 
 	return result, nil
 }
 
 func isNodeGoodTemplateCandidate(node *apiv1.Node, now time.Time) bool {
-	readiness, _ := kube_util.GetNodeReadiness(node)
-	stable := readiness.LastTransitionTime.Add(stabilizationDelay).Before(now)
-	schedulable := !node.Spec.Unschedulable
-	toBeDeleted := false
+	if node.Spec.Unschedulable {
+		return false
+	}
 	for _, taint := range node.Spec.Taints {
 		if taint.Key == taints.ToBeDeletedTaint {
-			toBeDeleted = true
-			break
+			return false
 		}
 	}
-	return readiness.Ready && stable && schedulable && !toBeDeleted
+	readiness, _ := kube_util.GetNodeReadiness(node)
+	return readiness.Ready && readiness.LastTransitionTime.Add(stabilizationDelay).Before(now)
 }

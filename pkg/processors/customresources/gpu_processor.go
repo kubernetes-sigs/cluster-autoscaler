@@ -41,31 +41,40 @@ type GpuCustomResourcesProcessor struct {
 // This is a hack/workaround for nodes with GPU coming up without installed drivers, resulting
 // in GPU missing from their allocatable and capacity.
 func (p *GpuCustomResourcesProcessor) FilterOutNodesWithUnreadyResources(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, allNodes, readyNodes []*apiv1.Node, _ *drasnapshot.Snapshot, _ *csisnapshot.Snapshot) ([]*apiv1.Node, []*apiv1.Node) {
-	logger := klog.FromContext(ctx)
-	newAllNodes := make([]*apiv1.Node, 0)
-	newReadyNodes := make([]*apiv1.Node, 0)
-	nodesWithUnreadyGpu := make(map[string]*apiv1.Node)
-	for _, node := range readyNodes {
+	gpuLabelKey := autoscalingCtx.CloudProvider.GPULabel(ctx)
+	var newReadyNodes []*apiv1.Node
+	var nodesWithUnreadyGpu map[string]*apiv1.Node
+	for i, node := range readyNodes {
 		if gpuExposedViaDra(ctx, autoscalingCtx, node) {
-			newReadyNodes = append(newReadyNodes, node)
+			if newReadyNodes != nil {
+				newReadyNodes = append(newReadyNodes, node)
+			}
 			continue
 		}
 
-		_, hasGpuLabel := node.Labels[autoscalingCtx.CloudProvider.GPULabel(ctx)]
-		hasAnyGpuAllocatable := gpu.NodeHasGpuResourceAllocatable(node)
-		if hasGpuLabel && !hasAnyGpuAllocatable {
-			logger.V(3).Info("Overriding status of node that seems to have unready GPU", "node", klog.KObj(node))
+		_, hasGpuLabel := node.Labels[gpuLabelKey]
+		if hasGpuLabel && !gpu.NodeHasGpuResourceAllocatable(node) {
+			klog.FromContext(ctx).V(3).Info("Overriding status of node that seems to have unready GPU", "node", klog.KObj(node))
+			if nodesWithUnreadyGpu == nil {
+				nodesWithUnreadyGpu = make(map[string]*apiv1.Node)
+				newReadyNodes = make([]*apiv1.Node, i, len(readyNodes)-1)
+				copy(newReadyNodes, readyNodes[:i])
+			}
 			nodesWithUnreadyGpu[node.Name] = kubernetes.GetUnreadyNodeCopy(node, kubernetes.ResourceUnready)
-		} else {
+		} else if newReadyNodes != nil {
 			newReadyNodes = append(newReadyNodes, node)
 		}
 	}
+	if len(nodesWithUnreadyGpu) == 0 {
+		return allNodes, readyNodes
+	}
 	// Override any node with unready GPU with its "unready" copy
-	for _, node := range allNodes {
+	newAllNodes := make([]*apiv1.Node, len(allNodes))
+	for i, node := range allNodes {
 		if newNode, found := nodesWithUnreadyGpu[node.Name]; found {
-			newAllNodes = append(newAllNodes, newNode)
+			newAllNodes[i] = newNode
 		} else {
-			newAllNodes = append(newAllNodes, node)
+			newAllNodes[i] = node
 		}
 	}
 	return newAllNodes, newReadyNodes
@@ -82,7 +91,6 @@ func (p *GpuCustomResourcesProcessor) GetNodeResourceTargets(ctx context.Context
 // GPUs expected from the node group template but not visible as whole-GPU
 // allocatable resources on the node.
 func (p *GpuCustomResourcesProcessor) GetNodeGpuTarget(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, node *apiv1.Node, nodeGroup cloudprovider.NodeGroup) (CustomResourceTarget, errors.AutoscalerError) {
-	logger := klog.FromContext(ctx)
 	gpuLabel, found := node.Labels[autoscalingCtx.CloudProvider.GPULabel(ctx)]
 	if !found {
 		return CustomResourceTarget{}, nil
@@ -112,6 +120,7 @@ func (p *GpuCustomResourcesProcessor) GetNodeGpuTarget(ctx context.Context, auto
 		return CustomResourceTarget{}, nil
 	}
 
+	logger := klog.FromContext(ctx)
 	template, err := nodeGroup.TemplateNodeInfo(ctx)
 	if err != nil {
 		logger.Error(err, "Failed to build template for getting GPU estimation for node", "node", klog.KObj(node))

@@ -175,13 +175,7 @@ func NodeHasGpuResourceAllocatable(node *apiv1.Node) bool {
 
 // PodRequestsGpu returns true if a given pod has GPU request.
 func PodRequestsGpu(pod *apiv1.Pod) bool {
-	podRequests := podutils.PodRequests(pod)
-	for resourceName := range podRequests {
-		if IsGPUResource(resourceName) {
-			return true
-		}
-	}
-	return false
+	return podutils.PodHasResourceRequest(pod, IsGPUResource)
 }
 
 // DetectNodeGPUResourceName inspects the node's allocatable resources and returns the first

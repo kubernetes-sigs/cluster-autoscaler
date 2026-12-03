@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -157,6 +158,12 @@ type RemovalSimulator struct {
 	deleteOptions       options.NodeDeleteOptions
 	drainabilityRules   rules.Rules
 	schedulingSimulator *scheduling.HintingSimulator
+	podInfosBuf         []*framework.PodInfo
+	ghostNode           apiv1.Node
+	ghostTaints         []apiv1.Taint
+	ghostBundle         framework.NodeInfoBundle
+	lastGhostUnix       int64
+	lastGhostUnixStr    string
 }
 
 // NewRemovalSimulator returns a new RemovalSimulator.
@@ -204,6 +211,22 @@ func (r *RemovalSimulator) SimulateNodeRemoval(
 		return nil, &UnremovableNode{Node: nodeInfo.Node(), Reason: UnexpectedError}
 	}
 
+	if len(podMoveInfo.Pods) == 0 {
+		if r.canPersist {
+			if err := r.clusterSnapshot.RemoveNodeInfo(ctx, nodeName); err != nil {
+				logger.V(2).Info("Node is not suitable for removal", "node", klog.KObj(nodeInfo.Node()), "err", err)
+				return nil, &UnremovableNode{Node: nodeInfo.Node(), Reason: NoPlaceToMovePods}
+			}
+		}
+		logger.V(2).Info("Node may be removed", "node", klog.KObj(nodeInfo.Node()))
+		return &NodeToBeRemoved{
+			Node:             nodeInfo.Node(),
+			PodsToReschedule: podMoveInfo.Pods,
+			DaemonSetPods:    podMoveInfo.DaemonSetPods,
+			OnCompletionPods: podMoveInfo.OnCompletionPods,
+		}, nil
+	}
+
 	err = r.withForkedSnapshot(ctx, func() error {
 		return r.findPlaceFor(ctx, nodeName, podMoveInfo.Pods, destinationMap, timestamp)
 	})
@@ -218,6 +241,28 @@ func (r *RemovalSimulator) SimulateNodeRemoval(
 		DaemonSetPods:    podMoveInfo.DaemonSetPods,
 		OnCompletionPods: podMoveInfo.OnCompletionPods,
 	}, nil
+}
+
+// ResetScratch clears temporary scratch buffers and ghost-node references.
+// Callers must only invoke ResetScratch after any ClusterSnapshot fork containing
+// persisted removal simulations has been reverted.
+func (r *RemovalSimulator) ResetScratch() {
+	if len(r.podInfosBuf) > 0 {
+		clear(r.podInfosBuf)
+		r.podInfosBuf = r.podInfosBuf[:0]
+	}
+	if cap(r.podInfosBuf) > 128 {
+		r.podInfosBuf = nil
+	}
+	r.ghostNode = apiv1.Node{}
+	if len(r.ghostTaints) > 0 {
+		clear(r.ghostTaints)
+		r.ghostTaints = r.ghostTaints[:0]
+	}
+	if cap(r.ghostTaints) > 32 {
+		r.ghostTaints = nil
+	}
+	r.ghostBundle.ResetPreservingNode(0)
 }
 
 func (r *RemovalSimulator) withForkedSnapshot(ctx context.Context, f func() error) (err error) {
@@ -236,39 +281,90 @@ func (r *RemovalSimulator) withForkedSnapshot(ctx context.Context, f func() erro
 	return err
 }
 
+func (r *RemovalSimulator) matchSourcePodInfos(nodeInfo *framework.NodeInfo, pods []*apiv1.Pod) []*framework.PodInfo {
+	if len(pods) == 0 || nodeInfo == nil {
+		return nil
+	}
+	if cap(r.podInfosBuf) < len(pods) {
+		r.podInfosBuf = make([]*framework.PodInfo, len(pods))
+	}
+	podInfos := r.podInfosBuf[:len(pods)]
+	clear(podInfos)
+
+	srcPods := nodeInfo.GetPods()
+	searchStart := 0
+	for i, pod := range pods {
+		if len(pod.Spec.ResourceClaims) > 0 {
+			continue
+		}
+		found := false
+		for j := searchStart; j < len(srcPods); j++ {
+			if fpi, ok := srcPods[j].(*framework.PodInfo); ok && fpi.Pod == pod {
+				podInfos[i] = fpi
+				searchStart = j + 1
+				found = true
+				break
+			}
+		}
+		if !found {
+			for j := 0; j < searchStart && j < len(srcPods); j++ {
+				if fpi, ok := srcPods[j].(*framework.PodInfo); ok && fpi.Pod == pod {
+					podInfos[i] = fpi
+					break
+				}
+			}
+		}
+	}
+	return podInfos
+}
+
 func (r *RemovalSimulator) findPlaceFor(ctx context.Context, removedNode string, pods []*apiv1.Pod, nodes map[string]bool, timestamp time.Time) error {
 	logger := klog.FromContext(ctx)
 	isCandidateNode := func(nodeInfo *framework.NodeInfo) bool {
 		return nodeInfo.Node().Name != removedNode && nodes[nodeInfo.Node().Name]
 	}
 
-	pods = tpu.ClearTPURequests(pods)
+	nodeInfo, err := r.clusterSnapshot.GetNodeInfo(removedNode)
+	if err != nil {
+		return fmt.Errorf("couldn't get NodeInfo for removed node %s: %v", removedNode, err)
+	}
 
-	// Unschedule the pods from the Node in the snapshot first, so that they can be scheduled elsewhere by TrySchedulePods().
-	for _, pod := range pods {
+	podInfos := r.matchSourcePodInfos(nodeInfo, pods)
+	if len(podInfos) > 0 {
+		defer clear(podInfos)
+	}
+
+	clearedPods := tpu.ClearTPURequests(pods)
+	for i, pod := range clearedPods {
+		if i < len(podInfos) && (pod != pods[i] || len(pod.Spec.ResourceClaims) > 0) {
+			podInfos[i] = nil
+		}
+	}
+
+	// Unschedule pods with ResourceClaims from the Node before replacing it with a ghost node,
+	// so their claims are unreserved rather than deleted by RemoveNodeInfo. Pods without
+	// ResourceClaims are dropped when replaceWithTaintedGhostNode removes the original NodeInfo,
+	// avoiding an unnecessary NodeInfo snapshot clone per removal simulation.
+	for _, pod := range clearedPods {
+		if len(pod.Spec.ResourceClaims) == 0 {
+			continue
+		}
 		if err := r.clusterSnapshot.UnschedulePod(pod.Namespace, pod.Name, removedNode); err != nil {
 			// just log error
 			logger.Error(err, "Simulating removal returned error", "namespace", pod.Namespace, "pod", klog.KObj(pod))
 		}
 	}
 
-	if err := r.replaceWithTaintedGhostNode(ctx, removedNode, timestamp); err != nil {
+	if err := r.replaceWithTaintedGhostNode(ctx, nodeInfo, timestamp); err != nil {
 		return err
 	}
 
-	newpods := make([]*apiv1.Pod, 0, len(pods))
-	for _, podptr := range pods {
-		newpod := *podptr
-		newpod.Spec.NodeName = ""
-		newpods = append(newpods, &newpod)
-	}
-
-	schedulingResult, err := r.schedulingSimulator.TrySchedulePods(context.Background(), r.clusterSnapshot, newpods, true, clustersnapshot.SchedulingOptions{IsNodeAcceptable: isCandidateNode})
+	scheduled, err := r.schedulingSimulator.TryScheduleAllPodInfos(context.Background(), r.clusterSnapshot, clearedPods, podInfos, clustersnapshot.SchedulingOptions{IsNodeAcceptable: isCandidateNode})
 	if err != nil {
 		return err
 	}
-	if len(schedulingResult.Statuses) != len(newpods) {
-		return fmt.Errorf("can reschedule only %d out of %d pods", len(schedulingResult.Statuses), len(newpods))
+	if scheduled != len(clearedPods) {
+		return fmt.Errorf("can reschedule only %d out of %d pods", scheduled, len(clearedPods))
 	}
 
 	// After successful scheduling simulation, remove the tainted ghost node so that
@@ -286,25 +382,43 @@ func (r *RemovalSimulator) findPlaceFor(ctx context.Context, removedNode string,
 // though pods can't schedule on them. Removing the node entirely would
 // eliminate its domain from topology calculations, making the simulation
 // overly optimistic and causing scale-down/scale-up oscillation.
-func (r *RemovalSimulator) replaceWithTaintedGhostNode(ctx context.Context, nodeName string, timestamp time.Time) error {
-	nodeInfo, err := r.clusterSnapshot.GetNodeInfo(nodeName)
-	if err != nil {
-		return fmt.Errorf("couldn't get NodeInfo for removed node %s: %v", nodeName, err)
+func (r *RemovalSimulator) replaceWithTaintedGhostNode(ctx context.Context, nodeInfo *framework.NodeInfo, timestamp time.Time) error {
+	nodeName := nodeInfo.Node().Name
+	origNode := nodeInfo.Node()
+	r.ghostNode = *origNode
+	needTaints := len(origNode.Spec.Taints) + 1
+	if cap(r.ghostTaints) < needTaints {
+		r.ghostTaints = make([]apiv1.Taint, needTaints)
+	} else {
+		r.ghostTaints = r.ghostTaints[:needTaints]
 	}
-	if err = r.clusterSnapshot.RemoveNodeInfo(ctx, nodeName); err != nil {
+	copy(r.ghostTaints, origNode.Spec.Taints)
+	unixSec := timestamp.Unix()
+	if r.lastGhostUnixStr == "" || r.lastGhostUnix != unixSec {
+		r.lastGhostUnix = unixSec
+		r.lastGhostUnixStr = strconv.FormatInt(unixSec, 10)
+	}
+	r.ghostTaints[len(origNode.Spec.Taints)] = apiv1.Taint{
+		Key:    taints.ToBeDeletedTaint,
+		Value:  r.lastGhostUnixStr,
+		Effect: apiv1.TaintEffectNoSchedule,
+	}
+	r.ghostNode.Spec.Taints = r.ghostTaints
+	ghostNodeInfo := r.ghostBundle.InitGhost(nodeInfo, &r.ghostNode, nodeInfo.LocalResourceSlices, nodeInfo.CSINode)
+
+	if replacer, ok := r.clusterSnapshot.(interface {
+		ReplaceNodeInfo(context.Context, *framework.NodeInfo) error
+	}); ok {
+		if err := replacer.ReplaceNodeInfo(ctx, ghostNodeInfo); err != nil {
+			return fmt.Errorf("couldn't replace NodeInfo for %s with tainted ghost node: %v", nodeName, err)
+		}
+		return nil
+	}
+
+	if err := r.clusterSnapshot.RemoveNodeInfo(ctx, nodeName); err != nil {
 		return fmt.Errorf("couldn't remove NodeInfo for %s: %v", nodeName, err)
 	}
-	taintedNode := nodeInfo.Node().DeepCopy()
-	taintedNode.Spec.Taints = append(taintedNode.Spec.Taints, apiv1.Taint{
-		Key:    taints.ToBeDeletedTaint,
-		Value:  fmt.Sprint(timestamp.Unix()),
-		Effect: apiv1.TaintEffectNoSchedule,
-	})
-	ghostNodeInfo := framework.NewNodeInfo(taintedNode, nodeInfo.LocalResourceSlices)
-	if nodeInfo.CSINode != nil {
-		ghostNodeInfo.SetCSINode(nodeInfo.CSINode)
-	}
-	if err = r.clusterSnapshot.AddNodeInfo(ghostNodeInfo); err != nil {
+	if err := r.clusterSnapshot.AddNodeInfo(ghostNodeInfo); err != nil {
 		return fmt.Errorf("couldn't add tainted ghost node for %s: %v", nodeName, err)
 	}
 	return nil

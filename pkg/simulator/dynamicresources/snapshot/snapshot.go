@@ -45,9 +45,10 @@ func GetClaimId(claim *resourceapi.ResourceClaim) ResourceClaimId {
 // obtained via the Provider. Then, it can be modified using the exposed methods, to simulate scheduling actions
 // in the cluster.
 type Snapshot struct {
-	resourceClaims *common.PatchSet[ResourceClaimId, *resourceapi.ResourceClaim]
-	resourceSlices *common.PatchSet[string, []*resourceapi.ResourceSlice]
-	deviceClasses  *common.PatchSet[string, *resourceapi.DeviceClass]
+	resourceClaims      *common.PatchSet[ResourceClaimId, *resourceapi.ResourceClaim]
+	resourceSlices      *common.PatchSet[string, []*resourceapi.ResourceSlice]
+	deviceClasses       *common.PatchSet[string, *resourceapi.DeviceClass]
+	deviceClassResolver schedulerinterface.DeviceClassResolver
 }
 
 // nonNodeLocalResourceSlicesIdentifier is a special key used in the resourceSlices patchSet
@@ -57,18 +58,25 @@ const nonNodeLocalResourceSlicesIdentifier = "--NON-LOCAL--"
 
 // NewSnapshot returns a Snapshot created from the provided data.
 func NewSnapshot(claims map[ResourceClaimId]*resourceapi.ResourceClaim, nodeLocalSlices map[string][]*resourceapi.ResourceSlice, nonNodeLocalSlices []*resourceapi.ResourceSlice, deviceClasses map[string]*resourceapi.DeviceClass) *Snapshot {
-	slices := make(map[string][]*resourceapi.ResourceSlice, len(nodeLocalSlices)+1)
-	maps.Copy(slices, nodeLocalSlices)
-	slices[nonNodeLocalResourceSlicesIdentifier] = nonNodeLocalSlices
+	var slices map[string][]*resourceapi.ResourceSlice
+	if len(nodeLocalSlices) > 0 || len(nonNodeLocalSlices) > 0 {
+		slices = make(map[string][]*resourceapi.ResourceSlice, len(nodeLocalSlices)+1)
+		maps.Copy(slices, nodeLocalSlices)
+		if len(nonNodeLocalSlices) > 0 {
+			slices[nonNodeLocalResourceSlicesIdentifier] = nonNodeLocalSlices
+		}
+	}
 
 	claimsPatch := common.NewPatchFromMap(claims)
 	slicesPatch := common.NewPatchFromMap(slices)
 	devicesPatch := common.NewPatchFromMap(deviceClasses)
-	return &Snapshot{
+	s := &Snapshot{
 		resourceClaims: common.NewPatchSet(claimsPatch),
 		resourceSlices: common.NewPatchSet(slicesPatch),
 		deviceClasses:  common.NewPatchSet(devicesPatch),
 	}
+	s.deviceClassResolver = newSnapshotDeviceClassResolver(s)
+	return s
 }
 
 // NewEmptySnapshot returns a zero initialized Snapshot.
@@ -77,10 +85,21 @@ func NewEmptySnapshot() *Snapshot {
 	slicesPatch := common.NewPatch[string, []*resourceapi.ResourceSlice]()
 	devicesPatch := common.NewPatch[string, *resourceapi.DeviceClass]()
 	return &Snapshot{
-		resourceClaims: common.NewPatchSet(claimsPatch),
-		resourceSlices: common.NewPatchSet(slicesPatch),
-		deviceClasses:  common.NewPatchSet(devicesPatch),
+		resourceClaims:      common.NewPatchSet(claimsPatch),
+		resourceSlices:      common.NewPatchSet(slicesPatch),
+		deviceClasses:       common.NewPatchSet(devicesPatch),
+		deviceClassResolver: emptyDeviceClassResolver,
 	}
+}
+
+// HasDeviceClasses reports whether the snapshot currently tracks any DeviceClass objects.
+func (s *Snapshot) HasDeviceClasses() bool {
+	return s != nil && s.deviceClasses.Len() > 0
+}
+
+// HasResourceClaims reports whether the snapshot currently tracks any ResourceClaim objects.
+func (s *Snapshot) HasResourceClaims() bool {
+	return s != nil && s.resourceClaims.Len() > 0
 }
 
 // ResourceClaims exposes the Snapshot as schedulerinterface.ResourceClaimTracker, in order to interact with
@@ -104,7 +123,10 @@ func (s *Snapshot) DeviceClasses() schedulerinterface.DeviceClassLister {
 // DeviceClassResolver exposes the Snapshot as schedulerinterface.DeviceClassResolver, in order to interact with
 // the scheduler framework.
 func (s *Snapshot) DeviceClassResolver() schedulerinterface.DeviceClassResolver {
-	return newSnapshotDeviceClassResolver(s)
+	if s.deviceClassResolver != nil {
+		return s.deviceClassResolver
+	}
+	return emptyDeviceClassResolver
 }
 
 // AddClaims adds additional ResourceClaims to the Snapshot. It can be used e.g. if we need to duplicate a Pod that

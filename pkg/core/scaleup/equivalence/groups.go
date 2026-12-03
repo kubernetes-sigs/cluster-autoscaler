@@ -18,7 +18,6 @@ package equivalence
 
 import (
 	"maps"
-	"reflect"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils"
 
@@ -39,13 +38,14 @@ type PodGroup struct {
 
 // BuildPodGroups prepares pod groups with equivalent scheduling properties.
 func BuildPodGroups(pods []*apiv1.Pod) []*PodGroup {
-	podEquivalenceGroups := []*PodGroup{}
-	for _, pods := range groupPodsBySchedulingProperties(pods) {
-		podEquivalenceGroups = append(podEquivalenceGroups, &PodGroup{
-			Pods:             pods,
+	grouped := groupPodsBySchedulingProperties(pods)
+	podEquivalenceGroups := make([]*PodGroup, len(grouped))
+	for i, groupPods := range grouped {
+		podEquivalenceGroups[i] = &PodGroup{
+			Pods:             groupPods,
 			SchedulingErrors: map[string]status.Reasons{},
 			Schedulable:      false,
-		})
+		}
 	}
 	return podEquivalenceGroups
 }
@@ -58,26 +58,35 @@ type equivalenceGroup struct {
 
 const maxEquivalenceGroupsByController = 10
 
+func labelMapsEqual(a, b map[string]string) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	return maps.Equal(a, b)
+}
+
 // groupPodsBySchedulingProperties groups pods based on scheduling properties. Group ID is meaningless.
 // TODO(x13n): refactor this to have shared logic with PodSchedulableMap.
-func groupPodsBySchedulingProperties(pods []*apiv1.Pod) map[equivalenceGroupId][]*apiv1.Pod {
-	podEquivalenceGroups := map[equivalenceGroupId][]*apiv1.Pod{}
+func groupPodsBySchedulingProperties(pods []*apiv1.Pod) [][]*apiv1.Pod {
+	if len(pods) == 0 {
+		return nil
+	}
+	podEquivalenceGroups := make([][]*apiv1.Pod, 0, min(len(pods), 16))
 	equivalenceGroupsByController := make(map[types.UID][]equivalenceGroup)
 
-	var nextGroupId equivalenceGroupId
 	for _, pod := range pods {
 		controllerRef := drain.ControllerRef(pod)
 		if controllerRef == nil || pod_utils.IsDaemonSetPod(pod) {
-			podEquivalenceGroups[nextGroupId] = []*apiv1.Pod{pod}
-			nextGroupId++
+			podEquivalenceGroups = append(podEquivalenceGroups, []*apiv1.Pod{pod})
 			continue
 		}
 
 		egs := equivalenceGroupsByController[controllerRef.UID]
-		if gid := match(egs, pod); gid != nil {
-			podEquivalenceGroups[*gid] = append(podEquivalenceGroups[*gid], pod)
+		if gid, ok := match(egs, pod); ok {
+			podEquivalenceGroups[gid] = append(podEquivalenceGroups[gid], pod)
 			continue
 		}
+		nextGroupId := equivalenceGroupId(len(podEquivalenceGroups))
 		if len(egs) < maxEquivalenceGroupsByController {
 			// Avoid too many different pods per owner reference.
 			newGroup := equivalenceGroup{
@@ -86,22 +95,23 @@ func groupPodsBySchedulingProperties(pods []*apiv1.Pod) map[equivalenceGroupId][
 			}
 			equivalenceGroupsByController[controllerRef.UID] = append(egs, newGroup)
 		}
-		podEquivalenceGroups[nextGroupId] = append(podEquivalenceGroups[nextGroupId], pod)
-		nextGroupId++
+		podEquivalenceGroups = append(podEquivalenceGroups, []*apiv1.Pod{pod})
 	}
 
 	return podEquivalenceGroups
 }
 
 // match tries to find an equivalence group for a given pod and returns the
-// group id or nil if the group can't be found.
-func match(egs []equivalenceGroup, pod *apiv1.Pod) *equivalenceGroupId {
-	for _, g := range egs {
-		if reflect.DeepEqual(pod.Labels, g.representant.Labels) && utils.PodSpecSemanticallyEqual(pod.Spec, g.representant.Spec) {
-			return &g.id
+// group id and true if found.
+func match(egs []equivalenceGroup, pod *apiv1.Pod) (equivalenceGroupId, bool) {
+	for i := range egs {
+		g := &egs[i]
+		if labelMapsEqual(pod.Labels, g.representant.Labels) &&
+			utils.PodSpecSemanticallyEqualPtr(&pod.Spec, &g.representant.Spec) {
+			return g.id, true
 		}
 	}
-	return nil
+	return 0, false
 }
 
 // Clone returns a copy of the PodGroup. It deep copies the mutable scheduling state

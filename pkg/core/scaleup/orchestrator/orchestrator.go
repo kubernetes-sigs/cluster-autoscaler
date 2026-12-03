@@ -99,11 +99,16 @@ func (o *ScaleUpOrchestrator) ScaleUp(
 		return status.UpdateScaleUpError(&status.ScaleUpStatus{}, errors.NewAutoscalerError(errors.InternalError, "ScaleUpOrchestrator is not initialized"))
 	}
 
-	loggingQuota := klogx.PodsLoggingQuota()
-	for _, pod := range unschedulablePods {
-		klogx.V(1).UpTo(loggingQuota).Infof("Pod %s/%s is unschedulable", pod.Namespace, pod.Name)
+	if klog.V(1).Enabled() {
+		loggingQuota := klogx.PodsLoggingQuota()
+		for i, pod := range unschedulablePods {
+			if loggingQuota.Left() == 0 {
+				klog.V(1).Infof("%v other pods are also unschedulable", len(unschedulablePods)-i)
+				break
+			}
+			klogx.V(1).UpTo(loggingQuota).Infof("Pod %s/%s is unschedulable", pod.Namespace, pod.Name)
+		}
 	}
-	klogx.V(1).Over(loggingQuota).Infof("%v other pods are also unschedulable", -loggingQuota.Left())
 
 	buildPodEquivalenceGroupsStart := time.Now()
 	podEquivalenceGroups := equivalence.BuildPodGroups(unschedulablePods)
@@ -383,6 +388,19 @@ func (o *ScaleUpOrchestrator) ComputeExpansionOption(
 	now time.Time,
 	allOrNothing bool,
 ) expander.Option {
+	return o.computeExpansionOptionWithWave(ctx, nodeGroup, schedulablePodGroups, nodeInfos, currentNodeCount, now, allOrNothing, nil)
+}
+
+func (o *ScaleUpOrchestrator) computeExpansionOptionWithWave(
+	ctx context.Context,
+	nodeGroup cloudprovider.NodeGroup,
+	schedulablePodGroups map[string][]estimator.PodEquivalenceGroup,
+	nodeInfos map[string]*framework.NodeInfo,
+	currentNodeCount int,
+	now time.Time,
+	allOrNothing bool,
+	wave *estimator.EstimationWaveLifecycle,
+) expander.Option {
 	logger := klog.FromContext(ctx)
 	option := expander.Option{NodeGroup: nodeGroup}
 	podGroups := schedulablePodGroups[nodeGroup.Id()]
@@ -393,16 +411,18 @@ func (o *ScaleUpOrchestrator) ComputeExpansionOption(
 	}
 
 	option.SimilarNodeGroups = o.ComputeSimilarNodeGroups(ctx, nodeGroup, nodeInfos, schedulablePodGroups, now)
-	if option.SimilarNodeGroups != nil {
-		// if similar node groups are found, log about them
-		similarNodeGroupIds := make([]string, 0)
-		for _, sng := range option.SimilarNodeGroups {
-			similarNodeGroupIds = append(similarNodeGroupIds, sng.Id())
+	if logger.V(5).Enabled() {
+		if option.SimilarNodeGroups != nil {
+			// if similar node groups are found, log about them
+			similarNodeGroupIds := make([]string, 0, len(option.SimilarNodeGroups))
+			for _, sng := range option.SimilarNodeGroups {
+				similarNodeGroupIds = append(similarNodeGroupIds, sng.Id())
+			}
+			logger.V(5).Info("Found similar node groups", "nodeGroupsCount", len(option.SimilarNodeGroups), "ids", similarNodeGroupIds)
+		} else if o.autoscalingCtx.BalanceSimilarNodeGroups {
+			// if no similar node groups are found and the flag is enabled, log about it
+			logger.V(5).Info("No similar node groups found")
 		}
-		logger.V(5).Info("Found similar node groups", "nodeGroupsCount", len(option.SimilarNodeGroups), "ids", similarNodeGroupIds)
-	} else if o.autoscalingCtx.BalanceSimilarNodeGroups {
-		// if no similar node groups are found and the flag is enabled, log about it
-		logger.V(5).Info("No similar node groups found")
 	}
 
 	estimateStart := time.Now()
@@ -410,6 +430,12 @@ func (o *ScaleUpOrchestrator) ComputeExpansionOption(
 		o.autoscalingCtx.ClusterSnapshot,
 		estimator.NewEstimationContext(o.autoscalingCtx.MaxNodesTotal, option.SimilarNodeGroups, currentNodeCount),
 	)
+	if wave != nil && *wave == nil {
+		if wl, ok := expansionEstimator.(estimator.EstimationWaveLifecycle); ok {
+			wl.BeginWave()
+			*wave = wl
+		}
+	}
 	option.NodeCount, option.Pods = expansionEstimator.Estimate(ctx, podGroups, nodeInfo, nodeGroup)
 	metrics.UpdateDurationFromStart(ctx, metrics.Estimate, estimateStart)
 
@@ -552,23 +578,31 @@ func (o *ScaleUpOrchestrator) SchedulablePodGroups(
 		return []estimator.PodEquivalenceGroup{}
 	}
 
+	v2Enabled := logger.V(2).Enabled()
+	nodeName := nodeInfo.Node().Name
+	nodeGroupID := nodeGroup.Id()
 	var schedulablePodGroups []estimator.PodEquivalenceGroup
-	for _, eg := range podEquivalenceGroups {
+	for i, eg := range podEquivalenceGroups {
 		samplePod := eg.Pods[0]
-		if err := o.autoscalingCtx.ClusterSnapshot.CheckPredicates(samplePod, nodeInfo.Node().Name); err == nil {
+		if err := o.autoscalingCtx.ClusterSnapshot.CheckPredicates(samplePod, nodeName); err == nil {
 			// Add pods to option.
+			if schedulablePodGroups == nil {
+				schedulablePodGroups = make([]estimator.PodEquivalenceGroup, 0, len(podEquivalenceGroups)-i)
+			}
 			schedulablePodGroups = append(schedulablePodGroups, estimator.PodEquivalenceGroup{
 				Pods: eg.Pods,
 			})
 			// Mark pod group as (theoretically) schedulable.
 			eg.Schedulable = true
-			eg.SchedulableGroups = append(eg.SchedulableGroups, nodeGroup.Id())
+			eg.SchedulableGroups = append(eg.SchedulableGroups, nodeGroupID)
 		} else {
-			logger.V(2).Info("Pod can't be scheduled, predicate checking", "pod", klog.KObj(samplePod), "nodeGroupId", nodeGroup.Id(), "err", err)
-			if podCount := len(eg.Pods); podCount > 1 {
-				logger.V(2).Info("Other similar pods can't be scheduled", "podCount", podCount-1, "pod", klog.KObj(samplePod), "nodeGroupId", nodeGroup.Id())
+			if v2Enabled {
+				logger.V(2).Info("Pod can't be scheduled, predicate checking", "pod", klog.KObj(samplePod), "nodeGroupId", nodeGroupID, "err", err)
+				if podCount := len(eg.Pods); podCount > 1 {
+					logger.V(2).Info("Other similar pods can't be scheduled", "podCount", podCount-1, "pod", klog.KObj(samplePod), "nodeGroupId", nodeGroupID)
+				}
 			}
-			eg.SchedulingErrors[nodeGroup.Id()] = err
+			eg.SchedulingErrors[nodeGroupID] = err
 		}
 	}
 
@@ -654,16 +688,18 @@ func (o *ScaleUpOrchestrator) balanceScaleUps(
 	logger := klog.FromContext(ctx)
 	similarNodeGroups := o.ComputeSimilarNodeGroups(ctx, nodeGroup, nodeInfos, schedulablePodGroups, now)
 
-	if similarNodeGroups != nil {
-		// if similar node groups are found, log about them
-		similarNodeGroupIds := make([]string, 0)
-		for _, sng := range similarNodeGroups {
-			similarNodeGroupIds = append(similarNodeGroupIds, sng.Id())
+	if logger.V(2).Enabled() {
+		if similarNodeGroups != nil {
+			// if similar node groups are found, log about them
+			similarNodeGroupIds := make([]string, 0, len(similarNodeGroups))
+			for _, sng := range similarNodeGroups {
+				similarNodeGroupIds = append(similarNodeGroupIds, sng.Id())
+			}
+			logger.V(2).Info("Found similar node groups", "nodeGroupsCount", len(similarNodeGroups), "ids", similarNodeGroupIds)
+		} else if o.autoscalingCtx.BalanceSimilarNodeGroups {
+			// if no similar node groups are found and the flag is enabled, log about it
+			logger.V(2).Info("No similar node groups found")
 		}
-		logger.V(2).Info("Found similar node groups", "nodeGroupsCount", len(similarNodeGroups), "ids", similarNodeGroupIds)
-	} else if o.autoscalingCtx.BalanceSimilarNodeGroups {
-		// if no similar node groups are found and the flag is enabled, log about it
-		logger.V(2).Info("No similar node groups found")
 	}
 
 	// Filter out similar node groups that already exceed their quota.
@@ -684,8 +720,8 @@ func (o *ScaleUpOrchestrator) balanceScaleUps(
 	targetNodeGroups := []cloudprovider.NodeGroup{nodeGroup}
 	targetNodeGroups = append(targetNodeGroups, similarNodeGroups...)
 
-	if len(targetNodeGroups) > 1 {
-		var names []string
+	if len(targetNodeGroups) > 1 && logger.V(1).Enabled() {
+		names := make([]string, 0, len(targetNodeGroups))
 		for _, ng := range targetNodeGroups {
 			names = append(names, ng.Id())
 		}
@@ -1048,7 +1084,7 @@ type scaleUpPlan struct {
 func (o *ScaleUpOrchestrator) prepareScaleUp(ctx context.Context, args scaleUpCtx) (scaleUpPlan, *status.ScaleUpStatus, errors.AutoscalerError) {
 	// Calculate expansion options
 	logger := klog.FromContext(ctx)
-	schedulablePodGroups := map[string][]estimator.PodEquivalenceGroup{}
+	schedulablePodGroups := make(map[string][]estimator.PodEquivalenceGroup, len(args.validNodeGroups))
 	var options []expander.Option
 
 	// This code here runs a simulation to see which pods can be scheduled on which node groups.
@@ -1056,8 +1092,14 @@ func (o *ScaleUpOrchestrator) prepareScaleUp(ctx context.Context, args scaleUpCt
 		schedulablePodGroups[nodeGroup.Id()] = o.SchedulablePodGroups(ctx, args.podEquivalenceGroups, nodeGroup, args.nodeInfos[nodeGroup.Id()])
 	}
 
+	var wave estimator.EstimationWaveLifecycle
+	defer func() {
+		if wave != nil {
+			wave.EndWave()
+		}
+	}()
 	for _, nodeGroup := range args.validNodeGroups {
-		option := o.ComputeExpansionOption(ctx, nodeGroup, schedulablePodGroups, args.nodeInfos, len(args.nodes), args.now, args.allOrNothing)
+		option := o.computeExpansionOptionWithWave(ctx, nodeGroup, schedulablePodGroups, args.nodeInfos, len(args.nodes), args.now, args.allOrNothing, &wave)
 		o.processors.BinpackingLimiter.MarkProcessed(o.autoscalingCtx, nodeGroup.Id())
 
 		if len(option.Pods) == 0 || option.NodeCount == 0 {

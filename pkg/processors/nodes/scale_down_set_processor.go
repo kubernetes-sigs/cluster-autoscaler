@@ -48,8 +48,8 @@ func NewCompositeScaleDownSetProcessor(orderedProcessorList []ScaleDownSetProces
 func (p *CompositeScaleDownSetProcessor) FilterUnremovableNodes(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, scaleDownCtx *ScaleDownContext, candidates []simulator.NodeToBeRemoved) ([]simulator.NodeToBeRemoved, []simulator.UnremovableNode) {
 	logger := klog.FromContext(ctx)
 	unremovableNodes := []simulator.UnremovableNode{}
-	nodesToBeRemoved := []simulator.NodeToBeRemoved{}
-	nodesToBeRemoved = append(nodesToBeRemoved, candidates...)
+	nodesToBeRemoved := make([]simulator.NodeToBeRemoved, len(candidates))
+	copy(nodesToBeRemoved, candidates)
 
 	for indx, p := range p.orderedProcessorList {
 		processorRemovableNodes, processorUnremovableNodes := p.FilterUnremovableNodes(ctx, autoscalingCtx, scaleDownCtx, nodesToBeRemoved)
@@ -86,17 +86,18 @@ type AtomicResizeFilteringProcessor struct {
 // first candidate, with nodes within each group in candidate order.
 func (p *AtomicResizeFilteringProcessor) FilterUnremovableNodes(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, scaleDownCtx *ScaleDownContext, candidates []simulator.NodeToBeRemoved) ([]simulator.NodeToBeRemoved, []simulator.UnremovableNode) {
 	logger := klog.FromContext(ctx)
-	nodesToBeRemoved := []simulator.NodeToBeRemoved{}
+	nodesToBeRemoved := make([]simulator.NodeToBeRemoved, 0, len(candidates))
 	unremovableNodes := []simulator.UnremovableNode{}
 
-	atomicQuota := klogx.NodesLoggingQuota()
-	standardQuota := klogx.NodesLoggingQuota()
-	nodesByGroupID := map[string][]simulator.NodeToBeRemoved{}
-	var atomicGroups []cloudprovider.NodeGroup
-	allNodes, err := allNodes(autoscalingCtx.ClusterSnapshot)
-	if err != nil {
-		logger.Error(err, "Failed to read all nodes from the cluster snapshot for filtering unremovable nodes")
+	klogV2Enabled := klog.V(2).Enabled()
+	var atomicQuota, standardQuota *klogx.Quota
+	if klogV2Enabled {
+		atomicQuota = klogx.NodesLoggingQuota()
+		standardQuota = klogx.NodesLoggingQuota()
 	}
+	var nodesByGroupID map[string][]simulator.NodeToBeRemoved
+	var atomicGroups []cloudprovider.NodeGroup
+	v4Enabled := logger.V(4).Enabled()
 
 	for _, node := range candidates {
 		nodeGroup, err := autoscalingCtx.CloudProvider.NodeGroupForNode(ctx, node.Node)
@@ -106,7 +107,9 @@ func (p *AtomicResizeFilteringProcessor) FilterUnremovableNodes(ctx context.Cont
 			continue
 		}
 		if nodeGroup == nil {
-			logger.V(4).Info("Node will not scale down, has no node group config.", "node", klog.KObj(node.Node))
+			if v4Enabled {
+				logger.V(4).Info("Node will not scale down, has no node group config.", "node", klog.KObj(node.Node))
+			}
 			unremovableNodes = append(unremovableNodes, simulator.UnremovableNode{Node: node.Node, Reason: simulator.NotAutoscaled})
 			continue
 		}
@@ -117,19 +120,30 @@ func (p *AtomicResizeFilteringProcessor) FilterUnremovableNodes(ctx context.Cont
 			continue
 		}
 		if autoscalingOptions != nil && autoscalingOptions.ZeroOrMaxNodeScaling {
-			klogx.V(2).UpTo(atomicQuota).Infof("Considering node %s for atomic scale down", node.Node.Name)
+			if klogV2Enabled {
+				klogx.V(2).UpTo(atomicQuota).Infof("Considering node %s for atomic scale down", node.Node.Name)
+			}
+			if nodesByGroupID == nil {
+				nodesByGroupID = make(map[string][]simulator.NodeToBeRemoved)
+			}
 			groupID := nodeGroup.Id()
 			if _, seen := nodesByGroupID[groupID]; !seen {
 				atomicGroups = append(atomicGroups, nodeGroup)
 			}
 			nodesByGroupID[groupID] = append(nodesByGroupID[groupID], node)
 		} else {
-			klogx.V(2).UpTo(standardQuota).Infof("Considering node %s for standard scale down", node.Node.Name)
+			if klogV2Enabled {
+				klogx.V(2).UpTo(standardQuota).Infof("Considering node %s for standard scale down", node.Node.Name)
+			}
 			nodesToBeRemoved = append(nodesToBeRemoved, node)
 		}
 	}
-	klogx.V(2).Over(atomicQuota).Infof("Considering %d other nodes for atomic scale down", -atomicQuota.Left())
-	klogx.V(2).Over(standardQuota).Infof("Considering %d other nodes for standard scale down", -atomicQuota.Left())
+	if klogV2Enabled {
+		klogx.V(2).Over(atomicQuota).Infof("Considering %d other nodes for atomic scale down", -atomicQuota.Left())
+		klogx.V(2).Over(standardQuota).Infof("Considering %d other nodes for standard scale down", -atomicQuota.Left())
+	}
+	var clusterNodes []*v1.Node
+	allNodesFetched := false
 	for _, nodeGroup := range atomicGroups {
 		consideredNodes := nodesByGroupID[nodeGroup.Id()]
 		ngSize, err := nodeGroup.TargetSize(ctx)
@@ -144,7 +158,15 @@ func (p *AtomicResizeFilteringProcessor) FilterUnremovableNodes(ctx context.Cont
 			logger.V(2).Info("Scheduling atomic scale down for all nodes from node group", "nodesCount", len(consideredNodes), "nodeGroupId", nodeGroup.Id())
 			nodesToBeRemoved = append(nodesToBeRemoved, consideredNodes...)
 		} else {
-			registeredNodes, err := p.getAllRegisteredNodesForNodeGroup(ctx, nodeGroup, allNodes)
+			if !allNodesFetched {
+				allNodesFetched = true
+				var err error
+				clusterNodes, err = allNodes(autoscalingCtx.ClusterSnapshot)
+				if err != nil {
+					logger.Error(err, "Failed to read all nodes from the cluster snapshot for filtering unremovable nodes")
+				}
+			}
+			registeredNodes, err := p.getAllRegisteredNodesForNodeGroup(ctx, nodeGroup, clusterNodes)
 			if err != nil {
 				logger.Error(err, "Failed to get registered nodes for node group", "nodeGroupId", nodeGroup.Id())
 				unremovableNodes = p.atomicScaleDownFailed(ctx, consideredNodes, ngSize, unremovableNodes, nodeGroup)
@@ -187,7 +209,7 @@ func (p *AtomicResizeFilteringProcessor) getAllRegisteredNodesForNodeGroup(ctx c
 	if err != nil {
 		return nil, err
 	}
-	nodeByNodeName := map[string]cloudprovider.Instance{}
+	nodeByNodeName := make(map[string]cloudprovider.Instance, len(allNodesInNodeGroup))
 	for _, node := range allNodesInNodeGroup {
 		nodeByNodeName[node.Id] = node
 	}

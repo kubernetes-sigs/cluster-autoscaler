@@ -171,8 +171,40 @@ func (a *Actuator) startDeletion(ctx context.Context, empty, drain []*apiv1.Node
 		waitTime := a.scaledownDelayCalculator.computeDelay(ctx, latencyTracker)
 		klog.FromContext(ctx).V(0).Info("Scale-down: Waiting before removing tainted nodes", "nodeCount", len(scaledDownNodes), "waitTime", waitTime)
 		time.Sleep(waitTime)
-		for _, bucket := range tainted.buckets {
-			go a.deleteNodesAsync(ctx, bucket, force)
+		// List pods once for the whole wave instead of once per bucket, and hand every bucket only the
+		// scheduled, non-expendable pods running on its own nodes. Pods on other nodes would be dropped by
+		// SetClusterState anyway.
+		bucketPods, listErr := a.scheduledPodsByBucket(tainted.buckets)
+		var wavePdbTracker pdb.RemainingPdbTracker
+		var pdbListErr error
+		if listErr == nil {
+			hasDrainBucket := false
+			for _, bucket := range tainted.buckets {
+				if bucket.Drain && len(bucket.Nodes) > 0 {
+					hasDrainBucket = true
+					break
+				}
+			}
+			if hasDrainBucket {
+				pdbs, err := a.autoscalingCtx.PodDisruptionBudgetLister().List()
+				if err != nil {
+					pdbListErr = err
+				} else {
+					tracker := pdb.NewBasicRemainingPdbTracker()
+					if err := tracker.SetPdbs(pdbs); err != nil {
+						pdbListErr = err
+					} else {
+						wavePdbTracker = tracker
+					}
+				}
+			}
+		}
+		for i, bucket := range tainted.buckets {
+			var pods []*apiv1.Pod
+			if listErr == nil {
+				pods = bucketPods[i]
+			}
+			go a.deleteNodesAsync(ctx, bucket, force, pods, listErr, wavePdbTracker, pdbListErr)
 		}
 	}()
 
@@ -354,7 +386,7 @@ func (a *Actuator) cleanTaintsSync(ctx context.Context, nodes []*apiv1.Node) {
 	})
 }
 
-func (a *Actuator) deleteNodesAsync(ctx context.Context, bucket *budgets.NodeGroupView, force bool) {
+func (a *Actuator) deleteNodesAsync(ctx context.Context, bucket *budgets.NodeGroupView, force bool, bucketPods []*apiv1.Pod, podListErr error, wavePdbTracker pdb.RemainingPdbTracker, pdbListErr error) {
 	nodes, nodeGroup, drain, batchSize := bucket.Nodes, bucket.Group, bucket.Drain, bucket.BatchSize
 	var remainingPdbTracker pdb.RemainingPdbTracker
 	var registry kube_util.ListerRegistry
@@ -363,7 +395,7 @@ func (a *Actuator) deleteNodesAsync(ctx context.Context, bucket *budgets.NodeGro
 		return
 	}
 
-	clusterSnapshot, err := a.createSnapshot(ctx, nodes)
+	clusterSnapshot, err := a.createSnapshot(ctx, nodes, bucketPods, podListErr)
 	if err != nil {
 		nodeDeleteResult := status.NodeDeleteResult{ResultType: status.NodeDeleteErrorInternal, Err: errors.NewAutoscalerErrorf(errors.InternalError, "createSnapshot returned error %v", err)}
 		for _, node := range nodes {
@@ -373,18 +405,16 @@ func (a *Actuator) deleteNodesAsync(ctx context.Context, bucket *budgets.NodeGro
 	}
 
 	if drain {
-		pdbs, err := a.autoscalingCtx.PodDisruptionBudgetLister().List()
-		if err != nil {
-			nodeDeleteResult := status.NodeDeleteResult{ResultType: status.NodeDeleteErrorInternal, Err: errors.NewAutoscalerErrorf(errors.InternalError, "podDisruptionBudgetLister.List returned error %v", err)}
+		if pdbListErr != nil {
+			nodeDeleteResult := status.NodeDeleteResult{ResultType: status.NodeDeleteErrorInternal, Err: errors.NewAutoscalerErrorf(errors.InternalError, "podDisruptionBudgetLister.List returned error %v", pdbListErr)}
 			for _, node := range nodes {
 				a.nodeDeletionScheduler.AbortNodeDeletionDueToError(ctx, node, nodeGroup.Id(), drain, "failed to fetch pod disruption budgets", nodeDeleteResult)
 			}
 			return
 		}
-		remainingPdbTracker = pdb.NewBasicRemainingPdbTracker()
-		if err := remainingPdbTracker.SetPdbs(pdbs); err != nil {
-			klog.FromContext(ctx).Error(err, "Failed to set pod disruption budgets for the drain, continuing with the ones set before the error")
-		}
+		// BasicRemainingPdbTracker is only read by GetPodsToMove (never mutated), so sharing the
+		// wave-level tracker across concurrent drain buckets avoids redundant lister/selector work.
+		remainingPdbTracker = wavePdbTracker
 		registry = a.autoscalingCtx.ListerRegistry
 	}
 
@@ -473,15 +503,46 @@ func (a *Actuator) taintNode(ctx context.Context, node *apiv1.Node) error {
 	return nil
 }
 
-func (a *Actuator) createSnapshot(ctx context.Context, nodes []*apiv1.Node) (clustersnapshot.ClusterSnapshot, error) {
-	snapshot := predicate.NewPredicateSnapshot(store.NewBasicSnapshotStore(), a.autoscalingCtx.FrameworkHandle, a.autoscalingCtx.DynamicResourceAllocationEnabled, a.autoscalingCtx.PredicateParallelism, a.autoscalingCtx.CSINodeAwareSchedulingEnabled, a.autoscalingCtx.SchedulerVerbosityOffset)
+// scheduledPodsByBucket lists all pods once and splits the scheduled, non-expendable ones by the bucket
+// owning the node they run on. Pods on nodes outside of all buckets are dropped. The relative order of
+// pods from the lister is preserved within every bucket.
+func (a *Actuator) scheduledPodsByBucket(buckets []*budgets.NodeGroupView) ([][]*apiv1.Pod, error) {
 	pods, err := a.autoscalingCtx.AllPodLister().List()
 	if err != nil {
 		return nil, err
 	}
+	nodeCount := 0
+	for _, bucket := range buckets {
+		nodeCount += len(bucket.Nodes)
+	}
+	bucketByNode := make(map[string]int, nodeCount)
+	for i, bucket := range buckets {
+		for _, node := range bucket.Nodes {
+			bucketByNode[node.Name] = i
+		}
+	}
+	result := make([][]*apiv1.Pod, len(buckets))
+	cutoff := a.autoscalingCtx.ExpendablePodsPriorityCutoff
+	for _, pod := range pods {
+		if pod.Spec.NodeName == "" || utils.IsExpendablePod(pod, cutoff) {
+			continue
+		}
+		if i, found := bucketByNode[pod.Spec.NodeName]; found {
+			result[i] = append(result[i], pod)
+		}
+	}
+	return result, nil
+}
 
-	scheduledPods := kube_util.ScheduledPods(pods)
-	nonExpendableScheduledPods := utils.FilterOutExpendablePods(scheduledPods, a.autoscalingCtx.ExpendablePodsPriorityCutoff)
+// createSnapshot builds a snapshot of the given nodes with the given pods, which are expected to be the
+// scheduled, non-expendable pods running on these nodes (see scheduledPodsByBucket). podListErr is the
+// error from listing the pods, if any.
+func (a *Actuator) createSnapshot(ctx context.Context, nodes []*apiv1.Node, pods []*apiv1.Pod, podListErr error) (clustersnapshot.ClusterSnapshot, error) {
+	if podListErr != nil {
+		return nil, podListErr
+	}
+	snapshot := predicate.NewPredicateSnapshot(store.NewBasicSnapshotStore(), a.autoscalingCtx.FrameworkHandle, a.autoscalingCtx.DynamicResourceAllocationEnabled, a.autoscalingCtx.PredicateParallelism, a.autoscalingCtx.CSINodeAwareSchedulingEnabled, a.autoscalingCtx.SchedulerVerbosityOffset)
+	var err error
 
 	var draSnapshot *drasnapshot.Snapshot
 	if a.autoscalingCtx.DynamicResourceAllocationEnabled && a.autoscalingCtx.DraProvider != nil {
@@ -499,7 +560,7 @@ func (a *Actuator) createSnapshot(ctx context.Context, nodes []*apiv1.Node) (clu
 		}
 	}
 
-	err = snapshot.SetClusterState(ctx, nodes, nonExpendableScheduledPods, draSnapshot, csiSnapshot)
+	err = snapshot.SetClusterState(ctx, nodes, pods, draSnapshot, csiSnapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -507,9 +568,23 @@ func (a *Actuator) createSnapshot(ctx context.Context, nodes []*apiv1.Node) (clu
 }
 
 func joinPodNames(pods []*apiv1.Pod) string {
-	var names []string
-	for _, pod := range pods {
-		names = append(names, pod.Name)
+	if len(pods) == 0 {
+		return ""
 	}
-	return strings.Join(names, ",")
+	if len(pods) == 1 {
+		return pods[0].Name
+	}
+	totalLen := len(pods) - 1
+	for _, pod := range pods {
+		totalLen += len(pod.Name)
+	}
+	var b strings.Builder
+	b.Grow(totalLen)
+	for i, pod := range pods {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(pod.Name)
+	}
+	return b.String()
 }
