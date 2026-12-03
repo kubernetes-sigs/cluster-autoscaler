@@ -19,6 +19,7 @@ package framework
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"k8s.io/client-go/informers"
@@ -26,6 +27,7 @@ import (
 	schedulerconfiglatest "k8s.io/kubernetes/pkg/scheduler/apis/config/latest"
 	schedulerimpl "k8s.io/kubernetes/pkg/scheduler/framework"
 	schedulerplugins "k8s.io/kubernetes/pkg/scheduler/framework/plugins"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodevolumelimits"
 	schedulerframeworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	schedulermetrics "k8s.io/kubernetes/pkg/scheduler/metrics"
@@ -81,10 +83,18 @@ func NewHandle(ctx context.Context, informerFactory informers.SharedInformerFact
 	initMetricsOnce.Do(func() {
 		schedulermetrics.InitMetrics()
 	})
+	// Reserve only runs to compute DRA allocations. VolumeBinding's Reserve would assume the pod's
+	// PVCs onto a simulated node in the informer-backed cache, and nothing ever unreserves them.
+	profile := schedConfig.Profiles[0].DeepCopy()
+	if profile.Plugins != nil {
+		reserve := &profile.Plugins.Reserve
+		reserve.Enabled = slices.DeleteFunc(reserve.Enabled, func(p schedulerconfig.Plugin) bool { return p.Name == names.VolumeBinding })
+		reserve.Disabled = append(reserve.Disabled, schedulerconfig.Plugin{Name: names.VolumeBinding})
+	}
 	framework, err := schedulerframeworkruntime.NewFramework(
 		ctx,
 		schedulerplugins.NewInTreeRegistry(),
-		&schedConfig.Profiles[0],
+		profile,
 		opts...,
 	)
 
