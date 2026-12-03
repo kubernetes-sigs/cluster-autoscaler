@@ -219,42 +219,42 @@ func TestRecalculateStateAfterNodeGroupSizeChanged(t *testing.T) {
 	ngName := "ng1"
 	testCases := []struct {
 		name                string
-		acceptableRange     AcceptableRange
+		initialRange        acceptableRange
 		readiness           Readiness
 		newTarget           int
 		scaleUpRequest      *ScaleUpRequest
-		wantAcceptableRange AcceptableRange
+		wantAcceptableRange acceptableRange
 		wantUpcoming        int
 	}{
 		{
 			name:                "failed scale up by 3 nodes",
-			acceptableRange:     AcceptableRange{MinNodes: 1, CurrentTarget: 4, MaxNodes: 4},
+			initialRange:        acceptableRange{minNodes: 1, currentTarget: 4},
 			readiness:           Readiness{Ready: make([]string, 1)},
 			newTarget:           1,
-			wantAcceptableRange: AcceptableRange{MinNodes: 1, CurrentTarget: 1, MaxNodes: 1},
+			wantAcceptableRange: acceptableRange{minNodes: 1, currentTarget: 1},
 			wantUpcoming:        0,
 		}, {
 			name:                "partially failed scale up",
-			acceptableRange:     AcceptableRange{MinNodes: 5, CurrentTarget: 7, MaxNodes: 8},
+			initialRange:        acceptableRange{minNodes: 5, currentTarget: 7},
 			readiness:           Readiness{Ready: make([]string, 5)},
 			newTarget:           6,
-			wantAcceptableRange: AcceptableRange{MinNodes: 5, CurrentTarget: 6, MaxNodes: 6},
+			wantAcceptableRange: acceptableRange{minNodes: 5, currentTarget: 6},
 			scaleUpRequest:      &ScaleUpRequest{Increase: 1},
 			wantUpcoming:        1,
 		}, {
 			name:                "scale up ongoing, no change",
-			acceptableRange:     AcceptableRange{MinNodes: 1, CurrentTarget: 4, MaxNodes: 4},
+			initialRange:        acceptableRange{minNodes: 1, currentTarget: 4},
 			readiness:           Readiness{Ready: make([]string, 1)},
 			newTarget:           4,
-			wantAcceptableRange: AcceptableRange{MinNodes: 1, CurrentTarget: 4, MaxNodes: 4},
+			wantAcceptableRange: acceptableRange{minNodes: 1, currentTarget: 4},
 			scaleUpRequest:      &ScaleUpRequest{Increase: 3},
 			wantUpcoming:        3,
 		}, {
 			name:                "no scale up, no change",
-			acceptableRange:     AcceptableRange{MinNodes: 4, CurrentTarget: 4, MaxNodes: 4},
+			initialRange:        acceptableRange{minNodes: 4, currentTarget: 4},
 			readiness:           Readiness{Ready: make([]string, 4)},
 			newTarget:           4,
-			wantAcceptableRange: AcceptableRange{MinNodes: 4, CurrentTarget: 4, MaxNodes: 4},
+			wantAcceptableRange: acceptableRange{minNodes: 4, currentTarget: 4},
 			wantUpcoming:        0,
 		},
 	}
@@ -265,7 +265,7 @@ func TestRecalculateStateAfterNodeGroupSizeChanged(t *testing.T) {
 
 			fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 			clusterState := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{}), &emptyTemplateNodeInfoRegistry{})
-			clusterState.acceptableRanges = map[string]AcceptableRange{ngName: tc.acceptableRange}
+			clusterState.acceptableRanges = map[string]acceptableRange{ngName: tc.initialRange}
 			clusterState.perNodeGroupReadiness = map[string]Readiness{ngName: tc.readiness}
 			if tc.scaleUpRequest != nil {
 				clusterState.scaleUpRequests = map[string]*ScaleUpRequest{ngName: tc.scaleUpRequest}
@@ -1535,7 +1535,7 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 		readiness       map[string]Readiness
 		scaleUpRequests map[string]*ScaleUpRequest
 
-		wantAcceptableRanges map[string]AcceptableRange
+		wantAcceptableRanges map[string]acceptableRange
 	}{
 		{
 			name: "No scale-ups",
@@ -1547,9 +1547,9 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 				"ng1": {Ready: make([]string, 10)},
 				"ng2": {Ready: make([]string, 20)},
 			},
-			wantAcceptableRanges: map[string]AcceptableRange{
-				"ng1": {MinNodes: 10, MaxNodes: 10, CurrentTarget: 10},
-				"ng2": {MinNodes: 20, MaxNodes: 20, CurrentTarget: 20},
+			wantAcceptableRanges: map[string]acceptableRange{
+				"ng1": {minNodes: 10, currentTarget: 10},
+				"ng2": {minNodes: 20, currentTarget: 20},
 			},
 		},
 		{
@@ -1566,9 +1566,9 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 				"ng1": {Increase: 3},
 				"ng2": {Increase: 5},
 			},
-			wantAcceptableRanges: map[string]AcceptableRange{
-				"ng1": {MinNodes: 7, MaxNodes: 10, CurrentTarget: 10},
-				"ng2": {MinNodes: 15, MaxNodes: 20, CurrentTarget: 20},
+			wantAcceptableRanges: map[string]acceptableRange{
+				"ng1": {minNodes: 7, currentTarget: 10},
+				"ng2": {minNodes: 15, currentTarget: 20},
 			},
 		},
 		{
@@ -1581,9 +1581,9 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 				"ng1": {Ready: make([]string, 8), Unregistered: make([]string, 2)},
 				"ng2": {Ready: make([]string, 17), Unregistered: make([]string, 3)},
 			},
-			wantAcceptableRanges: map[string]AcceptableRange{
-				"ng1": {MinNodes: 10, MaxNodes: 10, CurrentTarget: 10},
-				"ng2": {MinNodes: 20, MaxNodes: 20, CurrentTarget: 20},
+			wantAcceptableRanges: map[string]acceptableRange{
+				"ng1": {minNodes: 10, currentTarget: 10},
+				"ng2": {minNodes: 20, currentTarget: 20},
 			},
 		},
 		{
@@ -1596,9 +1596,9 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 				"ng1": {Ready: make([]string, 8), LongUnregistered: make([]string, 2)},
 				"ng2": {Ready: make([]string, 17), LongUnregistered: make([]string, 3)},
 			},
-			wantAcceptableRanges: map[string]AcceptableRange{
-				"ng1": {MinNodes: 8, MaxNodes: 10, CurrentTarget: 10},
-				"ng2": {MinNodes: 17, MaxNodes: 20, CurrentTarget: 20},
+			wantAcceptableRanges: map[string]acceptableRange{
+				"ng1": {minNodes: 8, currentTarget: 10},
+				"ng2": {minNodes: 17, currentTarget: 20},
 			},
 		},
 		{
@@ -1615,9 +1615,9 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 				"ng1": {Increase: 3},
 				"ng2": {Increase: 5},
 			},
-			wantAcceptableRanges: map[string]AcceptableRange{
-				"ng1": {MinNodes: 5, MaxNodes: 10, CurrentTarget: 10},
-				"ng2": {MinNodes: 11, MaxNodes: 20, CurrentTarget: 20},
+			wantAcceptableRanges: map[string]acceptableRange{
+				"ng1": {minNodes: 5, currentTarget: 10},
+				"ng2": {minNodes: 11, currentTarget: 20},
 			},
 		},
 	}
@@ -1647,7 +1647,7 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 	testCases := []struct {
 		name string
 
-		acceptableRanges map[string]AcceptableRange
+		acceptableRanges map[string]acceptableRange
 		readiness        map[string]Readiness
 		incorrectSizes   map[string]IncorrectNodeGroupSize
 
@@ -1655,9 +1655,9 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 	}{
 		{
 			name: "node groups with correct sizes",
-			acceptableRanges: map[string]AcceptableRange{
-				"ng1": {CurrentTarget: 10},
-				"ng2": {CurrentTarget: 20},
+			acceptableRanges: map[string]acceptableRange{
+				"ng1": {currentTarget: 10},
+				"ng2": {currentTarget: 20},
 			},
 			readiness: map[string]Readiness{
 				"ng1": {Registered: make([]string, 10)},
@@ -1668,9 +1668,9 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 		},
 		{
 			name: "node groups with correct sizes after not being correct sized",
-			acceptableRanges: map[string]AcceptableRange{
-				"ng1": {CurrentTarget: 10},
-				"ng2": {CurrentTarget: 20},
+			acceptableRanges: map[string]acceptableRange{
+				"ng1": {currentTarget: 10},
+				"ng2": {currentTarget: 20},
 			},
 			readiness: map[string]Readiness{
 				"ng1": {Registered: make([]string, 10)},
@@ -1684,9 +1684,9 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 		},
 		{
 			name: "node groups below the target size",
-			acceptableRanges: map[string]AcceptableRange{
-				"ng1": {CurrentTarget: 10},
-				"ng2": {CurrentTarget: 20},
+			acceptableRanges: map[string]acceptableRange{
+				"ng1": {currentTarget: 10},
+				"ng2": {currentTarget: 20},
 			},
 			readiness: map[string]Readiness{
 				"ng1": {Registered: make([]string, 8)},
@@ -1700,9 +1700,9 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 		},
 		{
 			name: "node groups above the target size",
-			acceptableRanges: map[string]AcceptableRange{
-				"ng1": {CurrentTarget: 10},
-				"ng2": {CurrentTarget: 20},
+			acceptableRanges: map[string]acceptableRange{
+				"ng1": {currentTarget: 10},
+				"ng2": {currentTarget: 20},
 			},
 			readiness: map[string]Readiness{
 				"ng1": {Registered: make([]string, 12)},
@@ -1716,9 +1716,9 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 		},
 		{
 			name: "node groups below the target size with changed delta",
-			acceptableRanges: map[string]AcceptableRange{
-				"ng1": {CurrentTarget: 10},
-				"ng2": {CurrentTarget: 20},
+			acceptableRanges: map[string]acceptableRange{
+				"ng1": {currentTarget: 10},
+				"ng2": {currentTarget: 20},
 			},
 			readiness: map[string]Readiness{
 				"ng1": {Registered: make([]string, 8)},
@@ -1735,9 +1735,9 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 		},
 		{
 			name: "node groups below the target size with the same delta",
-			acceptableRanges: map[string]AcceptableRange{
-				"ng1": {CurrentTarget: 10},
-				"ng2": {CurrentTarget: 20},
+			acceptableRanges: map[string]acceptableRange{
+				"ng1": {currentTarget: 10},
+				"ng2": {currentTarget: 20},
 			},
 			readiness: map[string]Readiness{
 				"ng1": {Registered: make([]string, 8)},
@@ -1754,9 +1754,9 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 		},
 		{
 			name: "node groups below the target size with short unregistered nodes",
-			acceptableRanges: map[string]AcceptableRange{
-				"ng1": {CurrentTarget: 10},
-				"ng2": {CurrentTarget: 20},
+			acceptableRanges: map[string]acceptableRange{
+				"ng1": {currentTarget: 10},
+				"ng2": {currentTarget: 20},
 			},
 			readiness: map[string]Readiness{
 				"ng1": {Registered: make([]string, 8), Unregistered: make([]string, 2)},
@@ -1769,9 +1769,9 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 		},
 		{
 			name: "node groups below the target size with long unregistered nodes",
-			acceptableRanges: map[string]AcceptableRange{
-				"ng1": {CurrentTarget: 10},
-				"ng2": {CurrentTarget: 20},
+			acceptableRanges: map[string]acceptableRange{
+				"ng1": {currentTarget: 10},
+				"ng2": {currentTarget: 20},
 			},
 			readiness: map[string]Readiness{
 				"ng1": {Registered: make([]string, 8), LongUnregistered: make([]string, 2)},
@@ -1784,9 +1784,9 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 		},
 		{
 			name: "node groups below the target size with various unregistered nodes",
-			acceptableRanges: map[string]AcceptableRange{
-				"ng1": {CurrentTarget: 10},
-				"ng2": {CurrentTarget: 20},
+			acceptableRanges: map[string]acceptableRange{
+				"ng1": {currentTarget: 10},
+				"ng2": {currentTarget: 20},
 			},
 			readiness: map[string]Readiness{
 				"ng1": {Registered: make([]string, 8), Unregistered: make([]string, 1), LongUnregistered: make([]string, 1)},
@@ -1802,8 +1802,8 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			provider := testprovider.NewTestCloudProviderBuilder().Build()
-			for nodeGroupName, acceptableRange := range tc.acceptableRanges {
-				provider.AddNodeGroup(nodeGroupName, 0, 1000, acceptableRange.CurrentTarget)
+			for nodeGroupName, accRange := range tc.acceptableRanges {
+				provider.AddNodeGroup(nodeGroupName, 0, 1000, accRange.currentTarget)
 			}
 
 			clusterState := &ClusterStateRegistry{
