@@ -76,12 +76,15 @@ func TestStaticAutoscaler_NodeWithoutCSINodeIsUpcoming(t *testing.T) {
 	nodeGroup := "csi-ng"
 	storageClass := "sc-pd"
 	startupTimeout := 5 * time.Minute
+	// Shorter than ScaleDownUnreadyTime so the timed-out first node is still present when the second scales up.
+	backoff := 30 * time.Second
 
 	options := integration.NewTestConfig().
 		WithOverrides(
 			integration.WithCSINodeAwareScheduling(),
 			integration.WithMaxNodeStartupTime(startupTimeout),
 			integration.WithMaxNodeProvisionTime(startupTimeout),
+			integration.WithNodeGroupBackoffDuration(backoff),
 		).
 		ResolveOptions()
 
@@ -125,10 +128,15 @@ func TestStaticAutoscaler_NodeWithoutCSINodeIsUpcoming(t *testing.T) {
 		synctestutils.MustRunOnceAfter(ctx, t, autoscaler, time.Second)
 		assert.Equal(t, 1, fetchTargetSize(), "CA shouldn't scale up while the node without CSINode is upcoming")
 
-		// Past MaxNodeStartupTime the first node is unready and no longer substituted.
-		// CA scales up second node and soft-taints the first node as deletion candidate.
+		// Past MaxNodeStartupTime the first node is unready and no longer substituted. It failed to start, so the
+		// NodeGroup is backed off instead of being scaled up again right away, and CA soft-taints the first node as
+		// a deletion candidate.
 		synctestutils.MustRunOnceAfter(ctx, t, autoscaler, startupTimeout)
-		assert.Equal(t, 2, fetchTargetSize(), "CA should scale up one more node once the Node without CSINode stops being upcoming")
+		assert.Equal(t, 1, fetchTargetSize(), "CA shouldn't scale up the NodeGroup right after its Node failed to start")
+
+		// Once the backoff ends, autoscaler goes for another scale up.
+		synctestutils.MustRunOnceAfter(ctx, t, autoscaler, backoff+time.Second)
+		assert.Equal(t, 2, fetchTargetSize(), "CA should scale up one more node once the NodeGroup is no longer backed off")
 
 		// The second (untainted) node reports CSI driver and becomes ready, stopping further scale-ups.
 		// The first node is scaled down after 3*startupTimeout (> ScaleDownUnreadyTime).
