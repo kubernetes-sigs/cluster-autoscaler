@@ -23,8 +23,11 @@ import (
 // FilterOutExpendablePods filters out expendable pods.
 func FilterOutExpendablePods(pods []*apiv1.Pod, expendablePodsPriorityCutoff int) []*apiv1.Pod {
 	var result []*apiv1.Pod
-	for _, pod := range pods {
+	for i, pod := range pods {
 		if !IsExpendablePod(pod, expendablePodsPriorityCutoff) {
+			if result == nil {
+				result = make([]*apiv1.Pod, 0, len(pods)-i)
+			}
 			result = append(result, pod)
 		}
 	}

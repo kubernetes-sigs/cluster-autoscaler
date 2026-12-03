@@ -73,3 +73,45 @@ func TestGetReadiness(t *testing.T) {
 		})
 	}
 }
+
+func TestTrimForAutoscalerNonAliasing(t *testing.T) {
+	origNode := BuildTestNode("n-trim", 1000, 1000)
+	origNode.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kubelet"}}
+	origNode.Status.Images = []apiv1.ContainerImage{{Names: []string{"img:latest"}}}
+	origNode.Annotations = map[string]string{
+		apiv1.LastAppliedConfigAnnotation: `{"big":"json"}`,
+		"keep":                            "yes",
+	}
+
+	got, err := TrimNodeForAutoscaler(origNode)
+	assert.NoError(t, err)
+	trimmedNode := got.(*apiv1.Node)
+	assert.NotSame(t, origNode, trimmedNode)
+	assert.Nil(t, trimmedNode.ManagedFields)
+	assert.Nil(t, trimmedNode.Status.Images)
+	assert.Equal(t, map[string]string{"keep": "yes"}, trimmedNode.Annotations)
+	// Original object and its annotations map remain untouched.
+	assert.Len(t, origNode.ManagedFields, 1)
+	assert.Len(t, origNode.Status.Images, 1)
+	assert.Contains(t, origNode.Annotations, apiv1.LastAppliedConfigAnnotation)
+
+	// Already-clean node passes through without allocation.
+	got2, err := TrimNodeForAutoscaler(trimmedNode)
+	assert.NoError(t, err)
+	assert.Same(t, trimmedNode, got2)
+
+	origPod := BuildTestPod("p-trim", 100, 100)
+	origPod.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "ctrl"}}
+	origPod.Annotations = map[string]string{
+		apiv1.LastAppliedConfigAnnotation: `{"big":"json"}`,
+		"k":                               "v",
+	}
+	gotPod, err := TrimPodForAutoscaler(origPod)
+	assert.NoError(t, err)
+	trimmedPod := gotPod.(*apiv1.Pod)
+	assert.NotSame(t, origPod, trimmedPod)
+	assert.Nil(t, trimmedPod.ManagedFields)
+	assert.Equal(t, map[string]string{"k": "v"}, trimmedPod.Annotations)
+	assert.Len(t, origPod.ManagedFields, 1)
+	assert.Contains(t, origPod.Annotations, apiv1.LastAppliedConfigAnnotation)
+}
