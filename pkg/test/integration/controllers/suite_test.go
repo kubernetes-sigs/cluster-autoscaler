@@ -17,7 +17,12 @@ limitations under the License.
 package controllers
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,6 +30,10 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/autoscaler/cluster-autoscaler/apis"
+	capacitybuffer "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	clockutil "k8s.io/utils/clock"
@@ -34,8 +43,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	sigsyaml "sigs.k8s.io/yaml"
 
-	capacitybuffer "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned"
 	"sigs.k8s.io/cluster-autoscaler/pkg/builder"
 	cbapi "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
 	cbclient "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/client"
@@ -70,9 +79,12 @@ var _ = BeforeSuite(func() {
 	ctx, cancel = context.WithCancel(context.Background())
 
 	By("bootstrapping test environment")
+	crds, err := decodeEmbeddedCRDs(apis.AllCRDs)
+	Expect(err).NotTo(HaveOccurred())
+
 	testEnv = &envtest.Environment{
+		CRDs: crds,
 		CRDDirectoryPaths: []string{
-			filepath.Join("..", "..", "..", "apis", "config", "crd"),
 			// Test only kinds, e.g. a custom scalable resource for dynamic watches.
 			filepath.Join("testdata", "crd"),
 		},
@@ -83,7 +95,6 @@ var _ = BeforeSuite(func() {
 		testEnv.BinaryAssetsDirectory = binaryDir
 	}
 
-	var err error
 	cfg, err = testEnv.Start()
 	Expect(err).NotTo(HaveOccurred())
 	Expect(cfg).NotTo(BeNil())
@@ -168,4 +179,43 @@ func getFirstFoundEnvTestBinaryDir() string {
 		}
 	}
 	return ""
+}
+
+func decodeEmbeddedCRDs(rawCRDs [][]byte) ([]*apiextensionsv1.CustomResourceDefinition, error) {
+	var crds []*apiextensionsv1.CustomResourceDefinition
+	for i, raw := range rawCRDs {
+		reader := k8syaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(raw)))
+		for {
+			doc, err := reader.Read()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("reading embedded CRD manifest %d: %w", i, err)
+			}
+
+			var rawObj any
+			if err := sigsyaml.Unmarshal(doc, &rawObj); err != nil {
+				return nil, fmt.Errorf("parsing embedded CRD manifest %d: %w", i, err)
+			}
+			if rawObj == nil {
+				// Skip empty or comment-only YAML documents (e.g., leading "---" separators).
+				continue
+			}
+
+			crd := &apiextensionsv1.CustomResourceDefinition{}
+			if err := sigsyaml.Unmarshal(doc, crd); err != nil {
+				return nil, fmt.Errorf("unmarshaling embedded CRD manifest %d: %w", i, err)
+			}
+			if crd.APIVersion != apiextensionsv1.SchemeGroupVersion.String() || crd.Kind != "CustomResourceDefinition" || crd.Name == "" || crd.Spec.Group == "" || crd.Spec.Names.Kind == "" {
+				return nil, fmt.Errorf("embedded YAML document in manifest %d is not a valid CustomResourceDefinition (apiVersion=%q, kind=%q, name=%q, group=%q, spec.names.kind=%q)",
+					i, crd.APIVersion, crd.Kind, crd.Name, crd.Spec.Group, crd.Spec.Names.Kind)
+			}
+			crds = append(crds, crd)
+		}
+	}
+	if len(crds) == 0 {
+		return nil, errors.New("no CRDs decoded from embedded manifests")
+	}
+	return crds, nil
 }

@@ -17,7 +17,6 @@ between them. This change is expected to take significant time, and can be track
 This repo is still in the last steps of being split away from [the kubernetes/autoscaler repo](https://github.com/kubernetes/autoscaler/tree/master/cluster-autoscaler).
 
 Most of the files/directories have already been split and are in the correct repo, but some are temporarily duplicated between the 2 repos. If you want to modify any of the following paths, you must do so in the other repo - the files here are just mirrors:
-* `pkg/apis`
 * `pkg/cloudprovider/azure`
 * `pkg/cloudprovider/gce`
 * `pkg/proposals` and other files containing documentation
