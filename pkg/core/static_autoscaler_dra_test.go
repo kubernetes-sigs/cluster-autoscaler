@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
@@ -42,10 +43,10 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
 	scaledownstatus "sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/status"
-	"sigs.k8s.io/cluster-autoscaler/pkg/estimator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
+	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
 
@@ -383,6 +384,9 @@ func TestStaticAutoscalerDynamicResources(t *testing.T) {
 			mocks.daemonSetLister.On("List", labels.Everything()).Return([]*appsv1.DaemonSet{}, nil)
 			mocks.podDisruptionBudgetLister.On("List").Return([]*policyv1.PodDisruptionBudget{}, nil)
 			mocks.allPodLister.On("List").Return(allPods, nil)
+			var err error
+			mocks.replicaSetLister, err = kube_util.NewTestReplicaSetLister(replicaSetsForPods(allPods))
+			require.NoError(t, err)
 			for nodeGroup, delta := range tc.expectedScaleUps {
 				mocks.onScaleUp.On("ScaleUp", nodeGroup, delta).Return(nil).Once()
 			}
@@ -396,32 +400,24 @@ func TestStaticAutoscalerDynamicResources(t *testing.T) {
 			mocks.resourceSliceLister = &fakeAllObjectsLister[*resourceapi.ResourceSlice]{objects: allResourceSlices}
 			mocks.deviceClassLister = &fakeAllObjectsLister[*resourceapi.DeviceClass]{objects: []*resourceapi.DeviceClass{defaultDeviceClass}}
 
+			opts := config.DefaultAutoscalingOptions()
+			opts.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+			opts.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+			opts.NodeGroupDefaults.ScaleDownUtilizationThreshold = 0.7
+			opts.NodeGroupDefaults.MaxNodeProvisionTime = time.Hour
+			opts.MaxBinpackingTime = 1 * time.Hour
+			opts.MaxNodeGroupBinpackingDuration = 1 * time.Hour
+			opts.ScaleDownSimulationTimeout = 1 * time.Hour
+			opts.OkTotalUnreadyCount = 9999999
+			opts.MaxTotalUnreadyPercentage = 1.0
+			opts.MaxDrainParallelism = 10
+			opts.NodeDeleteDelayAfterTaint = 1 * time.Millisecond
+			opts.MaxNodesTotal = 1000
+			opts.MaxCoresTotal = 1000
+			opts.MaxMemoryTotal = 100000000
+
 			setupConfig := &autoscalerSetupConfig{
-				autoscalingOptions: config.AutoscalingOptions{
-					NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-						ScaleDownUnneededTime:         time.Minute,
-						ScaleDownUnreadyTime:          time.Minute,
-						ScaleDownUtilizationThreshold: 0.7,
-						MaxNodeProvisionTime:          time.Hour,
-					},
-					EstimatorName:                    estimator.BinpackingEstimatorName,
-					MaxBinpackingTime:                1 * time.Hour,
-					MaxNodeGroupBinpackingDuration:   1 * time.Hour,
-					ScaleDownSimulationTimeout:       1 * time.Hour,
-					OkTotalUnreadyCount:              9999999,
-					MaxTotalUnreadyPercentage:        1.0,
-					ScaleDownEnabled:                 true,
-					MaxScaleDownParallelism:          10,
-					MaxDrainParallelism:              10,
-					MaxConcurrentNodesTainting:       5,
-					NodeDeletionBatcherInterval:      0 * time.Second,
-					NodeDeleteDelayAfterTaint:        1 * time.Millisecond,
-					MaxNodesTotal:                    1000,
-					MaxCoresTotal:                    1000,
-					MaxMemoryTotal:                   100000000,
-					ScaleUpFromZero:                  true,
-					DynamicResourceAllocationEnabled: true,
-				},
+				autoscalingOptions:     opts,
 				nodeGroups:             nodeGroups,
 				nodeStateUpdateTime:    now,
 				mocks:                  mocks,
@@ -455,7 +451,10 @@ func TestStaticAutoscalerDynamicResources(t *testing.T) {
 			}
 
 			if len(tc.expectedNoScaleUps) > 0 || len(tc.expectedNoScaleDowns) > 0 {
-				err = autoscaler.RunOnce(t.Context(), now.Add(4*time.Minute))
+				// Advance time from the previous RunOnce at now+2m past UnremovableNodeRecheckTimeout (5m)
+				// so unremovable nodes are not reported as RecentlyUnremovable.
+				// 1st loop: t = now+2m -> unremovableTimeout = (now+2m)+5m = 7m
+				err = autoscaler.RunOnce(t.Context(), now.Add(7*time.Minute))
 				assert.NoError(t, err)
 
 				for _, noScaleUp := range tc.expectedNoScaleUps {

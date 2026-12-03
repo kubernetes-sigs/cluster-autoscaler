@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
-	"sigs.k8s.io/cluster-autoscaler/pkg/estimator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/annotations"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
@@ -76,28 +75,24 @@ func TestStaticAutoscalerSalvoScaleUp(t *testing.T) {
 		mocks.daemonSetLister.On("List", labels.Everything()).Return([]*appsv1.DaemonSet{}, nil).Once()
 		mocks.podDisruptionBudgetLister.On("List").Return([]*policyv1.PodDisruptionBudget{}, nil).Once()
 
+		opts := config.DefaultAutoscalingOptions()
+		opts.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+		opts.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+		opts.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+		opts.EnforceNodeGroupMinSize = true
+		opts.MaxNodeGroupBinpackingDuration = 1 * time.Second
+		opts.MaxNodesTotal = 10
+		opts.MaxCoresTotal = 100
+		opts.MaxMemoryTotal = 100000
+		opts.SalvoScaleUp = salvoEnabled
+		opts.SalvoScaleUpBudget = salvoBudget
+
 		autoscaler, err := setupAutoscaler(&autoscalerSetupConfig{
 			nodeGroups: []*nodeGroup{
 				{name: "ng1", nodes: []*apiv1.Node{n1}, template: tni1, min: 1, max: 10},
 				{name: "ng2", nodes: []*apiv1.Node{n2}, template: tni2, min: 1, max: 10},
 			},
-			autoscalingOptions: config.AutoscalingOptions{
-				NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-					ScaleDownUnneededTime:         time.Minute,
-					ScaleDownUnreadyTime:          time.Minute,
-					ScaleDownUtilizationThreshold: 0.5,
-					MaxNodeProvisionTime:          10 * time.Second,
-				},
-				EstimatorName:           estimator.BinpackingEstimatorName,
-				EnforceNodeGroupMinSize: true,
-
-				MaxNodesTotal:                  10,
-				MaxCoresTotal:                  100,
-				MaxMemoryTotal:                 100000,
-				MaxNodeGroupBinpackingDuration: 1 * time.Second,
-				SalvoScaleUp:                   salvoEnabled,
-				SalvoScaleUpBudget:             salvoBudget,
-			},
+			autoscalingOptions: opts,
 			clusterStateConfig: clusterstate.ClusterStateRegistryConfig{
 				OkTotalUnreadyCount: 1,
 			},

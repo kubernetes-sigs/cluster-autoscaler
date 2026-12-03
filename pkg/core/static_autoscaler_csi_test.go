@@ -40,7 +40,6 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	sdplanner "sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/planner"
-	"sigs.k8s.io/cluster-autoscaler/pkg/estimator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/predicate"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/store"
@@ -48,6 +47,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/drainability/rules"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/options"
+	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
 
@@ -252,6 +252,8 @@ func TestStaticAutoscalerCSI(t *testing.T) {
 			mocks.daemonSetLister.On("List", labels.Everything()).Return([]*appsv1.DaemonSet{}, nil)
 			mocks.podDisruptionBudgetLister.On("List").Return([]*policyv1.PodDisruptionBudget{}, nil)
 			mocks.allPodLister.On("List").Return(allPods, nil)
+			mocks.replicaSetLister, err = kube_util.NewTestReplicaSetLister(replicaSetsForPods(allPods))
+			require.NoError(t, err)
 			for nodeGroup, delta := range tc.expectedScaleUps {
 				mocks.onScaleUp.On("ScaleUp", nodeGroup, delta).Return(nil).Once()
 			}
@@ -265,33 +267,25 @@ func TestStaticAutoscalerCSI(t *testing.T) {
 				}
 			}
 
+			opts := config.DefaultAutoscalingOptions()
+			opts.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+			opts.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+			opts.NodeGroupDefaults.ScaleDownUtilizationThreshold = 0.7
+			opts.NodeGroupDefaults.MaxNodeProvisionTime = time.Hour
+			opts.MaxBinpackingTime = 1 * time.Hour
+			opts.MaxNodeGroupBinpackingDuration = 1 * time.Hour
+			opts.ScaleDownSimulationTimeout = 1 * time.Hour
+			opts.OkTotalUnreadyCount = 9999999
+			opts.MaxTotalUnreadyPercentage = 1.0
+			opts.MaxDrainParallelism = 10
+			opts.NodeDeleteDelayAfterTaint = 1 * time.Millisecond
+			opts.MaxNodesTotal = 1000
+			opts.MaxCoresTotal = 1000
+			opts.MaxMemoryTotal = 100000000
+			opts.PredicateParallelism = 1
+
 			setupConfig := &autoscalerSetupConfig{
-				autoscalingOptions: config.AutoscalingOptions{
-					NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-						ScaleDownUnneededTime:         time.Minute,
-						ScaleDownUnreadyTime:          time.Minute,
-						ScaleDownUtilizationThreshold: 0.7,
-						MaxNodeProvisionTime:          time.Hour,
-					},
-					EstimatorName:                  estimator.BinpackingEstimatorName,
-					MaxBinpackingTime:              1 * time.Hour,
-					MaxNodeGroupBinpackingDuration: 1 * time.Hour,
-					ScaleDownSimulationTimeout:     1 * time.Hour,
-					OkTotalUnreadyCount:            9999999,
-					MaxTotalUnreadyPercentage:      1.0,
-					ScaleDownEnabled:               true,
-					MaxScaleDownParallelism:        10,
-					MaxDrainParallelism:            10,
-					MaxConcurrentNodesTainting:     5,
-					NodeDeletionBatcherInterval:    0 * time.Second,
-					NodeDeleteDelayAfterTaint:      1 * time.Millisecond,
-					MaxNodesTotal:                  1000,
-					MaxCoresTotal:                  1000,
-					MaxMemoryTotal:                 100000000,
-					ScaleUpFromZero:                true,
-					CSINodeAwareSchedulingEnabled:  true,
-					PredicateParallelism:           1,
-				},
+				autoscalingOptions:     opts,
 				nodeGroups:             nodeGroups,
 				nodeStateUpdateTime:    now,
 				mocks:                  mocks,
