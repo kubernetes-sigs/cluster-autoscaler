@@ -272,6 +272,7 @@ type commonMocks struct {
 	allPodLister              *podListerMock
 	podDisruptionBudgetLister *podDisruptionBudgetListerMock
 	daemonSetLister           *daemonSetListerMock
+	replicaSetLister          v1appslister.ReplicaSetLister
 	nodeDeletionTracker       *deletiontracker.NodeDeletionTracker
 
 	resourceClaimLister *fakeAllObjectsLister[*resourceapi.ResourceClaim]
@@ -283,12 +284,14 @@ type commonMocks struct {
 }
 
 func newCommonMocks() *commonMocks {
+	rsLister, _ := kubernetes.NewTestReplicaSetLister(nil)
 	return &commonMocks{
 		readyNodeLister:           kubernetes.NewTestNodeLister(nil),
 		allNodeLister:             kubernetes.NewTestNodeLister(nil),
 		allPodLister:              &podListerMock{},
 		podDisruptionBudgetLister: &podDisruptionBudgetListerMock{},
 		daemonSetLister:           &daemonSetListerMock{},
+		replicaSetLister:          rsLister,
 		onScaleUp:                 &onScaleUpMock{},
 		onScaleDown:               &onScaleDownMock{},
 		resourceClaimLister:       &fakeAllObjectsLister[*resourceapi.ResourceClaim]{},
@@ -335,15 +338,22 @@ func setupCloudProvider(config *autoscalerSetupConfig) (*testprovider.TestCloudP
 }
 
 func applySaneDefaultOpts(autoscalingOptions *config.AutoscalingOptions) {
-	autoscalingOptions.MaxScaleDownParallelism = 10
-	autoscalingOptions.MaxDrainParallelism = 1
-	autoscalingOptions.MaxConcurrentNodesTainting = 5
-	autoscalingOptions.NodeDeletionBatcherInterval = 0 * time.Second
 	autoscalingOptions.NodeDeleteDelayAfterTaint = 1 * time.Second
 	autoscalingOptions.ScaleDownSimulationTimeout = 10 * time.Second
-	autoscalingOptions.SkipNodesWithSystemPods = true
-	autoscalingOptions.SkipNodesWithLocalStorage = true
-	autoscalingOptions.SkipNodesWithCustomControllerPods = true
+}
+
+func replicaSetsForPods(pods []*apiv1.Pod) []*appsv1.ReplicaSet {
+	var rss []*appsv1.ReplicaSet
+	for _, p := range pods {
+		for _, ref := range p.OwnerReferences {
+			if ref.Kind == "ReplicaSet" {
+				rss = append(rss, &appsv1.ReplicaSet{
+					ObjectMeta: metav1.ObjectMeta{Name: ref.Name, Namespace: p.Namespace},
+				})
+			}
+		}
+	}
+	return rss
 }
 
 func setupAutoscaler(config *autoscalerSetupConfig) (*StaticAutoscaler, error) {
@@ -360,7 +370,7 @@ func setupAutoscaler(config *autoscalerSetupConfig) (*StaticAutoscaler, error) {
 	// Create all necessary autoscaler dependencies, applying the mocks from config.
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 	listerRegistry := kubernetes.NewListerRegistry(config.mocks.allNodeLister, config.mocks.readyNodeLister, config.mocks.allPodLister,
-		config.mocks.podDisruptionBudgetLister, config.mocks.daemonSetLister, nil, nil, nil, nil)
+		config.mocks.podDisruptionBudgetLister, config.mocks.daemonSetLister, nil, nil, config.mocks.replicaSetLister, nil)
 
 	if !config.optionsBlockDefaulting {
 		// Apply sane default options that make testing scale-down etc. possible - if not explicitly stated in the config that this is not desired.
@@ -460,6 +470,16 @@ func TestStaticAutoscalerRunOnceContinuesScalingAfterError(t *testing.T) {
 			mocks.daemonSetLister.On("List", labels.Everything()).Return([]*appsv1.DaemonSet{}, nil).Once()
 			mocks.podDisruptionBudgetLister.On("List").Return([]*policyv1.PodDisruptionBudget{}, nil).Once()
 
+			opts := config.DefaultAutoscalingOptions()
+			opts.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+			opts.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+			opts.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+			opts.EnforceNodeGroupMinSize = true
+			opts.MaxNodeGroupBinpackingDuration = 1 * time.Second
+			opts.MaxNodesTotal = 10
+			opts.MaxCoresTotal = 10
+			opts.MaxMemoryTotal = 100000
+
 			setupConfig := &autoscalerSetupConfig{
 				nodeGroups: []*nodeGroup{{
 					name:     "ng1",
@@ -469,24 +489,10 @@ func TestStaticAutoscalerRunOnceContinuesScalingAfterError(t *testing.T) {
 					max:      10,
 				}},
 				nodeStateUpdateTime: now,
-				autoscalingOptions: config.AutoscalingOptions{
-					NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-						ScaleDownUnneededTime:         time.Minute,
-						ScaleDownUnreadyTime:          time.Minute,
-						ScaleDownUtilizationThreshold: 0.5,
-						MaxNodeProvisionTime:          10 * time.Second,
-					},
-					EstimatorName:                  estimator.BinpackingEstimatorName,
-					EnforceNodeGroupMinSize:        true,
-					ScaleDownEnabled:               true,
-					MaxNodesTotal:                  10,
-					MaxCoresTotal:                  10,
-					MaxMemoryTotal:                 100000,
-					MaxNodeGroupBinpackingDuration: time.Second,
-				},
-				clusterStateConfig: clusterstate.ClusterStateRegistryConfig{OkTotalUnreadyCount: 1},
-				mocks:              mocks,
-				nodesDeleted:       make(chan bool, 1),
+				autoscalingOptions:  opts,
+				clusterStateConfig:  clusterstate.ClusterStateRegistryConfig{OkTotalUnreadyCount: 1},
+				mocks:               mocks,
+				nodesDeleted:        make(chan bool, 1),
 			}
 
 			autoscaler, err := setupAutoscaler(setupConfig)
@@ -555,21 +561,16 @@ func TestStaticAutoscalerRunOnce(t *testing.T) {
 	assert.NotNil(t, provider)
 
 	// Create context with mocked lister registry.
-	options := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUnneededTime:         time.Minute,
-			ScaleDownUnreadyTime:          time.Minute,
-			ScaleDownUtilizationThreshold: 0.5,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		EnforceNodeGroupMinSize:        true,
-		ScaleDownEnabled:               true,
-		MaxNodesTotal:                  1,
-		MaxCoresTotal:                  10,
-		MaxMemoryTotal:                 100000,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := config.DefaultAutoscalingOptions()
+	options.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+	options.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+	options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	options.EnforceNodeGroupMinSize = true
+	options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+	options.MaxNodesTotal = 1
+	options.MaxCoresTotal = 10
+	options.MaxMemoryTotal = 100000
+
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 	processors, TemplateNodeInfoRegistry := processorstest.NewTestProcessors(options)
@@ -812,25 +813,19 @@ func TestStaticAutoscalerRunOnceWithScaleDownDelayPerNG(t *testing.T) {
 			daemonSetListerMock := &daemonSetListerMock{}
 
 			// Create context with mocked lister registry.
-			options := config.AutoscalingOptions{
-				NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-					ScaleDownUnneededTime:         config.DefaultScaleDownUnneededTime,
-					ScaleDownUnreadyTime:          time.Minute,
-					ScaleDownUtilizationThreshold: 0.5,
-					MaxNodeProvisionTime:          10 * time.Second,
-				},
-				EstimatorName:                  estimator.BinpackingEstimatorName,
-				EnforceNodeGroupMinSize:        true,
-				ScaleDownEnabled:               true,
-				MaxNodesTotal:                  1,
-				MaxCoresTotal:                  10,
-				MaxMemoryTotal:                 100000,
-				ScaleDownDelayTypeLocal:        true,
-				ScaleDownDelayAfterAdd:         5 * time.Minute,
-				ScaleDownDelayAfterDelete:      5 * time.Minute,
-				ScaleDownDelayAfterFailure:     5 * time.Minute,
-				MaxNodeGroupBinpackingDuration: 1 * time.Second,
-			}
+			options := config.DefaultAutoscalingOptions()
+			options.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+			options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+			options.EnforceNodeGroupMinSize = true
+			options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+			options.MaxNodesTotal = 1
+			options.MaxCoresTotal = 10
+			options.MaxMemoryTotal = 100000
+			options.ScaleDownDelayTypeLocal = true
+			options.ScaleDownDelayAfterAdd = 5 * time.Minute
+			options.ScaleDownDelayAfterDelete = 5 * time.Minute
+			options.ScaleDownDelayAfterFailure = 5 * time.Minute
+
 			processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 			processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
@@ -967,20 +962,15 @@ func TestStaticAutoscalerRunOnceWithAutoprovisionedEnabled(t *testing.T) {
 	assert.NotNil(t, provider)
 
 	// Create context with mocked lister registry.
-	options := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUnneededTime:         time.Minute,
-			ScaleDownUnreadyTime:          time.Minute,
-			ScaleDownUtilizationThreshold: 0.5,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		ScaleDownEnabled:               true,
-		MaxNodesTotal:                  100,
-		MaxCoresTotal:                  100,
-		MaxMemoryTotal:                 100000,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := config.DefaultAutoscalingOptions()
+	options.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+	options.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+	options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+	options.MaxNodesTotal = 100
+	options.MaxCoresTotal = 100
+	options.MaxMemoryTotal = 100000
+
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
@@ -1114,21 +1104,16 @@ func TestStaticAutoscalerRunOnceWithALongUnregisteredNode(t *testing.T) {
 			assert.NotNil(t, provider)
 
 			// Create context with mocked lister registry.
-			options := config.AutoscalingOptions{
-				NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-					ScaleDownUnneededTime:         time.Minute,
-					ScaleDownUnreadyTime:          time.Minute,
-					ScaleDownUtilizationThreshold: 0.5,
-					MaxNodeProvisionTime:          10 * time.Second,
-				},
-				EstimatorName:                    estimator.BinpackingEstimatorName,
-				ScaleDownEnabled:                 true,
-				MaxNodesTotal:                    10,
-				MaxCoresTotal:                    10,
-				MaxMemoryTotal:                   100000,
-				ForceDeleteLongUnregisteredNodes: forceDeleteLongUnregisteredNodes,
-				MaxNodeGroupBinpackingDuration:   1 * time.Second,
-			}
+			options := config.DefaultAutoscalingOptions()
+			options.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+			options.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+			options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+			options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+			options.MaxNodesTotal = 10
+			options.MaxCoresTotal = 10
+			options.MaxMemoryTotal = 100000
+			options.ForceDeleteLongUnregisteredNodes = forceDeleteLongUnregisteredNodes
+
 			processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 			processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
@@ -1279,22 +1264,19 @@ func TestStaticAutoscalerRunOncePodsWithPriorities(t *testing.T) {
 	assert.NotNil(t, ng2)
 
 	// Create context with mocked lister registry.
-	options := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUnneededTime:         time.Minute,
-			ScaleDownUtilizationThreshold: 0.5,
-			ScaleDownUnreadyTime:          time.Minute,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		ScaleDownEnabled:               true,
-		MaxNodesTotal:                  10,
-		MaxCoresTotal:                  10,
-		MaxMemoryTotal:                 100000,
-		ExpendablePodsPriorityCutoff:   10,
-		NodeDeletionBatcherInterval:    0 * time.Second,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := config.DefaultAutoscalingOptions()
+	options.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+	options.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+	options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+	options.MaxNodesTotal = 10
+	options.MaxCoresTotal = 10
+	options.MaxMemoryTotal = 100000
+	options.ExpendablePodsPriorityCutoff = 10
+	// TODO(viktoriaas): Fix test logic instead of setting the option.
+	// See https://github.com/kubernetes-sigs/cluster-autoscaler/pull/330#discussion_r4800638805
+	options.ScaleDownDelayAfterAdd = 0
+
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
@@ -1414,18 +1396,14 @@ func TestStaticAutoscalerRunOnceWithFilteringOnBinPackingEstimator(t *testing.T)
 	assert.NotNil(t, provider)
 
 	// Create context with mocked lister registry.
-	options := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUtilizationThreshold: 0.5,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		MaxNodesTotal:                  10,
-		MaxCoresTotal:                  10,
-		MaxMemoryTotal:                 100000,
-		ExpendablePodsPriorityCutoff:   10,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := config.DefaultAutoscalingOptions()
+	options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+	options.MaxNodesTotal = 10
+	options.MaxCoresTotal = 10
+	options.MaxMemoryTotal = 100000
+	options.ExpendablePodsPriorityCutoff = 10
+
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
@@ -1511,18 +1489,14 @@ func TestStaticAutoscalerRunOnceWithFilteringOnUpcomingNodesEnabledNoScaleUp(t *
 	assert.NotNil(t, provider)
 
 	// Create context with mocked lister registry.
-	options := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUtilizationThreshold: 0.5,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		MaxNodesTotal:                  10,
-		MaxCoresTotal:                  10,
-		MaxMemoryTotal:                 100000,
-		ExpendablePodsPriorityCutoff:   10,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := config.DefaultAutoscalingOptions()
+	options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+	options.MaxNodesTotal = 10
+	options.MaxCoresTotal = 10
+	options.MaxMemoryTotal = 100000
+	options.ExpendablePodsPriorityCutoff = 10
+
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
@@ -1635,24 +1609,19 @@ func TestStaticAutoscalerRunOnceWithUnselectedNodeGroups(t *testing.T) {
 func TestStaticAutoscalerRunOnceWithBypassedSchedulers(t *testing.T) {
 	bypassedScheduler := "bypassed-scheduler"
 	nonBypassedScheduler := "non-bypassed-scheduler"
-	options := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUnneededTime:         time.Minute,
-			ScaleDownUnreadyTime:          time.Minute,
-			ScaleDownUtilizationThreshold: 0.5,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		EstimatorName:    estimator.BinpackingEstimatorName,
-		ScaleDownEnabled: true,
-		MaxNodesTotal:    10,
-		MaxCoresTotal:    10,
-		MaxMemoryTotal:   100000,
-		BypassedSchedulers: scheduler.SchedulersMap([]string{
-			apiv1.DefaultSchedulerName,
-			bypassedScheduler,
-		}),
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := config.DefaultAutoscalingOptions()
+	options.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+	options.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+	options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+	options.MaxNodesTotal = 10
+	options.MaxCoresTotal = 10
+	options.MaxMemoryTotal = 100000
+	options.BypassedSchedulers = scheduler.SchedulersMap([]string{
+		apiv1.DefaultSchedulerName,
+		bypassedScheduler,
+	})
+
 	now := time.Now()
 
 	n1 := BuildTestNode("n1", 1000, 1000)
@@ -1845,22 +1814,16 @@ func TestStaticAutoscalerRunOnceWithExistingDeletionCandidateNodes(t *testing.T)
 			assert.NotNil(t, ng1)
 			assert.NotNil(t, provider)
 
-			options := config.AutoscalingOptions{
-				NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-					ScaleDownUnneededTime:         time.Minute,
-					ScaleDownUnreadyTime:          time.Minute,
-					ScaleDownUtilizationThreshold: 0.5,
-					MaxNodeProvisionTime:          10 * time.Second,
-				},
-				EstimatorName:                  estimator.BinpackingEstimatorName,
-				EnforceNodeGroupMinSize:        true,
-				ScaleDownEnabled:               true,
-				MaxNodesTotal:                  100,
-				MaxCoresTotal:                  100,
-				MaxMemoryTotal:                 100000,
-				NodeDeletionCandidateTTL:       tc.deletionCandidateStalenessTTL,
-				MaxNodeGroupBinpackingDuration: 1 * time.Second,
-			}
+			options := config.DefaultAutoscalingOptions()
+			options.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+			options.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+			options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+			options.EnforceNodeGroupMinSize = true
+			options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+			options.MaxNodesTotal = 100
+			options.MaxCoresTotal = 100
+			options.MaxMemoryTotal = 100000
+			options.NodeDeletionCandidateTTL = tc.deletionCandidateStalenessTTL
 
 			processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
@@ -1899,8 +1862,8 @@ func TestStaticAutoscalerRunOnceWithExistingDeletionCandidateNodes(t *testing.T)
 			autoscaler := &StaticAutoscaler{
 				AutoscalingContext:    &autoscalingCtx,
 				clusterStateRegistry:  clusterState,
-				lastScaleUpTime:       currentTime,
-				lastScaleDownFailTime: currentTime,
+				lastScaleUpTime:       currentTime.Add(-time.Hour),
+				lastScaleDownFailTime: currentTime.Add(-time.Hour),
 				scaleDownPlanner:      sdPlanner,
 				scaleDownActuator:     sdActuator,
 				scaleUpOrchestrator:   suOrchestrator,
@@ -1968,22 +1931,17 @@ func TestStaticAutoscalerInstanceCreationErrors(t *testing.T) {
 			provider := &mockprovider.CloudProvider{}
 
 			// Create context with mocked lister registry.
-			options := config.AutoscalingOptions{
-				NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-					ScaleDownUnneededTime:         time.Minute,
-					ScaleDownUnreadyTime:          time.Minute,
-					ScaleDownUtilizationThreshold: 0.5,
-					MaxNodeProvisionTime:          10 * time.Second,
-				},
-				EstimatorName:                  estimator.BinpackingEstimatorName,
-				ScaleDownEnabled:               true,
-				MaxNodesTotal:                  10,
-				MaxCoresTotal:                  10,
-				MaxMemoryTotal:                 100000,
-				ExpendablePodsPriorityCutoff:   10,
-				ForceDeleteFailedNodes:         tc.forceDeleteEnabled,
-				MaxNodeGroupBinpackingDuration: 1 * time.Second,
-			}
+			options := config.DefaultAutoscalingOptions()
+			options.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+			options.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+			options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+			options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+			options.MaxNodesTotal = 10
+			options.MaxCoresTotal = 10
+			options.MaxMemoryTotal = 100000
+			options.ExpendablePodsPriorityCutoff = 10
+			options.ForceDeleteFailedNodes = tc.forceDeleteEnabled
+
 			processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 			var deleteMethod string
 			if tc.forceDeleteEnabled {
@@ -2343,20 +2301,15 @@ func setupTestStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t *testi
 	provider := &mockprovider.CloudProvider{}
 
 	// Create context with mocked lister registry.
-	options := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUnneededTime:         time.Minute,
-			ScaleDownUnreadyTime:          time.Minute,
-			ScaleDownUtilizationThreshold: 0.5,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		EstimatorName:                estimator.BinpackingEstimatorName,
-		ScaleDownEnabled:             true,
-		MaxNodesTotal:                10,
-		MaxCoresTotal:                10,
-		MaxMemoryTotal:               100000,
-		ExpendablePodsPriorityCutoff: 10,
-	}
+	options := config.DefaultAutoscalingOptions()
+	options.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+	options.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+	options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	options.MaxNodesTotal = 10
+	options.MaxCoresTotal = 10
+	options.MaxMemoryTotal = 100000
+	options.ExpendablePodsPriorityCutoff = 10
+
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 	_, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
@@ -2378,17 +2331,17 @@ func setupTestStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t *testi
 		processorCallbacks:    processorCallbacks,
 	}
 
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.ZeroOrMaxNodeScaling = true
+	ngOpts.AllowNonAtomicScaleUpToMax = allowNonAtomicScaleUpToMax
+
 	nodeGroupAtomic := &mockprovider.NodeGroup{}
 	nodeGroupAtomic.On("Exist").Return(true)
 	nodeGroupAtomic.On("Autoprovisioned").Return(false)
 	nodeGroupAtomic.On("TargetSize").Return(len(nodes), nil)
 	nodeGroupAtomic.On("Id").Return("D")
 	nodeGroupAtomic.On("DeleteNodes", mock.Anything).Return(nil)
-	nodeGroupAtomic.On("GetOptions", options.NodeGroupDefaults).Return(
-		&config.NodeGroupAutoscalingOptions{
-			ZeroOrMaxNodeScaling:       true,
-			AllowNonAtomicScaleUpToMax: allowNonAtomicScaleUpToMax,
-		}, nil)
+	nodeGroupAtomic.On("GetOptions", options.NodeGroupDefaults).Return(&ngOpts, nil)
 	nodeGroupAtomic.On("Nodes").Return(nodes, nil).Times(2)
 
 	provider = &mockprovider.CloudProvider{}
@@ -2662,7 +2615,7 @@ func TestStaticAutoscalerUpcomingScaleDownCandidates(t *testing.T) {
 
 			// Create context with minimal autoscalingOptions that guarantee we reach the tested logic.
 			// We're only testing the input to UpdateClusterState which should be called whenever scale-down is enabled, other autoscalingOptions shouldn't matter.
-			autoscalingOptions := config.AutoscalingOptions{ScaleDownEnabled: true}
+			autoscalingOptions := config.DefaultAutoscalingOptions()
 			processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 			processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(autoscalingOptions)
 			autoscalingCtx, err := NewScaleTestAutoscalingContext(autoscalingOptions, &fake.Clientset{}, listerRegistry, provider, processorCallbacks, nil, templateNodeInfoRegistry)
@@ -2670,7 +2623,7 @@ func TestStaticAutoscalerUpcomingScaleDownCandidates(t *testing.T) {
 
 			// Create CSR with unhealthy cluster protection effectively disabled, to guarantee we reach the tested logic.
 			csrConfig := clusterstate.ClusterStateRegistryConfig{OkTotalUnreadyCount: nodeGroupCount * unreadyNodesCount}
-			csr := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 15 * time.Minute}), templateNodeInfoRegistry, clusterstate.WithConfig(csrConfig))
+			csr := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), templateNodeInfoRegistry, clusterstate.WithConfig(csrConfig))
 			if tc.registerScaleUps {
 				for ngNum := 0; ngNum < nodeGroupCount; ngNum++ {
 					csr.RegisterScaleUp(t.Context(), provider.GetNodeGroup(fmt.Sprintf("ng-%d", ngNum)), unreadyNodesCount, startTime)
@@ -2764,13 +2717,12 @@ func TestRemoveFixNodeTargetSize(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.MaxNodeProvisionTime = 45 * time.Minute
+
 	autoscalingCtx := &ca_context.AutoscalingContext{
-		AutoscalingOptions: config.AutoscalingOptions{
-			NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-				MaxNodeProvisionTime: 45 * time.Minute,
-			},
-		},
-		CloudProvider: provider,
+		AutoscalingOptions: opts,
+		CloudProvider:      provider,
 	}
 
 	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
@@ -2813,13 +2765,12 @@ func TestRemoveOldUnregisteredNodes(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.MaxNodeProvisionTime = 45 * time.Minute
+
 	autoscalingCtx := &ca_context.AutoscalingContext{
-		AutoscalingOptions: config.AutoscalingOptions{
-			NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-				MaxNodeProvisionTime: 45 * time.Minute,
-			},
-		},
-		CloudProvider: provider,
+		AutoscalingOptions: opts,
+		CloudProvider:      provider,
 	}
 	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
@@ -2873,13 +2824,12 @@ func TestRemoveOldUnregisteredNodesRegistersFailedScaleUp(t *testing.T) {
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.MaxNodeProvisionTime = 45 * time.Minute
+
 	autoscalingCtx := &ca_context.AutoscalingContext{
-		AutoscalingOptions: config.AutoscalingOptions{
-			NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-				MaxNodeProvisionTime: 45 * time.Minute,
-			},
-		},
-		CloudProvider: provider,
+		AutoscalingOptions: opts,
+		CloudProvider:      provider,
 	}
 	scaleStateNotifier := nodegroupchange.NewNodeGroupChangeObserversList()
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
@@ -2917,11 +2867,13 @@ func setupTestRemoveOldUnregisteredNodesAtomic(t *testing.T, now time.Time, allo
 		deletedNodes <- fmt.Sprintf("%s/%s", nodegroup, node)
 		return nil
 	}).Build()
-	provider.AddNodeGroupWithCustomOptions("atomic-ng", 0, 10, 10, &config.NodeGroupAutoscalingOptions{
-		MaxNodeProvisionTime:       45 * time.Minute,
-		ZeroOrMaxNodeScaling:       true,
-		AllowNonAtomicScaleUpToMax: allowNonAtomicScaleUpToMax,
-	})
+
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.MaxNodeProvisionTime = 45 * time.Minute
+	ngOpts.ZeroOrMaxNodeScaling = true
+	ngOpts.AllowNonAtomicScaleUpToMax = allowNonAtomicScaleUpToMax
+
+	provider.AddNodeGroupWithCustomOptions("atomic-ng", 0, 10, 10, &ngOpts)
 	regNode := BuildTestNode("atomic-ng-0", 1000, 1000)
 	regNode.Spec.ProviderID = "atomic-ng-0"
 	provider.AddNode("atomic-ng", regNode)
@@ -2934,13 +2886,12 @@ func setupTestRemoveOldUnregisteredNodesAtomic(t *testing.T, now time.Time, allo
 	fakeClient := &fake.Clientset{}
 	fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.MaxNodeProvisionTime = 1 * time.Hour
+
 	autoscalingCtx := &ca_context.AutoscalingContext{
-		AutoscalingOptions: config.AutoscalingOptions{
-			NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-				MaxNodeProvisionTime: time.Hour,
-			},
-		},
-		CloudProvider: provider,
+		AutoscalingOptions: opts,
+		CloudProvider:      provider,
 	}
 	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
@@ -3138,10 +3089,11 @@ func TestFilterOutYoungPods(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			opts := config.DefaultAutoscalingOptions()
+			opts.NewPodScaleUpDelay = tt.newPodScaleUpDelay
+
 			autoscalingCtx := ca_context.AutoscalingContext{
-				AutoscalingOptions: config.AutoscalingOptions{
-					NewPodScaleUpDelay: tt.newPodScaleUpDelay,
-				},
+				AutoscalingOptions: opts,
 			}
 			autoscaler := &StaticAutoscaler{
 				AutoscalingContext: &autoscalingCtx,
@@ -3164,19 +3116,14 @@ func TestFilterOutYoungPods(t *testing.T) {
 }
 
 func TestStaticAutoscalerRunOnceInvokesScaleDownStatusProcessor(t *testing.T) {
-	options := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUnneededTime:         -1 * time.Nanosecond, // enforce immediate scaledown/drain for ready
-			ScaleDownUnreadyTime:          -1 * time.Nanosecond, // enforce immediate scaledown/drain for unready
-			ScaleDownUtilizationThreshold: 0.5,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		EstimatorName:    estimator.BinpackingEstimatorName,
-		ScaleDownEnabled: true,
-		MaxNodesTotal:    10,
-		MaxCoresTotal:    10,
-		MaxMemoryTotal:   100000,
-	}
+	options := config.DefaultAutoscalingOptions()
+	options.NodeGroupDefaults.ScaleDownUnneededTime = -1 * time.Nanosecond // enforce immediate scaledown/drain for ready
+	options.NodeGroupDefaults.ScaleDownUnreadyTime = -1 * time.Nanosecond  // enforce immediate scaledown/drain for unready
+	options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	options.MaxNodesTotal = 10
+	options.MaxCoresTotal = 10
+	options.MaxMemoryTotal = 100000
+
 	now := time.Now()
 	n1 := BuildTestNode("n1", 1000, 1000)
 	SetNodeReadyState(n1, true, now)
@@ -3511,22 +3458,14 @@ func TestCleaningSoftTaintsInScaleDown(t *testing.T) {
 }
 
 func buildStaticAutoscaler(t *testing.T, provider cloudprovider.CloudProvider, allNodes []*apiv1.Node, readyNodes []*apiv1.Node, fakeClient *fake.Clientset) *StaticAutoscaler {
-	autoscalingOptions := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUnneededTime:         time.Minute,
-			ScaleDownUnreadyTime:          time.Minute,
-			ScaleDownUtilizationThreshold: 0.5,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		MaxScaleDownParallelism:    10,
-		MaxDrainParallelism:        1,
-		MaxConcurrentNodesTainting: 5,
-		ScaleDownEnabled:           true,
-		MaxBulkSoftTaintCount:      20,
-		MaxBulkSoftTaintTime:       5 * time.Second,
-		NodeDeleteDelayAfterTaint:  5 * time.Minute,
-		ScaleDownSimulationTimeout: 10 * time.Second,
-	}
+	autoscalingOptions := config.DefaultAutoscalingOptions()
+	autoscalingOptions.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+	autoscalingOptions.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+	autoscalingOptions.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	autoscalingOptions.MaxBulkSoftTaintCount = 20
+	autoscalingOptions.MaxBulkSoftTaintTime = 5 * time.Second
+	autoscalingOptions.NodeDeleteDelayAfterTaint = 5 * time.Minute
+	autoscalingOptions.ScaleDownSimulationTimeout = 10 * time.Second
 
 	allNodeLister := kubernetes.NewTestNodeLister(allNodes)
 	readyNodeLister := kubernetes.NewTestNodeLister(readyNodes)
@@ -3547,7 +3486,7 @@ func buildStaticAutoscaler(t *testing.T, provider cloudprovider.CloudProvider, a
 	cp.Register(scaledowncandidates.NewScaleDownCandidatesSortingProcessor([]scaledowncandidates.CandidatesComparer{}))
 	processors.ScaleDownNodeProcessor = cp
 
-	csr := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), processors.NodeGroupConfigProcessor, nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{OkTotalUnreadyCount: 1}))
+	csr := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), processors.NodeGroupConfigProcessor, templateNodeInfoRegistry, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{OkTotalUnreadyCount: 1}))
 	actuator := actuation.NewActuator(&autoscalingCtx, csr, deletiontracker.NewNodeDeletionTracker(0*time.Second), options.NodeDeleteOptions{}, nil, processors.NodeGroupConfigProcessor)
 	autoscalingCtx.ScaleDownActuator = actuator
 
@@ -3696,21 +3635,15 @@ func TestStaticAutoscalerWithNodeDeclaredFeatures(t *testing.T) {
 	anotherPodRequiresFeatureA := BuildTestPod("podA2", 900, 900, MarkUnschedulable())
 	anotherPodRequiresFeatureA.Spec.Containers[0].Env = []apiv1.EnvVar{{Name: "REQUIRE_FEATURE", Value: "FeatureA"}}
 
-	options := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUnneededTime:         time.Minute,
-			ScaleDownUnreadyTime:          time.Minute,
-			ScaleDownUtilizationThreshold: 0.5,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		EnforceNodeGroupMinSize:        true,
-		ScaleDownEnabled:               true,
-		MaxNodesTotal:                  10,
-		MaxCoresTotal:                  10,
-		MaxMemoryTotal:                 1000,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := config.DefaultAutoscalingOptions()
+	options.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+	options.NodeGroupDefaults.ScaleDownUnreadyTime = time.Minute
+	options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+	options.EnforceNodeGroupMinSize = true
+	options.MaxNodesTotal = 10
+	options.MaxCoresTotal = 10
+	options.MaxMemoryTotal = 1000
 
 	type testCase struct {
 		name             string
@@ -3877,7 +3810,7 @@ func TestStaticAutoscalerRunOnceClearsRegistry(t *testing.T) {
 	provider.AddNodeGroup("ng1", 1, 10, 1)
 	provider.AddNode("ng1", n1)
 
-	options := config.AutoscalingOptions{}
+	options := config.DefaultAutoscalingOptions()
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, _ := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, nil, provider, processorCallbacks, nil, templateNodeInfoRegistry)
@@ -3967,17 +3900,13 @@ func TestStaticAutoscalerRunOnceWithNominatedNodeName(t *testing.T) {
 	assert.NotNil(t, provider)
 
 	// Create context with mocked lister registry.
-	options := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUtilizationThreshold: 0.5,
-			MaxNodeProvisionTime:          10 * time.Second,
-		},
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		MaxNodesTotal:                  10,
-		MaxCoresTotal:                  10,
-		MaxMemoryTotal:                 100000,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := config.DefaultAutoscalingOptions()
+	options.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
+	options.MaxNodeGroupBinpackingDuration = 1 * time.Second
+	options.MaxNodesTotal = 10
+	options.MaxCoresTotal = 10
+	options.MaxMemoryTotal = 100000
+
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
@@ -4092,6 +4021,11 @@ func TestStaticAutoscalerScaleDownCustomQuota(t *testing.T) {
 
 	onScaleDownMock := &onScaleDownMock{}
 
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.ScaleDownUnneededTime = 0 * time.Second
+	opts.NodeGroupDefaults.ScaleDownUnreadyTime = 0 * time.Second
+	opts.ScaleDownSimulationTimeout = 10 * time.Second
+
 	setupConfig := &autoscalerSetupConfig{
 		nodeGroups: []*nodeGroup{
 			{
@@ -4109,17 +4043,8 @@ func TestStaticAutoscalerScaleDownCustomQuota(t *testing.T) {
 			daemonSetLister:           daemonSetListerMock,
 			onScaleDown:               onScaleDownMock,
 		},
-		quotaProvider: qp,
-		autoscalingOptions: config.AutoscalingOptions{
-			ScaleDownEnabled: true,
-			NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-				ScaleDownUnneededTime:         0 * time.Second,
-				ScaleDownUnreadyTime:          0 * time.Second,
-				ScaleDownUtilizationThreshold: 0.5,
-			},
-			ScaleDownSimulationTimeout: 10 * time.Second,
-			MaxScaleDownParallelism:    10,
-		},
+		quotaProvider:      qp,
+		autoscalingOptions: opts,
 	}
 
 	autoscaler, err := setupAutoscaler(setupConfig)
@@ -4192,16 +4117,15 @@ func TestShouldScaleDown(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			mocks := newCommonMocks()
+
+			opts := config.DefaultAutoscalingOptions()
+			opts.NodeGroupDefaults.ScaleDownUnneededTime = 0 * time.Second
+			opts.ScaleDownEnabled = tc.scaleDownEnabled
+			opts.GracefulDegradationEnabled = tc.gracefulDegradationEnabled
+			opts.MaxNodesTotal = 10
+
 			setupConfig := &autoscalerSetupConfig{
-				autoscalingOptions: config.AutoscalingOptions{
-					ScaleDownEnabled:           tc.scaleDownEnabled,
-					GracefulDegradationEnabled: tc.gracefulDegradationEnabled,
-					NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-						ScaleDownUnneededTime:         0 * time.Second,
-						ScaleDownUtilizationThreshold: 0.5,
-					},
-					MaxNodesTotal: 10,
-				},
+				autoscalingOptions: opts,
 				nodeGroups: []*nodeGroup{{
 					name:     "ng1",
 					min:      0,
@@ -4365,12 +4289,14 @@ func TestShouldScaleUp(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			mocks := newCommonMocks()
+
+			opts := config.DefaultAutoscalingOptions()
+			opts.MaxNodesTotal = tc.maxNodesTotal
+			opts.GracefulDegradationEnabled = tc.gracefulDegradationEnabled
+			opts.BypassedSchedulers = tc.bypassedSchedulers
+
 			setupConfig := &autoscalerSetupConfig{
-				autoscalingOptions: config.AutoscalingOptions{
-					MaxNodesTotal:              tc.maxNodesTotal,
-					GracefulDegradationEnabled: tc.gracefulDegradationEnabled,
-					BypassedSchedulers:         tc.bypassedSchedulers,
-				},
+				autoscalingOptions: opts,
 				nodeGroups: []*nodeGroup{{
 					name:     "ng1",
 					min:      0,
@@ -4425,9 +4351,9 @@ func TestStaticAutoscalerNoDeadlockBetweenCSRAndScaleStateNotifier(t *testing.T)
 	assert.NoError(t, err)
 	listers := kubernetes.NewListerRegistry(kubernetes.NewTestNodeLister(nodes), kubernetes.NewTestNodeLister(nodes),
 		kubernetes.NewTestPodLister(nil), kubernetes.NewTestPodDisruptionBudgetLister(nil), daemonSetLister, nil, nil, nil, nil)
-	opts := config.AutoscalingOptions{
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 10 * time.Second},
-	}
+
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.MaxNodeProvisionTime = 10 * time.Second
 	callbacks := newStaticAutoscalerProcessorCallbacks()
 	processors, templateRegistry := processorstest.NewTestProcessors(opts)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(opts, &fake.Clientset{}, listers, provider, callbacks, nil, templateRegistry)
@@ -4547,18 +4473,13 @@ func TestScaleDownUpdatesUnremovableNodesCount(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			opts := config.DefaultAutoscalingOptions()
+			opts.NodeGroupDefaults.ScaleDownUnneededTime = time.Minute
+			opts.MaxNodesTotal = 10
 			setupConfig := &autoscalerSetupConfig{
-				autoscalingOptions: config.AutoscalingOptions{
-					ScaleDownEnabled:       true,
-					ScaleDownDelayAfterAdd: 10 * time.Minute,
-					NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-						ScaleDownUnneededTime:         time.Minute,
-						ScaleDownUtilizationThreshold: 0.5,
-					},
-					MaxNodesTotal: 10,
-				},
-				nodeGroups: []*nodeGroup{},
-				mocks:      newCommonMocks(),
+				autoscalingOptions: opts,
+				nodeGroups:         []*nodeGroup{},
+				mocks:              newCommonMocks(),
 			}
 			autoscaler, err := setupAutoscaler(setupConfig)
 			assert.NoError(t, err)
