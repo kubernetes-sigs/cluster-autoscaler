@@ -1472,15 +1472,12 @@ func runStartDeletionTest(t *testing.T, tc startDeletionTestCase, force bool) {
 	}
 
 	// Set up other needed structures and options.
-	opts := config.AutoscalingOptions{
-		MaxScaleDownParallelism:                 10,
-		MaxDrainParallelism:                     5,
-		MaxConcurrentNodesTainting:              5,
-		MaxPodEvictionTime:                      0,
-		DaemonSetEvictionForEmptyNodes:          true,
-		NodeDeleteDelayAfterTaint:               tc.nodeDeleteDelayAfterTaint,
-		DynamicNodeDeleteDelayAfterTaintEnabled: tc.dynamicDeleteDelayEnabled,
-	}
+	opts := config.DefaultAutoscalingOptions()
+	opts.MaxDrainParallelism = 5
+	opts.MaxPodEvictionTime = 0
+	opts.DaemonSetEvictionForEmptyNodes = true
+	opts.NodeDeleteDelayAfterTaint = tc.nodeDeleteDelayAfterTaint
+	opts.DynamicNodeDeleteDelayAfterTaintEnabled = tc.dynamicDeleteDelayEnabled
 
 	allPods := []*apiv1.Pod{}
 
@@ -1502,7 +1499,7 @@ func runStartDeletionTest(t *testing.T, tc startDeletionTestCase, force bool) {
 		t.Fatalf("Couldn't set up autoscaling context: %v", err)
 	}
 	scaleStateNotifier := nodegroupchange.NewNodeGroupChangeObserversList()
-	_ = clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(scaleStateNotifier))
+	_ = clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(scaleStateNotifier))
 	for _, bucket := range emptyNodeGroupViews {
 		for _, node := range bucket.Nodes {
 			err := autoscalingCtx.ClusterSnapshot.AddNodeInfo(framework.NewTestNodeInfo(node, tc.pods[node.Name]...))
@@ -1743,7 +1740,10 @@ func TestTaintNodesAtomicFailFast(t *testing.T) {
 	for _, n := range nodes {
 		failingNodes[n.Name] = true
 	}
-	opts := config.AutoscalingOptions{MaxScaleDownParallelism: len(nodes), MaxConcurrentNodesTainting: 5}
+
+	opts := config.DefaultAutoscalingOptions()
+	opts.MaxScaleDownParallelism = len(nodes)
+
 	actuator, updateAttempts := newTaintNodesTestActuator(t, nodes, failingNodes, opts)
 	bucket := &budgets.NodeGroupView{Group: sizedNodeGroup("atomic-20", 20, true, false), Nodes: nodes, Atomic: true}
 
@@ -1775,7 +1775,10 @@ func TestTaintNodesLatencyTrackerBookkeeping(t *testing.T) {
 	testNodes := generateNodes(0, 3, "test")
 	allNodes := slices.Concat(atomicNodes, testNodes)
 	failingNodes := map[string]bool{"atomic-4-node-2": true, "test-node-1": true}
-	opts := config.AutoscalingOptions{MaxScaleDownParallelism: len(allNodes), MaxConcurrentNodesTainting: 5}
+
+	opts := config.DefaultAutoscalingOptions()
+	opts.MaxScaleDownParallelism = len(allNodes)
+
 	actuator, _ := newTaintNodesTestActuator(t, allNodes, failingNodes, opts)
 	tracker := newUpdateLatencyTracker(nil, len(allNodes))
 
@@ -1958,13 +1961,14 @@ func TestStartDeletionInBatchBasic(t *testing.T) {
 					}
 				}
 			}
-			opts := config.AutoscalingOptions{
-				MaxScaleDownParallelism:        10,
-				MaxDrainParallelism:            5,
-				MaxConcurrentNodesTainting:     5,
-				MaxPodEvictionTime:             0,
-				DaemonSetEvictionForEmptyNodes: true,
-			}
+
+			opts := config.DefaultAutoscalingOptions()
+			opts.MaxDrainParallelism = 5
+			opts.MaxPodEvictionTime = 0
+			opts.DaemonSetEvictionForEmptyNodes = true
+			// Disable the post-taint sleep so waiting for deleted nodes
+			// in select loop below does not hit the 1s timeout.
+			opts.NodeDeleteDelayAfterTaint = 0
 
 			podLister := kube_util.NewTestPodLister([]*apiv1.Pod{})
 			pdbLister := kube_util.NewTestPodDisruptionBudgetLister([]*policyv1.PodDisruptionBudget{})
@@ -1974,7 +1978,7 @@ func TestStartDeletionInBatchBasic(t *testing.T) {
 				t.Fatalf("Couldn't set up autoscaling context: %v", err)
 			}
 			scaleStateNotifier := nodegroupchange.NewNodeGroupChangeObserversList()
-			_ = clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(scaleStateNotifier))
+			_ = clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(scaleStateNotifier))
 			ndt := deletiontracker.NewNodeDeletionTracker(0)
 			ndb := NewNodeDeletionBatcher(&autoscalingCtx, scaleStateNotifier, ndt, deleteInterval)
 			legacyFlagDrainConfig := SingleRuleDrainConfig(autoscalingCtx.MaxGracefulTerminationSec)
@@ -2015,11 +2019,11 @@ func TestStartDeletionInBatchBasic(t *testing.T) {
 }
 
 func sizedNodeGroup(id string, size int, atomic, ignoreDaemonSetUtil bool) *testprovider.TestNodeGroup {
+	ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+	ngOpts.ZeroOrMaxNodeScaling = atomic
+	ngOpts.IgnoreDaemonSetsUtilization = ignoreDaemonSetUtil
 	ng := testprovider.NewTestNodeGroup(id, 1000, 0, size, true, false, "n1-standard-2", nil, nil)
-	ng.SetOptions(&config.NodeGroupAutoscalingOptions{
-		ZeroOrMaxNodeScaling:        atomic,
-		IgnoreDaemonSetsUtilization: ignoreDaemonSetUtil,
-	})
+	ng.SetOptions(&ngOpts)
 	return ng
 }
 

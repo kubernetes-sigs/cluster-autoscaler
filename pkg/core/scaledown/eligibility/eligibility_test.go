@@ -43,18 +43,9 @@ import (
 type optionsPatch func(options *config.AutoscalingOptions)
 
 func defaultOptions() *config.AutoscalingOptions {
-	return &config.AutoscalingOptions{
-		DynamicResourceAllocationEnabled: false,
-		UnremovableNodeRecheckTimeout:    5 * time.Minute,
-		ScaleDownUnreadyEnabled:          true,
-		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-			ScaleDownUtilizationThreshold:    config.DefaultScaleDownUtilizationThreshold,
-			ScaleDownGpuUtilizationThreshold: config.DefaultScaleDownGpuUtilizationThreshold,
-			ScaleDownUnneededTime:            config.DefaultScaleDownUnneededTime,
-			ScaleDownUnreadyTime:             config.DefaultScaleDownUnreadyTime,
-			IgnoreDaemonSetsUtilization:      false,
-		},
-	}
+	opts := config.DefaultAutoscalingOptions()
+	opts.DynamicResourceAllocationEnabled = false
+	return &opts
 }
 
 func applyOptionsPatches(opts *config.AutoscalingOptions, patches ...optionsPatch) {

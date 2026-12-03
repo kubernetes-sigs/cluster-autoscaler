@@ -492,7 +492,7 @@ func (a *Actuator) createSnapshot(ctx context.Context, nodes []*apiv1.Node) (clu
 	}
 
 	var csiSnapshot *csisnapshot.Snapshot
-	if a.autoscalingCtx.CSINodeAwareSchedulingEnabled {
+	if a.autoscalingCtx.CSINodeAwareSchedulingEnabled && a.autoscalingCtx.CsiProvider != nil {
 		csiSnapshot, err = a.autoscalingCtx.CsiProvider.Snapshot()
 		if err != nil {
 			return nil, err
