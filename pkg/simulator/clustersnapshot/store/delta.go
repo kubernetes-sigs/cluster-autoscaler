@@ -66,8 +66,8 @@ var (
 // and need for an extra index doesn't happen for deltas that don't have node deletions or that have
 // deletions of uncommitted nodes.
 //
-// * Pod additions & deletions - invalidate pod-derived caches (affinity lists, PVC usage)
-// of the current snapshot, but not the node info list.
+// * Pod additions & deletions - update the affinity lists of the current snapshot in place and
+// invalidate its PVC usage cache, but not the node info list.
 //
 // * The slices returned by NodeInfos().List() and the HavePodsWith*List() methods are read-only
 // and valid only until the next change to the snapshot. They share memory with internal caches,
@@ -120,6 +120,15 @@ type internalDeltaSnapshotData struct {
 	havePodsWithRequiredAntiAffinity              []schedulerinterface.NodeInfo
 	havePodsWithRequiredNonHostScopedAntiAffinity []schedulerinterface.NodeInfo
 	pvcNamespaceMap                               map[string]int
+
+	// Each havePodsWith*Positions holds, for each position in getNodeInfoList() (see getNodeIndex),
+	// the node's position in the list it's named after, or -1 if the node isn't in it. It's filled
+	// when the list is built, so nodes added later are past its end until they join the list.
+	// Invariant: non-nil only when its list is non-nil. Like getNodeIndex, it relies on the base
+	// list not changing while this layer exists.
+	havePodsWithAffinityPositions                          []int32
+	havePodsWithRequiredAntiAffinityPositions              []int32
+	havePodsWithRequiredNonHostScopedAntiAffinityPositions []int32
 
 	// randIntN returns a pseudo-random int in [0, n). It picks the positions of added nodes
 	// (see insertAddedNodeInfo). Shared by all layers of a store.
@@ -310,10 +319,11 @@ func (data *internalDeltaSnapshotData) addNodeInfo(nodeInfo schedulerinterface.N
 		// node, at its original position. Scale-down simulations do this when they replace a node
 		// with a ghost copy; this keeps their layer free of deletions, so that its list keeps the
 		// base's positions and needs no compactedNodeIndex. Un-hiding the base node shifts the
-		// positions of the base nodes after it, so the list is rebuilt.
+		// positions of the base nodes after it, so the list is rebuilt, and so are the pod caches,
+		// whose positions slices are indexed by them.
 		delete(data.deletedNodeInfos, nodeName)
 		data.modifiedNodeInfoMap[nodeName] = nodeInfo
-		data.invalidateNodeInfoList()
+		data.clearCaches()
 	default:
 		return fmt.Errorf("node %s already in snapshot", nodeName)
 	}
@@ -326,7 +336,8 @@ func (data *internalDeltaSnapshotData) addNodeInfo(nodeInfo schedulerinterface.N
 }
 
 // swapAddedNodeInfos swaps the nodes added in this layer at positions i and j, in addedNodeInfos,
-// addedNodeIndex and the suffix of the cached list, which mirrors addedNodeInfos.
+// addedNodeIndex, the suffix of the cached list, which mirrors addedNodeInfos, and the pod cache
+// positions.
 func (data *internalDeltaSnapshotData) swapAddedNodeInfos(i, j int) {
 	if i == j {
 		return
@@ -338,6 +349,13 @@ func (data *internalDeltaSnapshotData) swapAddedNodeInfos(i, j int) {
 	if data.nodeInfoList != nil {
 		offset := len(data.nodeInfoList) - len(added)
 		data.nodeInfoList[offset+i], data.nodeInfoList[offset+j] = added[i], added[j]
+	}
+	if data.havePodsWithAffinityPositions != nil || data.havePodsWithRequiredAntiAffinityPositions != nil ||
+		data.havePodsWithRequiredNonHostScopedAntiAffinityPositions != nil {
+		offset := data.baseData.nodeCount() - len(data.deletedNodeInfos)
+		swapPodCachePositions(&data.havePodsWithAffinityPositions, offset+i, offset+j)
+		swapPodCachePositions(&data.havePodsWithRequiredAntiAffinityPositions, offset+i, offset+j)
+		swapPodCachePositions(&data.havePodsWithRequiredNonHostScopedAntiAffinityPositions, offset+i, offset+j)
 	}
 }
 
@@ -377,8 +395,128 @@ func (data *internalDeltaSnapshotData) clearPodCaches() {
 	data.havePodsWithAffinity = nil
 	data.havePodsWithRequiredAntiAffinity = nil
 	data.havePodsWithRequiredNonHostScopedAntiAffinity = nil
-	// TODO: update the cache when adding/removing pods instead of invalidating the whole cache
+	data.havePodsWithAffinityPositions = nil
+	data.havePodsWithRequiredAntiAffinityPositions = nil
+	data.havePodsWithRequiredNonHostScopedAntiAffinityPositions = nil
 	data.pvcNamespaceMap = nil
+}
+
+// podCacheCounts returns the number of pods on ni that put it in havePodsWithAffinity,
+// havePodsWithRequiredAntiAffinity and havePodsWithRequiredNonHostScopedAntiAffinity, in that order.
+func podCacheCounts(ni schedulerinterface.NodeInfo) [3]int {
+	return [3]int{
+		len(ni.GetPodsWithAffinity()),
+		len(ni.GetPodsWithRequiredAntiAffinity()),
+		// Only tracked when the InterPodAffinityHostnameFastPath feature gate is enabled.
+		len(ni.GetPodsWithRequiredNonHostScopedAntiAffinity()),
+	}
+}
+
+// updatePodCaches adds ni to the pod caches it joined and removes it from the ones it left in a pod
+// change, given its podCacheCounts from before the change. A node is in a cache exactly when its
+// count for it is non-zero, so the caches never need searching.
+func (data *internalDeltaSnapshotData) updatePodCaches(ni schedulerinterface.NodeInfo, before [3]int) {
+	after := podCacheCounts(ni)
+	data.updatePodCache(&data.havePodsWithAffinity, &data.havePodsWithAffinityPositions, ni, before[0], after[0])
+	data.updatePodCache(&data.havePodsWithRequiredAntiAffinity, &data.havePodsWithRequiredAntiAffinityPositions, ni, before[1], after[1])
+	data.updatePodCache(&data.havePodsWithRequiredNonHostScopedAntiAffinity, &data.havePodsWithRequiredNonHostScopedAntiAffinityPositions, ni, before[2], after[2])
+}
+
+// updatePodCache appends ni to list when its count went from zero to non-zero, and removes it when
+// the count went back to zero. No-op if the list isn't built.
+func (data *internalDeltaSnapshotData) updatePodCache(list *[]schedulerinterface.NodeInfo, positions *[]int32, ni schedulerinterface.NodeInfo, before, after int) {
+	joined, left := before == 0 && after > 0, before > 0 && after == 0
+	if *list == nil || (!joined && !left) {
+		return
+	}
+	idx, found := data.getNodeIndex(ni.Node().Name)
+	if !found {
+		// Unreachable as long as ni is visible in this layer. Fall back to rebuilding the caches.
+		data.clearPodCaches()
+		return
+	}
+	if joined {
+		growPodCachePositions(positions, idx)
+		(*positions)[idx] = int32(len(*list))
+		*list = append(*list, ni)
+		return
+	}
+	data.removeFromPodCache(list, *positions, idx)
+}
+
+// removeFromPodCache removes the node at idx in getNodeInfoList() from list in O(1), by swapping it
+// with the last entry and truncating. Freed slots aren't cleared, since previously returned slices
+// may share them.
+func (data *internalDeltaSnapshotData) removeFromPodCache(list *[]schedulerinterface.NodeInfo, positions []int32, idx int) {
+	if idx >= len(positions) || positions[idx] < 0 {
+		return
+	}
+	i := positions[idx]
+	last := len(*list) - 1
+	moved := (*list)[last]
+	movedIdx, found := data.getNodeIndex(moved.Node().Name)
+	if !found {
+		// Unreachable, the list only holds nodes visible in this layer. Fall back to rebuilding.
+		data.clearPodCaches()
+		return
+	}
+	(*list)[i] = moved
+	positions[movedIdx] = i
+	// Set after movedIdx, in case the removed node was the last entry.
+	positions[idx] = -1
+	*list = (*list)[:last]
+}
+
+// replaceNodeInPodCaches swaps the pod cache entries for old's node for new, keeping their positions.
+// Only the built caches old is in are touched, so nodes without affinity pods don't look up their
+// position.
+func (data *internalDeltaSnapshotData) replaceNodeInPodCaches(old, new schedulerinterface.NodeInfo) {
+	counts := podCacheCounts(old)
+	if (counts[0] == 0 || data.havePodsWithAffinity == nil) &&
+		(counts[1] == 0 || data.havePodsWithRequiredAntiAffinity == nil) &&
+		(counts[2] == 0 || data.havePodsWithRequiredNonHostScopedAntiAffinity == nil) {
+		return
+	}
+	idx, found := data.getNodeIndex(new.Node().Name)
+	if !found {
+		// Unreachable as long as new is visible in this layer. Fall back to rebuilding the caches.
+		data.clearPodCaches()
+		return
+	}
+	if counts[0] > 0 {
+		replaceInPodCache(data.havePodsWithAffinity, data.havePodsWithAffinityPositions, idx, new)
+	}
+	if counts[1] > 0 {
+		replaceInPodCache(data.havePodsWithRequiredAntiAffinity, data.havePodsWithRequiredAntiAffinityPositions, idx, new)
+	}
+	if counts[2] > 0 {
+		replaceInPodCache(data.havePodsWithRequiredNonHostScopedAntiAffinity, data.havePodsWithRequiredNonHostScopedAntiAffinityPositions, idx, new)
+	}
+}
+
+// replaceInPodCache swaps the list entry for the node at idx in getNodeInfoList() for ni, keeping
+// its position. No-op if the list isn't built.
+func replaceInPodCache(list []schedulerinterface.NodeInfo, positions []int32, idx int, ni schedulerinterface.NodeInfo) {
+	if idx < len(positions) && positions[idx] >= 0 {
+		list[positions[idx]] = ni
+	}
+}
+
+// growPodCachePositions extends positions with -1 entries until it covers idx.
+func growPodCachePositions(positions *[]int32, idx int) {
+	for len(*positions) <= idx {
+		*positions = append(*positions, -1)
+	}
+}
+
+// swapPodCachePositions swaps the entries for the nodes at i and j in getNodeInfoList(). No-op if
+// the list isn't built.
+func swapPodCachePositions(positions *[]int32, i, j int) {
+	if *positions == nil {
+		return
+	}
+	growPodCachePositions(positions, max(i, j))
+	(*positions)[i], (*positions)[j] = (*positions)[j], (*positions)[i]
 }
 
 func (data *internalDeltaSnapshotData) removeNodeInfo(nodeName string) error {
@@ -417,7 +555,7 @@ func (data *internalDeltaSnapshotData) nodeInfoToModify(nodeName string) (schedu
 		dni := nodeInfo.Snapshot()
 		data.modifiedNodeInfoMap[nodeName] = dni
 		data.replaceInNodeInfoList(dni)
-		data.clearPodCaches()
+		data.replaceNodeInPodCaches(nodeInfo, dni)
 		return dni, true
 	default:
 		return nil, false
@@ -430,9 +568,11 @@ func (data *internalDeltaSnapshotData) addPodInfo(podInfo schedulerinterface.Pod
 		return clustersnapshot.ErrNodeNotFound
 	}
 
+	before := podCacheCounts(ni)
 	ni.AddPodInfo(podInfo)
 
-	data.clearPodCaches()
+	data.updatePodCaches(ni, before)
+	data.pvcNamespaceMap = nil
 	return nil
 }
 
@@ -459,11 +599,13 @@ func (data *internalDeltaSnapshotData) removePod(namespace, name, nodeName strin
 	// The clone shares PodInfos with current, and RemovePod matches pods by UID anyway.
 	// The node is guaranteed to exist because it was checked via getNodeInfo.
 	ni, _ := data.nodeInfoToModify(nodeName)
+	before := podCacheCounts(ni)
 	if err := ni.RemovePod(klog.Background(), podInfo.GetPod()); err != nil {
 		return fmt.Errorf("cannot remove pod; %v", err)
 	}
 
-	data.clearPodCaches()
+	data.updatePodCaches(ni, before)
+	data.pvcNamespaceMap = nil
 	return nil
 }
 
@@ -548,12 +690,16 @@ func (snapshot *deltaSnapshotStoreNodeLister) HavePodsWithAffinityList() ([]sche
 
 	nodeInfoList := snapshot.data.getNodeInfoList()
 	havePodsWithAffinityList := make([]schedulerinterface.NodeInfo, 0, len(nodeInfoList))
-	for _, node := range nodeInfoList {
+	positions := make([]int32, len(nodeInfoList))
+	for i, node := range nodeInfoList {
+		positions[i] = -1
 		if len(node.GetPodsWithAffinity()) > 0 {
+			positions[i] = int32(len(havePodsWithAffinityList))
 			havePodsWithAffinityList = append(havePodsWithAffinityList, node)
 		}
 	}
 	data.havePodsWithAffinity = havePodsWithAffinityList
+	data.havePodsWithAffinityPositions = positions
 	return data.havePodsWithAffinity, nil
 }
 
@@ -566,12 +712,16 @@ func (snapshot *deltaSnapshotStoreNodeLister) HavePodsWithRequiredAntiAffinityLi
 
 	nodeInfoList := snapshot.data.getNodeInfoList()
 	havePodsWithRequiredAntiAffinityList := make([]schedulerinterface.NodeInfo, 0, len(nodeInfoList))
-	for _, node := range nodeInfoList {
+	positions := make([]int32, len(nodeInfoList))
+	for i, node := range nodeInfoList {
+		positions[i] = -1
 		if len(node.GetPodsWithRequiredAntiAffinity()) > 0 {
+			positions[i] = int32(len(havePodsWithRequiredAntiAffinityList))
 			havePodsWithRequiredAntiAffinityList = append(havePodsWithRequiredAntiAffinityList, node)
 		}
 	}
 	data.havePodsWithRequiredAntiAffinity = havePodsWithRequiredAntiAffinityList
+	data.havePodsWithRequiredAntiAffinityPositions = positions
 	return data.havePodsWithRequiredAntiAffinity, nil
 }
 
@@ -584,12 +734,16 @@ func (snapshot *deltaSnapshotStoreNodeLister) HavePodsWithRequiredNonHostScopedA
 
 	nodeInfoList := snapshot.data.getNodeInfoList()
 	havePodsWithRequiredNonHostScopedAntiAffinityList := make([]schedulerinterface.NodeInfo, 0, len(nodeInfoList))
-	for _, node := range nodeInfoList {
+	positions := make([]int32, len(nodeInfoList))
+	for i, node := range nodeInfoList {
+		positions[i] = -1
 		if len(node.GetPodsWithRequiredNonHostScopedAntiAffinity()) > 0 {
+			positions[i] = int32(len(havePodsWithRequiredNonHostScopedAntiAffinityList))
 			havePodsWithRequiredNonHostScopedAntiAffinityList = append(havePodsWithRequiredNonHostScopedAntiAffinityList, node)
 		}
 	}
 	data.havePodsWithRequiredNonHostScopedAntiAffinity = havePodsWithRequiredNonHostScopedAntiAffinityList
+	data.havePodsWithRequiredNonHostScopedAntiAffinityPositions = positions
 	return data.havePodsWithRequiredNonHostScopedAntiAffinity, nil
 }
 
