@@ -152,5 +152,13 @@ func CalculateUtilizationOfResource(nodeInfo *framework.NodeInfo, resourceName a
 		podsRequest.Add(resourceValue)
 	}
 
-	return float64(podsRequest.MilliValue()) / float64(nodeAllocatable.MilliValue()-daemonSetAndMirrorPodsUtilization.MilliValue()), nil
+	if podsRequest.MilliValue() == 0 {
+		return 0, nil
+	}
+	// Skipped DaemonSet/mirror pods may request all of allocatable or more.
+	remainingAllocatable := nodeAllocatable.MilliValue() - daemonSetAndMirrorPodsUtilization.MilliValue()
+	if remainingAllocatable <= 0 {
+		return 1, nil
+	}
+	return float64(podsRequest.MilliValue()) / float64(remainingAllocatable), nil
 }
