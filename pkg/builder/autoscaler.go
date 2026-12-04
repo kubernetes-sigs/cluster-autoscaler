@@ -54,6 +54,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/scaledowncandidates"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/scaledowncandidates/emptycandidates"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/scaledowncandidates/previouscandidates"
+	"sigs.k8s.io/cluster-autoscaler/pkg/processors/skippednodegroups"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	"sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas/capacityquota"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
@@ -180,6 +181,15 @@ func (b *AutoscalerBuilder) Build(ctx context.Context) (core.Autoscaler, *loop.L
 
 	opts.Processors = ca_processors.DefaultProcessors(autoscalingOptions)
 	opts.Processors.TemplateNodeInfoProvider = nodeinfosprovider.NewDefaultTemplateNodeInfoProvider(&autoscalingOptions.NodeInfoCacheExpireTime, autoscalingOptions.ForceDaemonSets)
+
+	var skippedNGEvaluator *skippednodegroups.Evaluator
+	if autoscalingOptions.ScaleUpSimulationForSkippedNodeGroupsEnabled {
+		evaluatorHandle, err := skippednodegroups.NewEvaluatorFrameworkHandle(ctx, b.informerFactory, autoscalingOptions.SchedulerConfig)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to create framework handle for the skipped node groups evaluator: %w", err)
+		}
+		skippedNGEvaluator = skippednodegroups.NewEvaluator(evaluatorHandle, skippednodegroups.DefaultEvaluatorOptions())
+	}
 	podListProcessor := podlistprocessor.NewDefaultPodListProcessor(scheduling.ScheduleAnywhere)
 
 	opts.ScaleUpFailuresRegistry = scaleupfailures.NewRegistry()
@@ -241,6 +251,14 @@ func (b *AutoscalerBuilder) Build(ctx context.Context) (core.Autoscaler, *loop.L
 				autoscalingStatusProcessors = append(autoscalingStatusProcessors, cbprocessor.NewCapacityBufferAutoscalingStatusProcessor(readyReplicasController, buffersPodsRegistry))
 			}
 		}
+	}
+
+	// Compose skippednodegroups before CapacityBuffer's FakePodsScaleUpStatusProcessor (which
+	// emits NotTriggerScaleUp events for buffers before filtering out its fake pods) and after
+	// ProactiveScaleup's podinjection filter below (which strips injected fake pods without events).
+	if skippedNGEvaluator != nil {
+		opts.Processors.ScaleUpStatusProcessor = status.NewCombinedScaleUpStatusProcessor([]status.ScaleUpStatusProcessor{
+			skippednodegroups.NewScaleUpStatusProcessor(skippedNGEvaluator), opts.Processors.ScaleUpStatusProcessor})
 	}
 
 	opts.Processors.AutoscalingStatusProcessor = status.NewCombinedAutoscalingStatusProcessor(autoscalingStatusProcessors)
@@ -322,6 +340,12 @@ func (b *AutoscalerBuilder) Build(ctx context.Context) (core.Autoscaler, *loop.L
 		if !ok {
 			return nil, nil, fmt.Errorf("failed to sync informer caches")
 		}
+	}
+
+	// Start the background evaluator only after Build succeeds and informer caches have synced so
+	// an earlier error cannot leak the worker goroutine.
+	if skippedNGEvaluator != nil {
+		go skippedNGEvaluator.Run(ctx)
 	}
 
 	if b.podObserver == nil {

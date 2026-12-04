@@ -18,6 +18,7 @@ package inmemory
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -25,9 +26,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	fakecloudprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core"
 	"sigs.k8s.io/cluster-autoscaler/pkg/test/integration"
 	synctestutils "sigs.k8s.io/cluster-autoscaler/pkg/test/integration/synctest"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
@@ -232,5 +235,82 @@ func TestFixNodeGroupSize_ZeroOrMaxNodeScaling(t *testing.T) {
 		targetSize, err := ng.TargetSize(ctx)
 		assert.NoError(t, err)
 		assert.Equal(t, 4, targetSize)
+	})
+}
+
+func TestScaleUp_SkippedNodeGroupsAttribution(t *testing.T) {
+	testConfig := integration.NewTestConfig().
+		WithOverrides(
+			integration.WithCloudProviderName("gce"),
+			func(options *config.AutoscalingOptions) {
+				options.ScaleUpSimulationForSkippedNodeGroupsEnabled = true
+			},
+		)
+
+	options := testConfig.ResolveOptions()
+	infra := integration.SetupInfrastructure(t)
+	fakes := infra.Fakes
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := test.GetTestContextWithCancel(t)
+		defer synctestutils.TearDown(cancel)
+
+		autoscaler, _, err := integration.DefaultAutoscalingBuilder(options, infra).Build(ctx)
+		assert.NoError(t, err)
+		staticAutoscaler, ok := autoscaler.(*core.StaticAutoscaler)
+		assert.True(t, ok, "expected *core.StaticAutoscaler")
+		fakeRecorder := record.NewFakeRecorder(10)
+		staticAutoscaler.Recorder = fakeRecorder
+
+		// Both node groups are at max size (1/1) so both are skipped during scale-up.
+		smallNode := test.BuildTestNode("small-node-0", 1000, 1000*1024*1024, test.IsReady(true))
+		bigNode := test.BuildTestNode("big-node-0", 4000, 4000*1024*1024, test.IsReady(true))
+		fakes.CloudProvider.AddNodeGroup("ng-small", fakecloudprovider.WithNode(smallNode), fakecloudprovider.WithNGSize(1, 1))
+		fakes.CloudProvider.AddNodeGroup("ng-big", fakecloudprovider.WithNode(bigNode), fakecloudprovider.WithNGSize(1, 1))
+
+		// Occupy both existing nodes so the pending pod cannot fit on existing capacity.
+		fakes.K8s.AddPod(test.BuildScheduledTestPod("filler-small", 900, 100*1024*1024, smallNode.Name))
+		fakes.K8s.AddPod(test.BuildScheduledTestPod("filler-big", 3000, 100*1024*1024, bigNode.Name))
+
+		// bigPod needs 2000m CPU: fits ng-big (remains skipped) but not ng-small (moves to rejected).
+		bigPod := test.BuildTestPod("big-pod", 2000, 100*1024*1024, test.MarkUnschedulable(),
+			test.WithControllerOwnerRef("big-rs", "ReplicaSet", "big-rs-uid"))
+		bigPod.UID = "big-pod-uid"
+		fakes.K8s.AddPod(bigPod)
+
+		// Loop 1: no verdicts yet — conservatively reports both skipped groups and schedules
+		// background evaluation; synctest.Wait() inside MustRunOnceAfter lets the worker finish
+		// before Loop 2.
+		synctestutils.MustRunOnceAfter(ctx, t, autoscaler, 10*time.Second)
+
+		// Loop 2: loop 1's verdicts are applied — ng-small is moved to RejectedNodeGroups
+		// ("Insufficient cpu") while ng-big stays in SkippedNodeGroups ("max node group size
+		// reached").
+		synctestutils.MustRunOnceAfter(ctx, t, autoscaler, 10*time.Second)
+
+		var events []string
+		for {
+			select {
+			case ev := <-fakeRecorder.Events:
+				events = append(events, ev)
+			default:
+				goto done
+			}
+		}
+	done:
+		var sawColdEvent, sawWarmAttributedEvent bool
+		for _, ev := range events {
+			if !strings.Contains(ev, "NotTriggerScaleUp") {
+				continue
+			}
+			if strings.Contains(ev, "2 max node group size reached") {
+				sawColdEvent = true
+			}
+			if strings.Contains(ev, "1 Insufficient cpu") && strings.Contains(ev, "1 max node group size reached") {
+				sawWarmAttributedEvent = true
+			}
+		}
+		assert.True(t, sawColdEvent, "expected cold-loop NotTriggerScaleUp event with 2 max node group size reached; got events: %v", events)
+		assert.True(t, sawWarmAttributedEvent, "expected warm-loop NotTriggerScaleUp event with 1 Insufficient cpu and 1 max node group size reached; got events: %v", events)
 	})
 }
