@@ -240,7 +240,8 @@ func TestEquivalenceGroupSharesMapsAndDoesNotMutateInputs(t *testing.T) {
 //  3. Run ScaleUpStatusProcessor.Process for unschedulablePods.
 //  4. Assert each pod has its expectedRejections (and all other skipped node groups remain skipped)
 //     and that eval.isJobEnqueued() matches expectPendingJob.
-//  5. If runEvaluatorAfterProcess is true, run Evaluator.ProcessPendingNow synchronously.
+//  5. If runEvaluatorAfterProcess is true, run Evaluator.ProcessPendingNow synchronously and, if
+//     expectedEvaluatedPairs > 0, assert the exact number of pairs evaluated.
 type lifecycleStep struct {
 	advanceClock             time.Duration
 	updateTemplates          map[string]*apiv1.Node
@@ -248,11 +249,11 @@ type lifecycleStep struct {
 	expectedRejections       map[string]map[string]string // pod name -> (node group -> failing predicate)
 	expectPendingJob         bool
 	runEvaluatorAfterProcess bool
+	expectedEvaluatedPairs   int
 }
 
 // TestVerdictLifecycle follows cached verdicts across loops: which pods they are applied to, how
-// long they are used (e.g. after a template change or TTL expiry), and which pairs are handed to
-// the worker.
+// long they are used (e.g. after a template change or TTL expiry), and how pending jobs are merged.
 func TestVerdictLifecycle(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -417,9 +418,9 @@ func TestVerdictLifecycle(t *testing.T) {
 			},
 		},
 		{
-			// The second status replaces the pending job before the worker picks it up, so big-1's
-			// pairs are never evaluated and the next status with big-1 requests them again.
-			name: "newest pending job replaces an older one",
+			// Two statuses in one loop with different pods (e.g. two scale-up salvo iterations): the
+			// second one is merged into the pending job instead of replacing it.
+			name: "pending jobs are merged",
 			steps: []lifecycleStep{
 				{
 					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
@@ -432,16 +433,66 @@ func TestVerdictLifecycle(t *testing.T) {
 					expectedRejections:       nil,
 					expectPendingJob:         true,
 					runEvaluatorAfterProcess: true,
+					expectedEvaluatedPairs:   4,
 				},
 				{
-					unschedulablePods: []*apiv1.Pod{selectorPod("selector-1")},
+					unschedulablePods: []*apiv1.Pod{selectorPod("selector-1"), bigPod("big-1")},
 					expectedRejections: map[string]map[string]string{
 						"selector-1": {smallNodeGroup: "NodeAffinity"},
+						"big-1":      {smallNodeGroup: "NodeResourcesFit"},
+					},
+					expectPendingJob: false,
+				},
+			},
+		},
+		{
+			// Salvo iterations see shrinking, overlapping sets of pods: selector-1's pairs are in both
+			// jobs, but are evaluated once.
+			name: "overlapping statuses evaluate each pair once",
+			steps: []lifecycleStep{
+				{
+					unschedulablePods:        []*apiv1.Pod{bigPod("big-1"), selectorPod("selector-1")},
+					expectedRejections:       nil,
+					expectPendingJob:         true,
+					runEvaluatorAfterProcess: false,
+				},
+				{
+					unschedulablePods:        []*apiv1.Pod{selectorPod("selector-1")},
+					expectedRejections:       nil,
+					expectPendingJob:         true,
+					runEvaluatorAfterProcess: true,
+					expectedEvaluatedPairs:   4,
+				},
+			},
+		},
+		{
+			// Existing pending pairs go first (FIFO): selector-1's pairs are cut off, so the next
+			// status with selector-1 requests them again.
+			name:      "merged job is bounded by MaxPairsPerLoop",
+			setupOpts: func(o *EvaluatorOptions) { o.MaxPairsPerLoop = 2 },
+			steps: []lifecycleStep{
+				{
+					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections:       nil,
+					expectPendingJob:         true,
+					runEvaluatorAfterProcess: false,
+				},
+				{
+					unschedulablePods:        []*apiv1.Pod{selectorPod("selector-1")},
+					expectedRejections:       nil,
+					expectPendingJob:         true,
+					runEvaluatorAfterProcess: true,
+					expectedEvaluatedPairs:   2,
+				},
+				{
+					unschedulablePods: []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections: map[string]map[string]string{
+						"big-1": {smallNodeGroup: "NodeResourcesFit"},
 					},
 					expectPendingJob: false,
 				},
 				{
-					unschedulablePods:  []*apiv1.Pod{bigPod("big-1")},
+					unschedulablePods:  []*apiv1.Pod{selectorPod("selector-1")},
 					expectedRejections: nil,
 					expectPendingJob:   true,
 				},
@@ -468,7 +519,10 @@ func TestVerdictLifecycle(t *testing.T) {
 				}
 				assert.Equal(t, step.expectPendingJob, eval.isJobEnqueued(), "pending job after step %d", i)
 				if step.runEvaluatorAfterProcess {
-					eval.ProcessPendingNow(context.Background())
+					evaluated := eval.ProcessPendingNow(context.Background())
+					if step.expectedEvaluatedPairs > 0 {
+						assert.Equal(t, step.expectedEvaluatedPairs, evaluated, "evaluated pairs after step %d", i)
+					}
 				}
 			}
 		})
@@ -589,6 +643,7 @@ func TestProcessJobSkipsAlreadyFreshPair(t *testing.T) {
 			podGroupIdxs: []int{0},
 		}},
 		podGroups: []jobPodGroup{{exemplarPod: pod.DeepCopy(), podUIDs: []types.UID{pod.UID}}},
+		pairs:     1,
 	})
 	assert.Equal(t, 0, eval.ProcessPendingNow(context.Background()))
 }
