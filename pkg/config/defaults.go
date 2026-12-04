@@ -75,6 +75,7 @@ func DefaultAutoscalingOptions() AutoscalingOptions {
 		MaxStartupTime:            20 * time.Minute,
 		MaxTotalUnreadyPercentage: 45,
 		OkTotalUnreadyCount:       3,
+		UnreadyNodesScope:         UnreadyNodesScopeCluster,
 		NodeInfoCacheExpireTime:   87600 * time.Hour,
 
 		// Scale-up defaults
