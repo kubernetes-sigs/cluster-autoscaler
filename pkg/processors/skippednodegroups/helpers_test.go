@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
+	clocktesting "k8s.io/utils/clock/testing"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
@@ -106,9 +107,34 @@ func (r *mockTemplateNodeInfoRegistry) setTemplate(nodeGroup string, node *apiv1
 
 func newTestEvaluator(t *testing.T) *Evaluator {
 	t.Helper()
+	eval, _ := newTestEvaluatorWithClock(t, nil)
+	return eval
+}
+
+func newTestEvaluatorWithClock(t *testing.T, modify func(*EvaluatorOptions)) (*Evaluator, *clocktesting.FakePassiveClock) {
+	t.Helper()
+	fakeClock := clocktesting.NewFakePassiveClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	opts := DefaultEvaluatorOptions()
+	opts.Clock = fakeClock
 	opts.PairsPerSecond = 0 // Unlimited: tests should not depend on the rate limiter.
-	return NewEvaluator(framework.NewTestFrameworkHandleOrDie(t), opts)
+	if modify != nil {
+		modify(&opts)
+	}
+	return NewEvaluator(framework.NewTestFrameworkHandleOrDie(t), opts), fakeClock
+}
+
+func advanceClock(c *clocktesting.FakePassiveClock, d time.Duration) {
+	c.SetTime(c.Now().Add(d))
+}
+
+func cachedVerdictKeys(eval *Evaluator) []verdictKey {
+	eval.verdicts.mu.Lock()
+	defer eval.verdicts.mu.Unlock()
+	keys := make([]verdictKey, 0, len(eval.verdicts.cache))
+	for k := range eval.verdicts.cache {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 // newTestContext builds an AutoscalingContext with the feature enabled, a test cloud provider,
@@ -149,7 +175,8 @@ func buildScaleUpStatus(ctx *ca_context.AutoscalingContext, skipped map[string]s
 }
 
 // assertAttribution checks that ns has exactly wantRejected (node group -> failing predicate)
-// in RejectedNodeGroups and every other node group of skipped in SkippedNodeGroups.
+// in RejectedNodeGroups (with pod-free cached errors) and every other node group of skipped in
+// SkippedNodeGroups.
 func assertAttribution(t *testing.T, ns status.NoScaleUpInfo, skipped map[string]status.Reasons, wantRejected map[string]string, msgAndArgs ...any) {
 	t.Helper()
 	wantSkipped := make(map[string]status.Reasons, len(skipped))
@@ -160,6 +187,24 @@ func assertAttribution(t *testing.T, ns status.NoScaleUpInfo, skipped map[string
 	}
 	assert.Equal(t, wantSkipped, ns.SkippedNodeGroups, msgAndArgs...)
 	assert.Equal(t, wantRejected, failingPredicates(t, ns.RejectedNodeGroups), msgAndArgs...)
+	for ng := range wantRejected {
+		assertPodFree(t, ns.RejectedNodeGroups[ng], []*apiv1.Pod{ns.Pod}, msgAndArgs...)
+	}
+}
+
+// assertPodFree checks that a rejection served from the cache keeps its reasons but no longer
+// references the pod it was evaluated for, which would show up as the pod's name in Error(): cached
+// verdicts are shared by all pods of a group and must not pin a pod in memory.
+func assertPodFree(t *testing.T, reason status.Reasons, pods []*apiv1.Pod, msgAndArgs ...any) {
+	t.Helper()
+	schedErr, ok := reason.(clustersnapshot.SchedulingError)
+	if !assert.True(t, ok, "expected a SchedulingError, got %T", reason) {
+		return
+	}
+	assert.NotEmpty(t, schedErr.Reasons(), msgAndArgs...)
+	for _, pod := range pods {
+		assert.NotContains(t, schedErr.Error(), pod.Name, msgAndArgs...)
+	}
 }
 
 func assertGroupsShareMaps(t *testing.T, st *status.ScaleUpStatus) {

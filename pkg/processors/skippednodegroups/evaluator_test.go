@@ -92,8 +92,8 @@ func TestEvaluatorLookupAndSchedule(t *testing.T) {
 	assert.Len(t, rejections[0], 1)
 	assert.Equal(t, "NodeResourcesFit", rejections[0]["ng-small"].FailingPredicateName())
 	assert.Empty(t, rejections[1])
-	// We enqueue the same job again
-	assert.True(t, eval.isJobEnqueued())
+	// All pairs are now cached, so no new job is enqueued.
+	assert.False(t, eval.isJobEnqueued())
 }
 
 // TestEvaluatorRunsConcurrentlyWithMainLoopPredicateChecks exercises the real deployment shape under

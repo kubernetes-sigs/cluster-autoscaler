@@ -20,9 +20,11 @@ import (
 	"context"
 	"maps"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
@@ -74,8 +76,9 @@ func TestProcessIsNoOp(t *testing.T) {
 }
 
 // TestAttribution verifies that after the worker evaluates a pod against skipped node groups,
-// node groups failing a predicate move to RejectedNodeGroups (with the failing predicate) and
-// fitting node groups stay in SkippedNodeGroups with their original reasons.
+// node groups failing a predicate move to RejectedNodeGroups (with a pod-free failing predicate),
+// fitting node groups stay in SkippedNodeGroups with their original reasons, and cached verdicts
+// are served without queueing another job.
 func TestAttribution(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -125,13 +128,14 @@ func TestAttribution(t *testing.T) {
 			eval.ProcessPendingNow(context.Background())
 
 			proc.Process(context.Background(), autoscalingCtx, st)
+			assert.False(t, eval.isJobEnqueued(), "cached verdicts should not queue another job")
 			assertAttribution(t, st.PodsRemainUnschedulable[0], skipped, tc.wantRejected)
 		})
 	}
 }
 
 // TestFirstLoopLeavesStatusUntouched checks that before any verdicts exist, Process queues work
-// for the evaluator without modifying the status.
+// for the evaluator without modifying the status or populating the cache on the main loop.
 func TestFirstLoopLeavesStatusUntouched(t *testing.T) {
 	eval := newTestEvaluator(t)
 	proc := NewScaleUpStatusProcessor(eval)
@@ -144,6 +148,7 @@ func TestFirstLoopLeavesStatusUntouched(t *testing.T) {
 	proc.Process(context.Background(), autoscalingCtx, st)
 
 	assert.True(t, eval.isJobEnqueued())
+	assert.Zero(t, eval.verdicts.size(), "nothing is evaluated on the main loop")
 	assert.Equal(t, skipped, st.PodsRemainUnschedulable[0].SkippedNodeGroups)
 	assert.Equal(t, existingRejected, st.PodsRemainUnschedulable[0].RejectedNodeGroups)
 }
@@ -221,6 +226,7 @@ func TestEquivalenceGroupSharesMapsAndDoesNotMutateInputs(t *testing.T) {
 		assert.Len(t, ns.RejectedNodeGroups, 2)
 		assert.Equal(t, existingRejected["ng-other"], ns.RejectedNodeGroups["ng-other"])
 		assert.Equal(t, "NodeResourcesFit", failingPredicate(t, ns.RejectedNodeGroups[smallNodeGroup]))
+		assertPodFree(t, ns.RejectedNodeGroups[smallNodeGroup], pods)
 	}
 	assertGroupsShareMaps(t, st)
 	assert.Equal(t, skippedBefore, skipped)
@@ -229,23 +235,29 @@ func TestEquivalenceGroupSharesMapsAndDoesNotMutateInputs(t *testing.T) {
 }
 
 // lifecycleStep describes one autoscaling loop in TestVerdictLifecycle:
-//  1. Apply any updateTemplates to the template registry.
-//  2. Run ScaleUpStatusProcessor.Process for unschedulablePods.
-//  3. Assert each pod has its expectedRejections (and all other skipped node groups remain skipped).
-//  4. If runEvaluatorAfterProcess is true, run Evaluator.ProcessPendingNow synchronously.
+//  1. Advance the fake clock by advanceClock.
+//  2. Apply any updateTemplates to the template registry.
+//  3. Run ScaleUpStatusProcessor.Process for unschedulablePods.
+//  4. Assert each pod has its expectedRejections (and all other skipped node groups remain skipped)
+//     and that eval.isJobEnqueued() matches expectPendingJob.
+//  5. If runEvaluatorAfterProcess is true, run Evaluator.ProcessPendingNow synchronously.
 type lifecycleStep struct {
+	advanceClock             time.Duration
 	updateTemplates          map[string]*apiv1.Node
 	unschedulablePods        []*apiv1.Pod
 	expectedRejections       map[string]map[string]string // pod name -> (node group -> failing predicate)
+	expectPendingJob         bool
 	runEvaluatorAfterProcess bool
 }
 
-// TestVerdictLifecycle follows verdicts across loops: which pods they are applied to, when a changed
-// template is picked up, and when verdicts disappear.
+// TestVerdictLifecycle follows cached verdicts across loops: which pods they are applied to, how
+// long they are used (e.g. after a template change or TTL expiry), and which pairs are handed to
+// the worker.
 func TestVerdictLifecycle(t *testing.T) {
 	tests := []struct {
-		name  string
-		steps []lifecycleStep
+		name      string
+		setupOpts func(*EvaluatorOptions)
+		steps     []lifecycleStep
 	}{
 		{
 			// big-2 has never been evaluated, but big-1 of the same group has.
@@ -254,6 +266,7 @@ func TestVerdictLifecycle(t *testing.T) {
 				{
 					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
 					expectedRejections:       nil,
+					expectPendingJob:         true,
 					runEvaluatorAfterProcess: true,
 				},
 				{
@@ -262,6 +275,7 @@ func TestVerdictLifecycle(t *testing.T) {
 						"big-1": {smallNodeGroup: "NodeResourcesFit"},
 						"big-2": {smallNodeGroup: "NodeResourcesFit"},
 					},
+					expectPendingJob: false,
 				},
 			},
 		},
@@ -272,21 +286,83 @@ func TestVerdictLifecycle(t *testing.T) {
 				{
 					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
 					expectedRejections:       nil,
+					expectPendingJob:         true,
 					runEvaluatorAfterProcess: true,
 				},
 				{
 					unschedulablePods:  []*apiv1.Pod{bigPod("big-3")},
 					expectedRejections: nil,
+					expectPendingJob:   true,
 				},
 			},
 		},
 		{
-			// ng-small gets a bigger machine type. The old verdict applies until the next evaluation finishes.
-			name: "template change is picked up by the next evaluation",
+			// Template NodeInfos are rebuilt every loop under a new random name that is also written
+			// into the hostname label. Verdicts are keyed by node group id, so they are kept.
+			name: "regenerated template keeps the verdicts",
 			steps: []lifecycleStep{
 				{
 					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
 					expectedRejections:       nil,
+					expectPendingJob:         true,
+					runEvaluatorAfterProcess: true,
+				},
+				{
+					updateTemplates: map[string]*apiv1.Node{
+						smallNodeGroup: templateNode("small-template-other-name", 1000, 1000, map[string]string{apiv1.LabelHostname: "small-template-other-name"}, nil),
+					},
+					unschedulablePods: []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections: map[string]map[string]string{
+						"big-1": {smallNodeGroup: "NodeResourcesFit"},
+					},
+					expectPendingJob: false,
+				},
+			},
+		},
+		{
+			// Verdicts are still applied a second before the TTL, and a second after it they are
+			// unknown again until the worker has evaluated them again.
+			name: "verdict is applied until it expires and is then evaluated again",
+			steps: []lifecycleStep{
+				{
+					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections:       nil,
+					expectPendingJob:         true,
+					runEvaluatorAfterProcess: true,
+				},
+				{
+					advanceClock:      DefaultVerdictTTL - time.Second,
+					unschedulablePods: []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections: map[string]map[string]string{
+						"big-1": {smallNodeGroup: "NodeResourcesFit"},
+					},
+					expectPendingJob: false,
+				},
+				{
+					advanceClock:             2 * time.Second,
+					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections:       nil,
+					expectPendingJob:         true,
+					runEvaluatorAfterProcess: true,
+				},
+				{
+					unschedulablePods: []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections: map[string]map[string]string{
+						"big-1": {smallNodeGroup: "NodeResourcesFit"},
+					},
+					expectPendingJob: false,
+				},
+			},
+		},
+		{
+			// ng-small gets a bigger machine type. The cache key does not capture the template, so the
+			// old verdict is applied until it expires; the next evaluation uses the new template.
+			name: "template change is picked up once the verdict expires",
+			steps: []lifecycleStep{
+				{
+					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections:       nil,
+					expectPendingJob:         true,
 					runEvaluatorAfterProcess: true,
 				},
 				{
@@ -297,71 +373,91 @@ func TestVerdictLifecycle(t *testing.T) {
 					expectedRejections: map[string]map[string]string{
 						"big-1": {smallNodeGroup: "NodeResourcesFit"},
 					},
+					expectPendingJob: false,
+				},
+				{
+					advanceClock:             DefaultVerdictTTL + time.Second,
+					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections:       nil,
+					expectPendingJob:         true,
 					runEvaluatorAfterProcess: true,
 				},
 				{
 					unschedulablePods:  []*apiv1.Pod{bigPod("big-1")},
 					expectedRejections: nil,
+					expectPendingJob:   false,
 				},
 			},
 		},
 		{
-			// Every finished job replaces all published verdicts, so once a job without big-1 finishes,
-			// big-1's verdicts are gone.
-			name: "verdicts of pods that are gone are dropped",
+			// Neither the lookups nor the sweep after small-1's job drop big-1's day-old verdicts.
+			name:      "verdicts never expire with a zero TTL",
+			setupOpts: func(o *EvaluatorOptions) { o.VerdictTTL = 0 },
 			steps: []lifecycleStep{
 				{
 					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
 					expectedRejections:       nil,
+					expectPendingJob:         true,
 					runEvaluatorAfterProcess: true,
 				},
 				{
-					unschedulablePods:        []*apiv1.Pod{selectorPod("selector-1")},
+					advanceClock:             24 * time.Hour,
+					unschedulablePods:        []*apiv1.Pod{smallPod("small-1")},
 					expectedRejections:       nil,
+					expectPendingJob:         true,
 					runEvaluatorAfterProcess: true,
 				},
 				{
-					unschedulablePods:  []*apiv1.Pod{bigPod("big-1")},
-					expectedRejections: nil,
+					unschedulablePods: []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections: map[string]map[string]string{
+						"big-1": {smallNodeGroup: "NodeResourcesFit"},
+					},
+					expectPendingJob: false,
 				},
 			},
 		},
 		{
 			// The second status replaces the pending job before the worker picks it up, so big-1's
-			// pairs are never evaluated.
+			// pairs are never evaluated and the next status with big-1 requests them again.
 			name: "newest pending job replaces an older one",
 			steps: []lifecycleStep{
 				{
 					unschedulablePods:        []*apiv1.Pod{bigPod("big-1")},
 					expectedRejections:       nil,
+					expectPendingJob:         true,
 					runEvaluatorAfterProcess: false,
 				},
 				{
 					unschedulablePods:        []*apiv1.Pod{selectorPod("selector-1")},
 					expectedRejections:       nil,
+					expectPendingJob:         true,
 					runEvaluatorAfterProcess: true,
-				},
-				{
-					// here runEvaluatorAfterProcess is false to avoid the results map update
-					unschedulablePods:  []*apiv1.Pod{bigPod("big-1")},
-					expectedRejections: nil,
 				},
 				{
 					unschedulablePods: []*apiv1.Pod{selectorPod("selector-1")},
 					expectedRejections: map[string]map[string]string{
 						"selector-1": {smallNodeGroup: "NodeAffinity"},
 					},
+					expectPendingJob: false,
+				},
+				{
+					unschedulablePods:  []*apiv1.Pod{bigPod("big-1")},
+					expectedRejections: nil,
+					expectPendingJob:   true,
 				},
 			},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			eval := newTestEvaluator(t)
+			eval, fakeClock := newTestEvaluatorWithClock(t, tc.setupOpts)
 			proc := NewScaleUpStatusProcessor(eval)
 			autoscalingCtx, skipped, registry := newTestContext(ngSmall(), ngBig())
 
 			for i, step := range tc.steps {
+				if step.advanceClock > 0 {
+					advanceClock(fakeClock, step.advanceClock)
+				}
 				for ng, node := range step.updateTemplates {
 					registry.setTemplate(ng, node)
 				}
@@ -370,6 +466,7 @@ func TestVerdictLifecycle(t *testing.T) {
 				for _, ns := range st.PodsRemainUnschedulable {
 					assertAttribution(t, ns, skipped, step.expectedRejections[ns.Pod.Name], "step %d, pod %s", i, ns.Pod.Name)
 				}
+				assert.Equal(t, step.expectPendingJob, eval.isJobEnqueued(), "pending job after step %d", i)
 				if step.runEvaluatorAfterProcess {
 					eval.ProcessPendingNow(context.Background())
 				}
@@ -379,30 +476,33 @@ func TestVerdictLifecycle(t *testing.T) {
 }
 
 // TestPairBudget checks that MaxPairsPerLoop bounds the number of (pod group, skipped node group)
-// pairs evaluated per loop, and that 0 means unlimited.
+// pairs evaluated per loop, and that lifting the budget only evaluates the remaining uncached pairs.
 func TestPairBudget(t *testing.T) {
+	allAttributed := map[string]map[string]string{
+		"big-1":      {smallNodeGroup: "NodeResourcesFit"},
+		"big-2":      {smallNodeGroup: "NodeResourcesFit"},
+		"big-3":      {smallNodeGroup: "NodeResourcesFit"},
+		"selector-1": {smallNodeGroup: "NodeAffinity"},
+	}
 	tests := []struct {
-		name         string
-		maxPairs     int
-		wantPairs    int
-		wantRejected map[string]map[string]string // optional: checked when all groups are within budget
+		name               string
+		maxPairs           int
+		wantPairs          int
+		wantPairsAfterLift int
 	}{
 		{
-			// 4 pairs / 2 skipped node groups = 2 of the 3 pod groups evaluated.
-			name:      "budget caps evaluated pairs",
-			maxPairs:  4,
-			wantPairs: 4,
+			// 4 pairs / 2 skipped node groups = 2 of the 3 pod groups evaluated; lifting the budget
+			// evaluates only the 1 remaining group (2 pairs).
+			name:               "budget caps evaluated pairs",
+			maxPairs:           4,
+			wantPairs:          4,
+			wantPairsAfterLift: 2,
 		},
 		{
-			name:      "no budget serves all groups",
-			maxPairs:  0,
-			wantPairs: 6,
-			wantRejected: map[string]map[string]string{
-				"big-1":      {smallNodeGroup: "NodeResourcesFit"},
-				"big-2":      {smallNodeGroup: "NodeResourcesFit"},
-				"big-3":      {smallNodeGroup: "NodeResourcesFit"},
-				"selector-1": {smallNodeGroup: "NodeAffinity"},
-			},
+			name:               "no budget serves all groups",
+			maxPairs:           0,
+			wantPairs:          6,
+			wantPairsAfterLift: 0,
 		},
 	}
 	for _, tc := range tests {
@@ -411,20 +511,84 @@ func TestPairBudget(t *testing.T) {
 			eval.opts.MaxPairsPerLoop = tc.maxPairs
 			proc := NewScaleUpStatusProcessor(eval)
 			autoscalingCtx, skipped, _ := newTestContext(ngSmall(), ngBig())
-			// 3 pod groups in total here: selectorPods, bigPods, smallPods.
 			pods := []*apiv1.Pod{selectorPod("selector-1"), bigPod("big-1"), bigPod("big-2"), bigPod("big-3"), smallPod("small-1"), smallPod("small-2")}
 
 			proc.Process(context.Background(), autoscalingCtx, buildScaleUpStatus(autoscalingCtx, skipped, pods...))
 			assert.Equal(t, tc.wantPairs, eval.ProcessPendingNow(context.Background()), "predicate checks")
 
+			eval.opts.MaxPairsPerLoop = 0
+			proc.Process(context.Background(), autoscalingCtx, buildScaleUpStatus(autoscalingCtx, skipped, pods...))
+			assert.Equal(t, tc.wantPairsAfterLift, eval.ProcessPendingNow(context.Background()), "predicate checks after lifting the budget")
+
 			st := buildScaleUpStatus(autoscalingCtx, skipped, pods...)
 			proc.Process(context.Background(), autoscalingCtx, st)
-			assert.Equal(t, tc.wantPairs, eval.ProcessPendingNow(context.Background()), "predicate checks on subsequent loop")
-			if tc.wantRejected != nil {
-				for _, ns := range st.PodsRemainUnschedulable {
-					assertAttribution(t, ns, skipped, tc.wantRejected[ns.Pod.Name], "pod %s", ns.Pod.Name)
-				}
+			assert.False(t, eval.isJobEnqueued(), "all groups should now be served from the cache")
+			for _, ns := range st.PodsRemainUnschedulable {
+				assertAttribution(t, ns, skipped, allAttributed[ns.Pod.Name], "pod %s after lifting the budget", ns.Pod.Name)
 			}
 		})
 	}
+}
+
+// TestExpiredVerdictsAreSwept checks that the worker drops expired verdicts that are no longer looked
+// up (e.g. because their pods are gone) and keeps the unexpired ones.
+func TestExpiredVerdictsAreSwept(t *testing.T) {
+	eval, fakeClock := newTestEvaluatorWithClock(t, nil)
+	proc := NewScaleUpStatusProcessor(eval)
+	autoscalingCtx, skipped, _ := newTestContext(ngSmall(), ngBig())
+
+	big := bigPod("big-1")
+	sel := selectorPod("selector-1")
+	small := smallPod("small-1")
+
+	proc.Process(context.Background(), autoscalingCtx, buildScaleUpStatus(autoscalingCtx, skipped, big))
+	eval.ProcessPendingNow(context.Background())
+
+	advanceClock(fakeClock, DefaultVerdictTTL/2)
+	proc.Process(context.Background(), autoscalingCtx, buildScaleUpStatus(autoscalingCtx, skipped, sel))
+	eval.ProcessPendingNow(context.Background())
+	// 2 pods are in the cache - big-1 (not yet expired) and selector-1 - and 2 skipped node groups = 4 pairs in total.
+	assert.Equal(t, 4, eval.verdicts.size())
+
+	// Neither pod is looked up again (e.g. both are gone), so only the sweep can drop their verdicts:
+	// the sweep after the next job drops the expired ones and keeps the unexpired ones.
+	advanceClock(fakeClock, DefaultVerdictTTL/2+time.Second)
+	proc.Process(context.Background(), autoscalingCtx, buildScaleUpStatus(autoscalingCtx, skipped, small))
+	// small-1 pod's results are unknown, so we schedule a job for it which will produce 2 results (1 per node group)
+	assert.Equal(t, 2, eval.ProcessPendingNow(context.Background()))
+
+	// Only selector-1 (unexpired) and small-1 (new) remain; big-1's expired verdicts are gone.
+	assert.ElementsMatch(t, []verdictKey{
+		{podUID: sel.UID, nodeGroupId: smallNodeGroup},
+		{podUID: sel.UID, nodeGroupId: bigNodeGroup},
+		{podUID: small.UID, nodeGroupId: smallNodeGroup},
+		{podUID: small.UID, nodeGroupId: bigNodeGroup},
+	}, cachedVerdictKeys(eval))
+}
+
+// TestProcessJobSkipsAlreadyFreshPair checks that the worker does not evaluate a pair again that
+// already has a fresh verdict, e.g. because it was in flight when another status requested it.
+func TestProcessJobSkipsAlreadyFreshPair(t *testing.T) {
+	eval := newTestEvaluator(t)
+	proc := NewScaleUpStatusProcessor(eval)
+	autoscalingCtx, skipped, registry := newTestContext(ngSmall(), ngBig())
+
+	pod := bigPod("big-1")
+	proc.Process(context.Background(), autoscalingCtx, buildScaleUpStatus(autoscalingCtx, skipped, pod))
+	assert.Equal(t, 2, eval.ProcessPendingNow(context.Background()))
+
+	// Manually enqueue a duplicate job for the already-fresh pair (simulating a pair that was
+	// mid-flight when another salvo enqueued a job).
+	tmplNI, ok := registry.GetNodeInfo(smallNodeGroup)
+	assert.True(t, ok)
+	eval.enqueue(&job{
+		snapshotOpts: snapshotOptions{parallelism: 1},
+		skippedNGTemplates: []jobNGTemplate{{
+			nodeGroupId:  smallNodeGroup,
+			nodeInfo:     tmplNI.DeepCopy(),
+			podGroupIdxs: []int{0},
+		}},
+		podGroups: []jobPodGroup{{exemplarPod: pod.DeepCopy(), podUIDs: []types.UID{pod.UID}}},
+	})
+	assert.Equal(t, 0, eval.ProcessPendingNow(context.Background()))
 }

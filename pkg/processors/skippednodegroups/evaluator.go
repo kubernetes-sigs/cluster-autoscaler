@@ -18,11 +18,11 @@ limitations under the License.
 // backoff or at max size) to the unschedulable pod equivalence groups that could actually use
 // them, without doing any of that work on the main autoscaling loop.
 //
-// The main loop (ScaleUpStatusProcessor) only looks verdicts up in the latest published results
-// and hands all current (pod group, skipped node group) pairs to the Evaluator, a single
-// background goroutine with its own scheduler framework handle. Verdicts become visible one loop
-// after a pair is first seen; until then the node group is left in NoScaleUpInfo.SkippedNodeGroups,
-// which is exactly the behaviour without the feature.
+// The main loop (ScaleUpStatusProcessor) only looks verdicts up in a cache and hands unknown
+// (pod group, node group) pairs to the Evaluator, a single background goroutine with its own
+// scheduler framework handle. Verdicts become visible one loop after a pair is first seen; until
+// then the node group is left in NoScaleUpInfo.SkippedNodeGroups, which is exactly the behaviour
+// without the feature.
 package skippednodegroups
 
 import (
@@ -39,6 +39,7 @@ import (
 	"k8s.io/klog/v2"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	schedulerconfiglatest "k8s.io/kubernetes/pkg/scheduler/apis/config/latest"
+	"k8s.io/utils/clock"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/predicate"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/store"
@@ -46,6 +47,11 @@ import (
 )
 
 const (
+	// DefaultVerdictTTL is how long a verdict is used before it is dropped and evaluated again. The
+	// cache key only captures the pod and the node group, so changes to the node group's template or
+	// to informer-backed predicate inputs (e.g. PVC/PV binding state) are picked up once the verdict
+	// expires.
+	DefaultVerdictTTL = 30 * time.Minute
 	// DefaultMaxPairsPerLoop bounds the (pod group, skipped node group) pairs considered per loop,
 	// and with it main-loop lookup work and the size of a single job. Pod groups beyond the budget
 	// keep the plain skipped list, i.e. the output without this feature.
@@ -60,16 +66,22 @@ const (
 
 // EvaluatorOptions configures the Evaluator.
 type EvaluatorOptions struct {
+	// VerdictTTL is how long a verdict is used before it is dropped; the next loop that asks for the
+	// pair has it evaluated again. Zero or negative means verdicts never expire.
+	VerdictTTL time.Duration
 	// MaxPairsPerLoop is the maximum number of (pod group, skipped node group) pairs the processor
 	// considers in one loop. Zero or negative means unlimited.
 	MaxPairsPerLoop int
 	// PairsPerSecond rate-limits the background worker. Zero or negative means unlimited.
 	PairsPerSecond float64
+	// Clock is used for verdict expiry; nil means the real clock.
+	Clock clock.PassiveClock
 }
 
 // DefaultEvaluatorOptions returns the production defaults.
 func DefaultEvaluatorOptions() EvaluatorOptions {
 	return EvaluatorOptions{
+		VerdictTTL:      DefaultVerdictTTL,
 		MaxPairsPerLoop: DefaultMaxPairsPerLoop,
 		PairsPerSecond:  DefaultPairsPerSecond,
 	}
@@ -114,18 +126,20 @@ type skippedNGTemplate struct {
 	nodeInfo    *framework.NodeInfo
 }
 
-// jobPodGroup is one pod equivalence group to evaluate: a private copy of the exemplar pod (with
-// inter-pod affinity already stripped) and the UIDs of all pods in the group.
+// jobPodGroup is one pod equivalence group to evaluate: a private copy of the exemplar pod with
+// inter-pod affinity already stripped, and the UIDs of the group's pods (they all get the
+// exemplar's verdict).
 type jobPodGroup struct {
 	exemplarPod *apiv1.Pod
 	podUIDs     []types.UID
 }
 
-// jobNGTemplate is one skipped node group to evaluate: its id and a private copy of its template
-// NodeInfo.
+// jobNGTemplate is one skipped node group to evaluate: its id, a private copy of the template
+// NodeInfo and the indices (into job.podGroups) of the pod groups to check against it.
 type jobNGTemplate struct {
-	nodeGroupId string
-	nodeInfo    *framework.NodeInfo
+	nodeGroupId  string
+	nodeInfo     *framework.NodeInfo
+	podGroupIdxs []int
 }
 
 // job is the unit of work handed from the main loop to the worker. Everything it references is
@@ -139,20 +153,23 @@ type job struct {
 // Evaluator answers "could this pod equivalence group schedule on that skipped node group?" off
 // the main autoscaling loop. See the package documentation.
 //
-// Hand-off: each loop hands over one job with all of its pairs. A newer job replaces a pending
-// (not yet started) one, so the worker always evaluates the most recent loop and can never fall
-// behind; a job that is already running is finished first.
+// Hand-off: every processed status hands over one job holding each of its pairs that is still unknown
+// (never evaluated, or expired) once, grouped by template. A newer job replaces a pending (not yet
+// started) one, and a job that is already running is finished first. Pairs of a replaced job stay
+// unknown, so the next loop requests them again. Whatever the worker finished is in the cache.
 //
-// Results: the verdicts of the last finished job replace the previous ones as a whole, so verdicts
-// of pods that are gone or of node groups that are no longer skipped disappear with the next job,
-// and a changed template is picked up by the next job.
+// Verdict lifecycle: evaluated once, applied on every loop that asks for it and dropped once it is
+// older than VerdictTTL, after which the next loop that asks for the pair has it evaluated again.
 type Evaluator struct {
 	fwHandle *framework.Handle
 	opts     EvaluatorOptions
 	limiter  flowcontrol.RateLimiter
+	clock    clock.PassiveClock
+	verdicts *verdictCache
 
+	// mu guards the pending job. It is never nested with verdicts.mu, so the hand-off cannot block
+	// main-loop cache lookups or worker stores.
 	mu      sync.Mutex
-	results map[verdictKey]clustersnapshot.SchedulingError
 	pending *job
 	wake    chan struct{}
 }
@@ -167,35 +184,57 @@ func NewEvaluator(fwHandle *framework.Handle, opts EvaluatorOptions) *Evaluator 
 		burst := max(1, int(opts.PairsPerSecond/10))
 		limiter = flowcontrol.NewTokenBucketRateLimiter(float32(opts.PairsPerSecond), burst)
 	}
+	c := opts.Clock
+	if c == nil {
+		c = clock.RealClock{}
+	}
 	return &Evaluator{
 		fwHandle: fwHandle,
 		opts:     opts,
 		limiter:  limiter,
-		results:  make(map[verdictKey]clustersnapshot.SchedulingError),
+		clock:    c,
+		verdicts: newVerdictCache(opts.VerdictTTL),
 		wake:     make(chan struct{}, 1),
 	}
 }
 
 // Run processes jobs until ctx is cancelled. It must run in its own goroutine.
 func (e *Evaluator) Run(ctx context.Context) {
+	var sweepCh <-chan time.Time
+	if e.opts.VerdictTTL > 0 {
+		ticker := time.NewTicker(sweepInterval)
+		defer ticker.Stop()
+		sweepCh = ticker.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-e.wake:
 			e.ProcessPendingNow(ctx)
+		case <-sweepCh:
+			e.evictExpired(e.clock.Now())
 		}
 	}
 }
 
-// ProcessPendingNow synchronously evaluates all pending jobs on the calling goroutine and returns
-// the number of pairs evaluated. Run uses it; tests and benchmarks can call it directly.
+// ProcessPendingNow synchronously evaluates all pending jobs on the calling goroutine, drops expired
+// verdicts and returns the number of pairs evaluated. Run uses it; tests and benchmarks can call it
+// directly.
 func (e *Evaluator) ProcessPendingNow(ctx context.Context) int {
 	evaluated := 0
 	for j := e.takePending(); j != nil; j = e.takePending() {
 		evaluated += e.processJob(ctx, j)
+		// Sweep inside the drain loop as well so expired verdicts are dropped even under continuous
+		// load, when a new job arrives before the current one finishes.
+		e.evictExpired(e.clock.Now())
 	}
+	e.evictExpired(e.clock.Now())
 	return evaluated
+}
+
+func (e *Evaluator) evictExpired(now time.Time) int {
+	return e.verdicts.evictExpired(now)
 }
 
 func (e *Evaluator) enqueue(j *job) {
@@ -227,15 +266,13 @@ func (e *Evaluator) newSnapshot(opts snapshotOptions) *predicate.PredicateSnapsh
 }
 
 // processJob evaluates the job's pairs one template at a time: add the template node to the
-// private snapshot, check every group against it, remove it again. Each predicate check therefore
-// sees a one-node snapshot, so its cost depends neither on the cluster nor on the number of
-// skipped node groups, and every node group is judged in isolation. The verdicts are published
-// together once the whole job is done; a cancelled job publishes nothing.
+// private snapshot, check every requested group against it, remove it again. Each predicate check
+// therefore sees a one-node snapshot, so its cost depends neither on the cluster nor on the number
+// of skipped node groups, and every node group is judged in isolation.
 func (e *Evaluator) processJob(ctx context.Context, j *job) int {
 	logger := klog.FromContext(ctx)
-	start := time.Now()
+	start := e.clock.Now()
 	snapshot := e.newSnapshot(j.snapshotOpts)
-	results := make(map[verdictKey]clustersnapshot.SchedulingError)
 	evaluated := 0
 	for _, ngTemplate := range j.skippedNGTemplates {
 		if ctx.Err() != nil {
@@ -246,7 +283,11 @@ func (e *Evaluator) processJob(ctx context.Context, j *job) int {
 			logger.Error(err, "Skipped node groups evaluator: failed to add template NodeInfo to snapshot", "nodeGroupId", ngTemplate.nodeGroupId)
 			continue
 		}
-		for _, group := range j.podGroups {
+		for _, podGroupIdx := range ngTemplate.podGroupIdxs {
+			group := j.podGroups[podGroupIdx]
+			if e.verdicts.areAllFresh(group.podUIDs, ngTemplate.nodeGroupId, e.clock.Now()) {
+				continue
+			}
 			if e.limiter != nil {
 				if err := e.limiter.Wait(ctx); err != nil {
 					return evaluated
@@ -258,9 +299,7 @@ func (e *Evaluator) processJob(ctx context.Context, j *job) int {
 			// We store the verdict per each pod since the equivalence group building process is not reliable across the loops
 			// and we want to ensure that we are able to regenerate the podgroup results across multiple loops even if exemplarPod is not longer here.
 			// Will be addressed later by storing verdicts per podGroupSignature instead of individual podUIDs.
-			for _, uid := range group.podUIDs {
-				results[verdictKey{podUID: uid, nodeGroupId: ngTemplate.nodeGroupId}] = schedErr
-			}
+			e.verdicts.store(group.podUIDs, ngTemplate.nodeGroupId, schedErr, e.clock.Now())
 			evaluated++
 		}
 		if err := snapshot.RemoveNodeInfo(ctx, nodeName); err != nil {
@@ -268,65 +307,44 @@ func (e *Evaluator) processJob(ctx context.Context, j *job) int {
 			snapshot = e.newSnapshot(j.snapshotOpts)
 		}
 	}
-	e.mu.Lock()
-	e.results = results
-	e.mu.Unlock()
-	logger.V(4).Info("Skipped node groups evaluator: job done", "pairs", evaluated, "templates", len(j.skippedNGTemplates), "groups", len(j.podGroups), "duration", time.Since(start))
+	logger.V(4).Info("Skipped node groups evaluator: job done", "pairs", evaluated, "templates", len(j.skippedNGTemplates), "groups", len(j.podGroups), "duration", e.clock.Since(start))
 	return evaluated
 }
 
-// lookupAndSchedule resolves the rejected node groups per pod equivalence group from the latest
-// published verdicts and hands all current pairs to the worker as one job. It runs on the main loop
-// and does no predicate evaluation itself. A group's verdict is taken from the first of its pods that
-// has one: all pods of an equivalence group get the same verdict, so new replicas of a known group
-// are served right away. Groups flagged as not evaluable are neither looked up nor enqueued.
+// lookupAndSchedule resolves the rejected node groups per pod equivalence group from the cache and
+// hands the unknown pairs (never evaluated, or expired) to the worker as one job. It runs on the
+// main loop and does no predicate evaluation itself. Groups flagged as not evaluable are neither
+// looked up nor enqueued. A group's verdict is the cached verdict of any of its pods: all pods of
+// an equivalence group get the same verdict, so new replicas of a known group are served right away.
 func (e *Evaluator) lookupAndSchedule(opts snapshotOptions, skippedNGTemplates []skippedNGTemplate, samplePodsPerGroup []*apiv1.Pod, podUIDsPerEg [][]types.UID, evaluableEgs []bool) []map[string]clustersnapshot.SchedulingError {
-	knownPodNodeGroupRejections := e.lookupGroups(skippedNGTemplates, podUIDsPerEg, evaluableEgs)
-
-	// Build the job from private copies: the worker must not share the registry's NodeInfos (they
-	// can be reused and mutated by node info providers in the next loop) or the pods. Inter-pod
-	// affinity is stripped on this single DeepCopy instead of eagerly on the main loop.
-	j := &job{snapshotOpts: opts}
-	for egIdx, pod := range samplePodsPerGroup {
-		if !evaluableEgs[egIdx] {
-			continue
-		}
-		podCopy := pod.DeepCopy()
-		podCopy.Spec.Affinity = stripPodAffinity(podCopy.Spec.Affinity)
-		j.podGroups = append(j.podGroups, jobPodGroup{exemplarPod: podCopy, podUIDs: slices.Clone(podUIDsPerEg[egIdx])})
-	}
-	if len(j.podGroups) == 0 {
+	knownPodNodeGroupRejections, unknownByNGTemplate, unknown := e.verdicts.lookupGroups(skippedNGTemplates, podUIDsPerEg, evaluableEgs, e.clock.Now())
+	if unknown == 0 {
 		return knownPodNodeGroupRejections
 	}
-	for _, tmpl := range skippedNGTemplates {
-		j.skippedNGTemplates = append(j.skippedNGTemplates, jobNGTemplate{nodeGroupId: tmpl.nodeGroupId, nodeInfo: tmpl.nodeInfo.DeepCopy()})
+
+	// Build the job from private copies: the worker must not share the registry's NodeInfos (they
+	// can be reused and mutated by node info providers in the next loop) or the pods.
+	j := &job{
+		snapshotOpts: opts,
+		podGroups:    make([]jobPodGroup, len(samplePodsPerGroup)),
 	}
-	e.enqueue(j)
-	return knownPodNodeGroupRejections
-}
-
-// lookupGroups returns the known rejected node groups per pod equivalence group from the latest
-// published verdicts.
-func (e *Evaluator) lookupGroups(skippedNGTemplates []skippedNGTemplate, podUIDsPerEg [][]types.UID, evaluableEgs []bool) []map[string]clustersnapshot.SchedulingError {
-	knownPodNodeGroupRejections := make([]map[string]clustersnapshot.SchedulingError, len(podUIDsPerEg))
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for egIdx, uids := range podUIDsPerEg {
-		if !evaluableEgs[egIdx] {
+	for ngIdx, egIdxs := range unknownByNGTemplate {
+		if len(egIdxs) == 0 {
 			continue
 		}
-		for _, skippedNGTemplate := range skippedNGTemplates {
-			for _, uid := range uids {
-				if schedErr, found := e.results[verdictKey{podUID: uid, nodeGroupId: skippedNGTemplate.nodeGroupId}]; found && schedErr != nil {
-					if knownPodNodeGroupRejections[egIdx] == nil {
-						knownPodNodeGroupRejections[egIdx] = make(map[string]clustersnapshot.SchedulingError)
-					}
-					knownPodNodeGroupRejections[egIdx][skippedNGTemplate.nodeGroupId] = schedErr
-					break
-				}
+		for _, egIdx := range egIdxs {
+			if j.podGroups[egIdx].exemplarPod == nil {
+				podCopy := samplePodsPerGroup[egIdx].DeepCopy()
+				podCopy.Spec.Affinity = stripPodAffinity(podCopy.Spec.Affinity)
+				j.podGroups[egIdx] = jobPodGroup{exemplarPod: podCopy, podUIDs: slices.Clone(podUIDsPerEg[egIdx])}
 			}
 		}
+		j.skippedNGTemplates = append(j.skippedNGTemplates, jobNGTemplate{
+			nodeGroupId:  skippedNGTemplates[ngIdx].nodeGroupId,
+			nodeInfo:     skippedNGTemplates[ngIdx].nodeInfo.DeepCopy(),
+			podGroupIdxs: egIdxs,
+		})
 	}
+	e.enqueue(j)
 	return knownPodNodeGroupRejections
 }
