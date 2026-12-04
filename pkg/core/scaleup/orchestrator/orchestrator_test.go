@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
@@ -64,20 +65,14 @@ import (
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/taints"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
-	"sigs.k8s.io/cluster-autoscaler/pkg/utils/units"
-
-	"github.com/stretchr/testify/assert"
 )
 
 const nodeGroupLabel = "ng"
 
-var defaultOptions = config.AutoscalingOptions{
-	EstimatorName:                  estimator.BinpackingEstimatorName,
-	MaxCoresTotal:                  config.DefaultMaxClusterCores,
-	MaxMemoryTotal:                 config.DefaultMaxClusterMemory * units.GiB,
-	MinCoresTotal:                  0,
-	MinMemoryTotal:                 0,
-	MaxNodeGroupBinpackingDuration: 1 * time.Second,
+func defaultOptions() config.AutoscalingOptions {
+	opts := config.DefaultAutoscalingOptions()
+	opts.MaxNodeGroupBinpackingDuration = 1 * time.Second
+	return opts
 }
 
 // Scale up scenarios.
@@ -140,7 +135,7 @@ func TestMixedScaleUp(t *testing.T) {
 }
 
 func TestZeroOrMaxNodeScaling(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.NodeGroupDefaults.ZeroOrMaxNodeScaling = true
 
 	optionsWithLimitedMaxCores := options
@@ -395,8 +390,9 @@ func TestZeroOrMaxNodeScaling(t *testing.T) {
 }
 
 func TestScaleUpMaxCoresLimitHit(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxCoresTotal = 9
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "n1", Cpu: 2000, Memory: 100, Gpu: 0, Ready: true, Group: "ng1"},
@@ -424,8 +420,9 @@ func TestScaleUpMaxCoresLimitHit(t *testing.T) {
 }
 
 func TestScaleUpMaxCoresLimitHitWithNotAutoscaledGroup(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxCoresTotal = 9
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "n1", Cpu: 2000, Memory: 100, Gpu: 0, Ready: true, Group: "ng1"},
@@ -453,8 +450,9 @@ func TestScaleUpMaxCoresLimitHitWithNotAutoscaledGroup(t *testing.T) {
 }
 
 func TestScaleUpMaxMemoryLimitHit(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxMemoryTotal = 1300 * utils.MiB
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "n1", Cpu: 2000, Memory: 100 * utils.MiB, Gpu: 0, Ready: true, Group: "ng1"},
@@ -483,8 +481,9 @@ func TestScaleUpMaxMemoryLimitHit(t *testing.T) {
 }
 
 func TestScaleUpMaxMemoryLimitHitWithNotAutoscaledGroup(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxMemoryTotal = 1300 * utils.MiB
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "n1", Cpu: 2000, Memory: 100 * utils.MiB, Gpu: 0, Ready: true, Group: "ng1"},
@@ -670,9 +669,10 @@ func TestScaleUpWithMultipleQuotas(t *testing.T) {
 }
 
 func TestScaleUpTwoGroups(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.BalanceSimilarNodeGroups = true
 	options.ParallelScaleUp = true
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "ng1-n1", Cpu: 1500, Memory: 1000 * utils.MiB, Ready: true, Group: "ng1"},
@@ -717,8 +717,9 @@ func TestScaleUpTwoGroups(t *testing.T) {
 }
 
 func TestCloudProviderFailingToScaleUpGroups(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.BalanceSimilarNodeGroups = true
+
 	config := &ScaleUpTestConfig{
 		Groups: []NodeGroupConfig{
 			{Name: "ng1", MaxSize: 2},
@@ -807,8 +808,9 @@ func TestCloudProviderFailingToScaleUpGroups(t *testing.T) {
 }
 
 func TestScaleUpCapToMaxTotalNodesLimit(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxNodesTotal = 3
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "n1", Cpu: 2000, Memory: 100 * utils.MiB, Gpu: 0, Ready: true, Group: "ng1"},
@@ -837,8 +839,9 @@ func TestScaleUpCapToMaxTotalNodesLimit(t *testing.T) {
 }
 
 func TestScaleUpCapToMaxTotalNodesLimitWithNotAutoscaledGroup(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxNodesTotal = 3
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "n1", Cpu: 2000, Memory: 100 * utils.MiB, Gpu: 0, Ready: true, Group: ""},
@@ -867,8 +870,9 @@ func TestScaleUpCapToMaxTotalNodesLimitWithNotAutoscaledGroup(t *testing.T) {
 }
 
 func TestWillConsiderGpuAndStandardPoolForPodWhichDoesNotRequireGpu(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxNodesTotal = 100
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "gpu-node-1", Cpu: 2000, Memory: 1000 * utils.MiB, Gpu: 1, Ready: true, Group: "gpu-pool"},
@@ -899,8 +903,9 @@ func TestWillConsiderGpuAndStandardPoolForPodWhichDoesNotRequireGpu(t *testing.T
 }
 
 func TestWillConsiderOnlyGpuPoolForPodWhichDoesRequiresGpu(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxNodesTotal = 100
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "gpu-node-1", Cpu: 2000, Memory: 1000 * utils.MiB, Gpu: 1, Ready: true, Group: "gpu-pool"},
@@ -930,8 +935,9 @@ func TestWillConsiderOnlyGpuPoolForPodWhichDoesRequiresGpu(t *testing.T) {
 }
 
 func TestWillConsiderAllPoolsWhichFitTwoPodsRequiringGpus(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxNodesTotal = 100
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "gpu-1-node-1", Cpu: 2000, Memory: 1000 * utils.MiB, Gpu: 1, Ready: true, Group: "gpu-1-pool"},
@@ -970,9 +976,10 @@ func TestWillConsiderAllPoolsWhichFitTwoPodsRequiringGpus(t *testing.T) {
 
 // No scale up scenarios.
 func TestNoScaleUpMaxCoresLimitHit(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxCoresTotal = 7
 	options.MaxMemoryTotal = 1150
+
 	config := &ScaleUpTestConfig{
 		Nodes: []NodeConfig{
 			{Name: "n1", Cpu: 2000, Memory: 100, Gpu: 0, Ready: true, Group: "ng1"},
@@ -999,7 +1006,7 @@ func TestNoScaleUpMaxCoresLimitHit(t *testing.T) {
 }
 
 func TestNoCreateNodeGroupMaxCoresLimitHit(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.MaxCoresTotal = 7
 	options.MaxMemoryTotal = 100000
 
@@ -1036,8 +1043,7 @@ func TestNoCreateNodeGroupMaxCoresLimitHit(t *testing.T) {
 }
 
 func TestAllOrNothing(t *testing.T) {
-	options := defaultOptions
-
+	options := defaultOptions()
 	extraPods := []PodConfig{}
 	extraPodNames := []string{}
 	for i := 0; i < 11; i++ {
@@ -1184,7 +1190,7 @@ func runSimpleScaleUpTest(t *testing.T, testConfig *ScaleUpTestConfig) *ScaleUpT
 	} else {
 		provider = testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(onScaleUpFunc).Build()
 	}
-	options := defaultOptions
+	options := defaultOptions()
 	if testConfig.Options != nil {
 		options = *testConfig.Options
 	}
@@ -1334,12 +1340,7 @@ func TestScaleUpUnhealthy(t *testing.T) {
 	provider.AddNode("ng1", n1)
 	provider.AddNode("ng2", n2)
 
-	options := config.AutoscalingOptions{
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		MaxCoresTotal:                  config.DefaultMaxClusterCores,
-		MaxMemoryTotal:                 config.DefaultMaxClusterMemory,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := defaultOptions()
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
@@ -1347,7 +1348,7 @@ func TestScaleUpUnhealthy(t *testing.T) {
 	assert.NoError(t, err)
 	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
-	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 	assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 	p3 := BuildTestPod("p-new", 550, 0)
 
@@ -1382,13 +1383,13 @@ func TestBinpackingLimiter(t *testing.T) {
 		return nil
 	}).Build()
 
-	options := defaultOptions
 	provider.AddNodeGroup("ng1", 1, 10, 1)
 	provider.AddNode("ng1", n1)
 	provider.AddNodeGroup("ng2", 1, 10, 1)
 	provider.AddNode("ng2", n2)
 	assert.NotNil(t, provider)
 
+	options := defaultOptions()
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
@@ -1398,7 +1399,7 @@ func TestBinpackingLimiter(t *testing.T) {
 	assert.NoError(t, err)
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 
-	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 	assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 	extraPod := BuildTestPod("p-new", 500, 0)
@@ -1448,12 +1449,7 @@ func TestScaleUpNoHelp(t *testing.T) {
 	provider.AddNode("ng1", n1)
 	assert.NotNil(t, provider)
 
-	options := config.AutoscalingOptions{
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		MaxCoresTotal:                  config.DefaultMaxClusterCores,
-		MaxMemoryTotal:                 config.DefaultMaxClusterMemory,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := defaultOptions()
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
@@ -1461,7 +1457,7 @@ func TestScaleUpNoHelp(t *testing.T) {
 	assert.NoError(t, err)
 	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
-	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 	assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 	p3 := BuildTestPod("p-new", 500, 0)
 
@@ -1614,15 +1610,18 @@ func TestComputeSimilarNodeGroups(t *testing.T) {
 				nodeGroupSetProcessor.similarNodeGroups = append(nodeGroupSetProcessor.similarNodeGroups, provider.GetNodeGroup(ng))
 			}
 
+			options := defaultOptions()
+			options.BalanceSimilarNodeGroups = tc.balancingEnabled
+
 			listers := kube_util.NewListerRegistry(nil, nil, kube_util.NewTestPodLister(nil), nil, nil, nil, nil, nil, nil)
 			templateNodeInfoRegistry := nodeinfosprovider.NewTemplateNodeInfoRegistry(nodeinfosprovider.NewDefaultTemplateNodeInfoProvider(nil, false))
-			autoscalingCtx, err := NewScaleTestAutoscalingContext(config.AutoscalingOptions{BalanceSimilarNodeGroups: tc.balancingEnabled, MaxNodeGroupBinpackingDuration: 1 * time.Second}, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
+			autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 			assert.NoError(t, err)
 			err = autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), nodes, nil, nil, nil)
 			assert.NoError(t, err)
 			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 			nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
-			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(nodegroupchange.NewNodeGroupChangeObserversList()))
+			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(nodegroupchange.NewNodeGroupChangeObserversList()))
 			assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 			suOrchestrator := &ScaleUpOrchestrator{}
@@ -1692,16 +1691,11 @@ func TestScaleUpBalanceGroups(t *testing.T) {
 				}
 			}
 
+			options := defaultOptions()
+			options.BalanceSimilarNodeGroups = true
+
 			podLister := kube_util.NewTestPodLister(podList)
 			listers := kube_util.NewListerRegistry(nil, nil, podLister, nil, nil, nil, nil, nil, nil)
-
-			options := config.AutoscalingOptions{
-				EstimatorName:                  estimator.BinpackingEstimatorName,
-				BalanceSimilarNodeGroups:       true,
-				MaxCoresTotal:                  config.DefaultMaxClusterCores,
-				MaxMemoryTotal:                 config.DefaultMaxClusterMemory,
-				MaxNodeGroupBinpackingDuration: 1 * time.Second,
-			}
 			processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 			autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 			assert.NoError(t, err)
@@ -1709,7 +1703,7 @@ func TestScaleUpBalanceGroups(t *testing.T) {
 			assert.NoError(t, err)
 			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 			nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
-			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 			assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 			pods := make([]*apiv1.Pod, 0)
@@ -1853,16 +1847,11 @@ func TestScaleUpBalanceGroupsRespectsQuota(t *testing.T) {
 				}
 			}
 
+			options := defaultOptions()
+			options.BalanceSimilarNodeGroups = true
+
 			podLister := kube_util.NewTestPodLister(podList)
 			listers := kube_util.NewListerRegistry(nil, nil, podLister, nil, nil, nil, nil, nil, nil)
-
-			options := config.AutoscalingOptions{
-				EstimatorName:                  estimator.BinpackingEstimatorName,
-				BalanceSimilarNodeGroups:       true,
-				MaxCoresTotal:                  config.DefaultMaxClusterCores,
-				MaxMemoryTotal:                 config.DefaultMaxClusterMemory,
-				MaxNodeGroupBinpackingDuration: 1 * time.Second,
-			}
 			processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 			// Override NodeGroupSetProcessor to ignore nodeGroupLabel so ng1/ng2/ng3 are recognized as similar.
 			processors.NodeGroupSetProcessor = nodegroupset.NewDefaultNodeGroupSetProcessor([]string{nodeGroupLabel}, config.NodeGroupDifferenceRatios{})
@@ -1872,7 +1861,7 @@ func TestScaleUpBalanceGroupsRespectsQuota(t *testing.T) {
 			assert.NoError(t, err)
 			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now)
 			nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
-			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 			assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 			pods := make([]*apiv1.Pod, 0)
@@ -1925,19 +1914,14 @@ func TestScaleUpAutoprovisionedNodeGroup(t *testing.T) {
 		return nil
 	}).WithMachineTypes([]string{"T1"}).WithMachineTemplates(map[string]*framework.NodeInfo{"T1": ti1}).Build()
 
-	options := config.AutoscalingOptions{
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		MaxCoresTotal:                  5000 * 64,
-		MaxMemoryTotal:                 5000 * 64 * 20,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := defaultOptions()
 	podLister := kube_util.NewTestPodLister([]*apiv1.Pod{})
 	listers := kube_util.NewListerRegistry(nil, nil, podLister, nil, nil, nil, nil, nil, nil)
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, fakeClient, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
 
-	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 
 	processors.NodeGroupListProcessor = &MockAutoprovisioningNodeGroupListProcessor{T: t}
 	processors.NodeGroupManager = &MockAutoprovisioningNodeGroupManager{T: t, ExtraGroups: 0}
@@ -1994,20 +1978,16 @@ func TestScaleUpBalanceAutoprovisionedNodeGroups(t *testing.T) {
 		return nil
 	}).WithMachineTypes([]string{"T1"}).WithMachineTemplates(map[string]*framework.NodeInfo{"T1": ti1}).Build()
 
-	options := config.AutoscalingOptions{
-		BalanceSimilarNodeGroups:       true,
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		MaxCoresTotal:                  5000 * 64,
-		MaxMemoryTotal:                 5000 * 64 * 20,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := defaultOptions()
+	options.BalanceSimilarNodeGroups = true
+
 	podLister := kube_util.NewTestPodLister([]*apiv1.Pod{})
 	listers := kube_util.NewListerRegistry(nil, nil, podLister, nil, nil, nil, nil, nil, nil)
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, fakeClient, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
 
-	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 
 	processors.NodeGroupListProcessor = &MockAutoprovisioningNodeGroupListProcessor{T: t}
 	processors.NodeGroupManager = &MockAutoprovisioningNodeGroupManager{T: t, ExtraGroups: 2}
@@ -2073,12 +2053,7 @@ func TestScaleUpToMeetNodeGroupMinSize(t *testing.T) {
 	provider.AddNodeGroup("ng2", 1, 10, 1)
 	provider.AddNode("ng2", n2)
 
-	options := config.AutoscalingOptions{
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		MaxCoresTotal:                  config.DefaultMaxClusterCores,
-		MaxMemoryTotal:                 config.DefaultMaxClusterMemory,
-		MaxNodeGroupBinpackingDuration: 1 * time.Second,
-	}
+	options := defaultOptions()
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
@@ -2088,7 +2063,7 @@ func TestScaleUpToMeetNodeGroupMinSize(t *testing.T) {
 	assert.NoError(t, err)
 	_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
 	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
-	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+	clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 	assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 	quotasProvider := resourcequotas.NewCloudQuotasProvider(provider)
@@ -2170,17 +2145,16 @@ func TestScaleupAsyncNodeGroupsEnabled(t *testing.T) {
 			provider.AddNodeGroup(upcomingNodeName, 0, 10, 0)
 		}
 
-		options := config.AutoscalingOptions{
-			AsyncNodeGroupsEnabled:         true,
-			MaxNodeGroupBinpackingDuration: 1 * time.Second,
-		}
+		options := defaultOptions()
+		options.AsyncNodeGroupsEnabled = true
+
 		podLister := kube_util.NewTestPodLister([]*apiv1.Pod{})
 		listers := kube_util.NewListerRegistry(nil, nil, podLister, nil, nil, nil, nil, nil, nil)
 		processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 		autoscalingCtx, err := NewScaleTestAutoscalingContext(options, fakeClient, listers, provider, nil, nil, templateNodeInfoRegistry)
 		assert.NoError(t, err)
 
-		clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+		clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 
 		processors.NodeGroupListProcessor = &MockAutoprovisioningNodeGroupListProcessor{T: t}
 		processors.NodeGroupManager = &MockAutoprovisioningNodeGroupManager{T: t, ExtraGroups: 1}
@@ -2226,6 +2200,7 @@ func nodeGroupIds(nodeGroups []cloudprovider.NodeGroup) map[string]bool {
 
 func TestAuthErrorHandling(t *testing.T) {
 	metrics.RegisterAll(false)
+	options := defaultOptions()
 	config := &ScaleUpTestConfig{
 		Groups: []NodeGroupConfig{
 			{Name: "ng1", MaxSize: 2},
@@ -2239,7 +2214,7 @@ func TestAuthErrorHandling(t *testing.T) {
 		OnScaleUp: func(group string, i int) error {
 			return errors.NewAutoscalerError(errors.AutoscalerErrorType("authError"), "auth error")
 		},
-		Options: &defaultOptions,
+		Options: &options,
 	}
 	results := runSimpleScaleUpTest(t, config)
 	assert.Equal(t, errors.AutoscalerErrorType("authError"), results.ScaleUpError.Type())
@@ -2373,11 +2348,9 @@ func TestScaleUpSimulationForSkippedNodeGroups(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			options := config.AutoscalingOptions{
-				// enable this flag to test the simulation run for the skipped node groups
-				ScaleUpSimulationForSkippedNodeGroupsEnabled: tc.scaleUpSimulationForSkippedNodeGroupsEnabled,
-				EstimatorName: estimator.BinpackingEstimatorName,
-			}
+			options := config.DefaultAutoscalingOptions()
+			// enable this flag to test the simulation run for the skipped node groups
+			options.ScaleUpSimulationForSkippedNodeGroupsEnabled = tc.scaleUpSimulationForSkippedNodeGroupsEnabled
 
 			podLister := kube_util.NewTestPodLister([]*apiv1.Pod{})
 			listers := kube_util.NewListerRegistry(nil, nil, podLister, nil, nil, nil, nil, nil, nil)
@@ -2393,7 +2366,7 @@ func TestScaleUpSimulationForSkippedNodeGroups(t *testing.T) {
 			_ = autoscalingCtx.TemplateNodeInfoRegistry.Recompute(context.Background(), &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, time.Now())
 			nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
 
-			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 			assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, time.Now()))
 
 			quotasProvider := resourcequotas.NewCloudQuotasProvider(provider)
@@ -2521,9 +2494,10 @@ func TestMarkFailedGroupsAsUnschedulable(t *testing.T) {
 }
 
 func TestScaleUpPartialSuccessPopulatesPodsRemainUnschedulableParallel(t *testing.T) {
-	options := defaultOptions
+	options := defaultOptions()
 	options.ParallelScaleUp = true
 	options.BalanceSimilarNodeGroups = true
+
 	config := &ScaleUpTestConfig{
 		Groups: []NodeGroupConfig{
 			{Name: "ng1", MaxSize: 2},
@@ -2559,9 +2533,9 @@ func TestScaleUpPartialSuccessPopulatesPodsRemainUnschedulableParallel(t *testin
 }
 
 func TestScaleUpPartialSuccessPopulatesPodsRemainUnschedulableSync(t *testing.T) {
-	options := defaultOptions
-	options.ParallelScaleUp = false
+	options := defaultOptions()
 	options.BalanceSimilarNodeGroups = true
+
 	config := &ScaleUpTestConfig{
 		Groups: []NodeGroupConfig{
 			{Name: "ng1", MaxSize: 2},
@@ -2627,7 +2601,7 @@ func TestScaleUpMetricsEmission(t *testing.T) {
 		"ng1": framework.NewNodeInfo(gpuNode, slices),
 	})
 
-	options := defaultOptions
+	options := defaultOptions()
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	podLister := kube_util.NewTestPodLister(nil)
 	listers := kube_util.NewListerRegistry(nil, nil, podLister, nil, nil, nil, nil, nil, nil)
@@ -2722,13 +2696,8 @@ func newQuotaCapTestEnv(t *testing.T, quotas []resourcequotas.Quota, crp customr
 	// during this scale-up would not.
 	provider.AddNodeGroup("ng3", 0, 10, 0)
 
+	options := defaultOptions()
 	listers := kube_util.NewListerRegistry(nil, nil, kube_util.NewTestPodLister(nil), nil, nil, nil, nil, nil, nil)
-	options := config.AutoscalingOptions{
-		EstimatorName:                  estimator.BinpackingEstimatorName,
-		MaxCoresTotal:                  config.DefaultMaxClusterCores,
-		MaxMemoryTotal:                 config.DefaultMaxClusterMemory,
-		MaxNodeGroupBinpackingDuration: time.Second,
-	}
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
 	if crp != nil {
 		processors.CustomResourcesProcessor = crp
@@ -2960,11 +2929,12 @@ func TestScaleUpErrorsPopulateConsideredNodeGroups(t *testing.T) {
 				provider.AddNodeGroup("ng2", 0, 5, 0)
 			}
 
-			options := defaultOptions
-			options.MaxNodesTotal = tc.maxNodesTotal
 			pTrigger := BuildTestPod("p-trigger", 1500, 500)
 			pUnsched := BuildTestPod("p-unsched", 5000, 500)
 			pods := []*apiv1.Pod{pTrigger, pUnsched}
+
+			options := defaultOptions()
+			options.MaxNodesTotal = tc.maxNodesTotal
 
 			listers := kube_util.NewListerRegistry(nil, nil, kube_util.NewTestPodLister(nil), nil, nil, nil, nil, nil, nil)
 			autoscalingProcessors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
