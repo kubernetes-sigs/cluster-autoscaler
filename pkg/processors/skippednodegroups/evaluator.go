@@ -148,15 +148,98 @@ type job struct {
 	snapshotOpts       snapshotOptions
 	podGroups          []jobPodGroup
 	skippedNGTemplates []jobNGTemplate
+	pairs              int
+}
+
+type jobMerger struct {
+	merged          *job
+	maxPairs        int
+	podGroupIndex   map[types.UID]int
+	ngTemplateIndex map[string]int
+	seen            map[verdictKey]bool
+}
+
+func (m *jobMerger) existingNodeGroupIndexOrNew(ngTemplate jobNGTemplate) int {
+	if idx, found := m.ngTemplateIndex[ngTemplate.nodeGroupId]; found {
+		return idx
+	}
+	idx := len(m.merged.skippedNGTemplates)
+	m.ngTemplateIndex[ngTemplate.nodeGroupId] = idx
+	m.merged.skippedNGTemplates = append(m.merged.skippedNGTemplates, jobNGTemplate{
+		nodeGroupId: ngTemplate.nodeGroupId,
+		nodeInfo:    ngTemplate.nodeInfo,
+	})
+	return idx
+}
+
+func (m *jobMerger) existingPodGroupIndexOrNew(podUID types.UID, podGroup jobPodGroup) int {
+	if idx, found := m.podGroupIndex[podUID]; found {
+		return idx
+	}
+	idx := len(m.merged.podGroups)
+	m.podGroupIndex[podUID] = idx
+	m.merged.podGroups = append(m.merged.podGroups, podGroup)
+	return idx
+}
+
+func (m *jobMerger) add(src *job) {
+	for _, ngTemplate := range src.skippedNGTemplates {
+		for _, podGroupIdx := range ngTemplate.podGroupIdxs {
+			if m.maxPairs > 0 && m.merged.pairs >= m.maxPairs {
+				return
+			}
+			group := src.podGroups[podGroupIdx]
+			podUID := group.exemplarPod.UID
+			pair := verdictKey{podUID: podUID, nodeGroupId: ngTemplate.nodeGroupId}
+			if m.seen[pair] {
+				continue
+			}
+			m.seen[pair] = true
+			ngIdx := m.existingNodeGroupIndexOrNew(ngTemplate)
+			mergedPodGroupIdx := m.existingPodGroupIndexOrNew(podUID, group)
+			m.merged.skippedNGTemplates[ngIdx].podGroupIdxs = append(m.merged.skippedNGTemplates[ngIdx].podGroupIdxs, mergedPodGroupIdx)
+			m.merged.pairs++
+		}
+	}
+}
+
+// mergeJobs returns a job with the pairs of first, followed by the pairs of second that first does not
+// contain yet, so that first's pairs are evaluated first. Templates are merged by node group, keeping
+// first's template NodeInfo. The result holds at most maxPairs pairs (zero or negative means unlimited)
+// and shares the inputs' groups and NodeInfos, which jobs never modify. Either input may be nil.
+func mergeJobs(first, second *job, maxPairs int) *job {
+	if first == nil {
+		return second
+	}
+	if second == nil {
+		return first
+	}
+	estPairs := first.pairs + second.pairs
+	if maxPairs > 0 && estPairs > maxPairs {
+		estPairs = maxPairs
+	}
+	m := &jobMerger{
+		merged:          &job{snapshotOpts: first.snapshotOpts},
+		maxPairs:        maxPairs,
+		podGroupIndex:   make(map[types.UID]int, len(first.podGroups)+len(second.podGroups)),
+		ngTemplateIndex: make(map[string]int, len(first.skippedNGTemplates)+len(second.skippedNGTemplates)),
+		seen:            make(map[verdictKey]bool, estPairs),
+	}
+	m.add(first)
+	m.add(second)
+	return m.merged
 }
 
 // Evaluator answers "could this pod equivalence group schedule on that skipped node group?" off
 // the main autoscaling loop. See the package documentation.
 //
 // Hand-off: every processed status hands over one job holding each of its pairs that is still unknown
-// (never evaluated, or expired) once, grouped by template. A newer job replaces a pending (not yet
-// started) one, and a job that is already running is finished first. Pairs of a replaced job stay
-// unknown, so the next loop requests them again. Whatever the worker finished is in the cache.
+// (never evaluated, or expired) once, grouped by template. Several statuses can be processed per loop
+// (e.g. one per scale-up salvo iteration) with different pods, so a new job is merged behind any
+// existing pending one (FIFO, deduplicated, bounded by MaxPairsPerLoop) instead of replacing it. A
+// running job runs to completion before the worker picks up the next pending job. Pairs cut off by
+// MaxPairsPerLoop stay unknown, so the next loop requests them again. Whatever the worker finished
+// is in the cache.
 //
 // Verdict lifecycle: evaluated once, applied on every loop that asks for it and dropped once it is
 // older than VerdictTTL, after which the next loop that asks for the pair has it evaluated again.
@@ -167,7 +250,7 @@ type Evaluator struct {
 	clock    clock.PassiveClock
 	verdicts *verdictCache
 
-	// mu guards the pending job. It is never nested with verdicts.mu, so the hand-off cannot block
+	// mu guards the pending job. It is never nested with verdicts.mu, so job hand-off cannot block
 	// main-loop cache lookups or worker stores.
 	mu      sync.Mutex
 	pending *job
@@ -239,8 +322,15 @@ func (e *Evaluator) evictExpired(now time.Time) int {
 
 func (e *Evaluator) enqueue(j *job) {
 	e.mu.Lock()
-	e.pending = j // Newest status wins.
+	if e.pending == nil {
+		e.pending = j
+		klog.V(4).InfoS("Skipped node groups evaluator: no pending job, enqueuing a new one", "pairs", j.pairs, "templates", len(j.skippedNGTemplates), "groups", len(j.podGroups))
+	} else {
+		e.pending = mergeJobs(e.pending, j, e.opts.MaxPairsPerLoop) // Existing pending pairs first (FIFO).
+		klog.V(4).InfoS("Skipped node groups evaluator: merged job into pending job", "pairs", e.pending.pairs, "templates", len(e.pending.skippedNGTemplates), "groups", len(e.pending.podGroups))
+	}
 	e.mu.Unlock()
+
 	select {
 	case e.wake <- struct{}{}:
 	default:
@@ -307,7 +397,7 @@ func (e *Evaluator) processJob(ctx context.Context, j *job) int {
 			snapshot = e.newSnapshot(j.snapshotOpts)
 		}
 	}
-	logger.V(4).Info("Skipped node groups evaluator: job done", "pairs", evaluated, "templates", len(j.skippedNGTemplates), "groups", len(j.podGroups), "duration", e.clock.Since(start))
+	logger.V(4).Info("Skipped node groups evaluator: job done", "pairs", evaluated, "templates", len(j.skippedNGTemplates), "groups", len(j.podGroups), "cacheEntries", e.verdicts.size(), "duration", e.clock.Since(start))
 	return evaluated
 }
 
@@ -327,6 +417,7 @@ func (e *Evaluator) lookupAndSchedule(opts snapshotOptions, skippedNGTemplates [
 	j := &job{
 		snapshotOpts: opts,
 		podGroups:    make([]jobPodGroup, len(samplePodsPerGroup)),
+		pairs:        unknown,
 	}
 	for ngIdx, egIdxs := range unknownByNGTemplate {
 		if len(egIdxs) == 0 {
