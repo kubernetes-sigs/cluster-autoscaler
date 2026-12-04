@@ -157,6 +157,10 @@ type ClusterStateRegistry struct {
 	// 1. Consumer: consumes events from CSR and broadcasts them to other registered observers (e.g., metrics).
 	// 2. Publisher: CSR registers as an observer of scaleStateNotifier to receive events from other producers (e.g., failed scale up events from scale up execution).
 	scaleStateNotifier *nodegroupchange.NodeGroupChangeObserversList
+
+	// nodeGroupOperationInProgress tells whether a node group has an operation in progress, see
+	// WithNodeGroupOperationInProgressChecker.
+	nodeGroupOperationInProgress func(nodeGroupId string) bool
 }
 
 // NodeGroupScalingSafety contains information about the safety of the node group to scale up/down.
@@ -171,6 +175,8 @@ type options struct {
 	asyncNodeGroupStateChecker asyncnodegroups.AsyncNodeGroupStateChecker
 	scaleUpFailures            *scaleupfailures.Registry
 	scaleStateNotifier         *nodegroupchange.NodeGroupChangeObserversList
+	// nodeGroupOperationInProgress tells whether a node group has an operation in progress.
+	nodeGroupOperationInProgress func(nodeGroupId string) bool
 }
 
 // Option is a function that configures the options struct.
@@ -204,6 +210,18 @@ func WithScaleUpFailuresRegistry(r *scaleupfailures.Registry) Option {
 	}
 }
 
+// WithNodeGroupOperationInProgressChecker sets the function that tells whether a node group has an operation in
+// progress, see nodegroupoperations.Tracker. The ClusterStateRegistry doesn't consider such a node group safe to
+// scale up, and leaves its scale-up request as it is: the request is neither completed nor timed out. Meanwhile,
+// only the nodes and instances of the node group that are known to exist are counted as upcoming nodes, see
+// GetUpcomingNodes. The function is also called while the registry is locked, so it must not block or call the
+// registry.
+func WithNodeGroupOperationInProgressChecker(inProgress func(nodeGroupId string) bool) Option {
+	return func(o *options) {
+		o.nodeGroupOperationInProgress = inProgress
+	}
+}
+
 // NewClusterStateRegistry creates new ClusterStateRegistry.
 func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecorder *utils.LogEventRecorder, backoff backoff.Backoff, nodeGroupConfigProcessor nodegroupconfig.NodeGroupConfigProcessor, templateNodeInfoRegistry TemplateNodeInfoRegistry, opts ...Option) *ClusterStateRegistry {
 	registryOpts := options{
@@ -211,6 +229,8 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 		asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
 		scaleUpFailures:            scaleupfailures.NewRegistry(),
 		scaleStateNotifier:         nodegroupchange.NewNodeGroupChangeObserversList(),
+		// No node group has an operation in progress, unless a checker is provided.
+		nodeGroupOperationInProgress: func(string) bool { return false },
 	}
 
 	// Apply the provided options.
@@ -239,6 +259,7 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 		nodeGroupConfigProcessor:        nodeGroupConfigProcessor,
 		asyncNodeGroupStateChecker:      registryOpts.asyncNodeGroupStateChecker,
 		scaleStateNotifier:              registryOpts.scaleStateNotifier,
+		nodeGroupOperationInProgress:    registryOpts.nodeGroupOperationInProgress,
 	}
 }
 
@@ -348,6 +369,11 @@ func (csr *ClusterStateRegistry) updateScaleRequests(ctx context.Context, curren
 
 	for nodeGroupName, scaleUpRequest := range csr.scaleUpRequests {
 		if csr.asyncNodeGroupStateChecker.IsUpcoming(scaleUpRequest.NodeGroup) {
+			continue
+		}
+		// The cloud provider state of a node group with an operation in progress may not reflect the operation,
+		// so its scale-up request is left as it is.
+		if csr.nodeGroupOperationInProgress(nodeGroupName) {
 			continue
 		}
 		if !csr.areThereUpcomingNodesInNodeGroup(ctx, nodeGroupName, scaleUpRequest.IgnoreUnregisteredBefore) {
@@ -614,7 +640,8 @@ func (csr *ClusterStateRegistry) NodeGroupScaleUpSafety(ctx context.Context, nod
 	} else {
 		backoffStatus = csr.backoff.BackoffStatus(nodeGroup, nodeGroupInfo, now)
 	}
-	return NodeGroupScalingSafety{SafeToScale: isHealthy && !backoffStatus.IsBackedOff, Healthy: isHealthy, BackoffStatus: backoffStatus}
+	safeToScale := isHealthy && !backoffStatus.IsBackedOff && !csr.nodeGroupOperationInProgress(nodeGroup.Id())
+	return NodeGroupScalingSafety{SafeToScale: safeToScale, Healthy: isHealthy, BackoffStatus: backoffStatus}
 }
 
 func (csr *ClusterStateRegistry) getUpcomingNodesInNodeGroup(ctx context.Context, nodeGroupName string) (upcoming int, ok bool) {
@@ -1045,7 +1072,7 @@ func (csr *ClusterStateRegistry) buildScaleUpStatusNodeGroup(ctx context.Context
 		condition.Status = api.ClusterAutoscalerInProgress
 	} else if !scaleUpSafety.Healthy {
 		condition.Status = api.ClusterAutoscalerUnhealthy
-	} else if !scaleUpSafety.SafeToScale {
+	} else if scaleUpSafety.BackoffStatus.IsBackedOff {
 		condition.Status = api.ClusterAutoscalerBackoff
 		condition.BackoffInfo = api.BackoffInfo{
 			ErrorCode:    scaleUpSafety.BackoffStatus.ErrorInfo.ErrorCode,
@@ -1191,14 +1218,17 @@ func (csr *ClusterStateRegistry) GetUpcomingNodes(ctx context.Context) (upcoming
 		backedNodes := min(len(readiness.NotStarted)+len(readiness.Unregistered), newNodes)
 		upcoming := backedNodes
 		// Don't count the unbacked delta for node groups that have no active scale-up request (the request was removed
-		// after instance creation failure or timeout) or are backed off. Otherwise, fake upcoming nodes injected into
-		// the cluster snapshot will make unschedulable pods appear schedulable, preventing ScaleUp from ever being
-		// called and considering alternative node groups.
+		// after instance creation failure or timeout), are backed off, or have an operation in progress (their
+		// scale-up request doesn't time out in the meantime, see updateScaleRequests). Otherwise, fake upcoming nodes
+		// injected into the cluster snapshot will make unschedulable pods appear schedulable, preventing ScaleUp from
+		// ever being called and considering alternative node groups.
 		if unbackedNodes := newNodes - backedNodes; unbackedNodes > 0 {
 			if _, hasScaleUpRequest := csr.scaleUpRequests[id]; !hasScaleUpRequest {
 				logger.V(4).Info("Skipping unbacked upcoming nodes for node group: no active scale-up request", "nodeCount", unbackedNodes, "backedNodeCount", backedNodes, "nodeGroupId", id)
 			} else if backoffStatus := csr.BackoffStatusForNodeGroup(ctx, nodeGroup, time.Now()); backoffStatus.IsBackedOff {
 				logger.V(4).Info("Skipping unbacked upcoming nodes for backed-off node group", "nodeCount", unbackedNodes, "backedNodeCount", backedNodes, "nodeGroupId", id, "errorMessage", backoffStatus.ErrorInfo.ErrorMessage)
+			} else if csr.nodeGroupOperationInProgress(id) {
+				logger.V(4).Info("Skipping unbacked upcoming nodes for node group with an operation in progress", "nodeCount", unbackedNodes, "backedNodeCount", backedNodes, "nodeGroupId", id)
 			} else {
 				upcoming = newNodes
 			}

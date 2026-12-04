@@ -22,11 +22,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	core "k8s.io/client-go/testing"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/nodegroupoperations"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/deletiontracker"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/core/test"
@@ -229,4 +231,48 @@ func TestRemove(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeleteNodesFromCloudProviderWithNodeGroupOperationInProgress(t *testing.T) {
+	ctx := context.Background()
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng", 1, 10, 3)
+	nodeGroup := provider.GetNodeGroup("ng")
+	nodes := generateNodes(0, 3, "ng")
+	for _, node := range nodes {
+		provider.AddNode("ng", node)
+	}
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(config.AutoscalingOptions{}, &fake.Clientset{}, nil, provider, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Couldn't set up autoscaling context: %v", err)
+	}
+	nodeGroupOperations := nodegroupoperations.NewTracker()
+	autoscalingCtx.NodeGroupOperations = nodeGroupOperations
+	scaleStateNotifier := nodegroupchange.NewNodeGroupChangeObserversList()
+
+	deleteNode := func() error {
+		_, err := deleteNodesFromCloudProvider(ctx, &autoscalingCtx, scaleStateNotifier, nodes[:1])
+		return err
+	}
+	assertTargetSize := func(want int) {
+		t.Helper()
+		got, err := nodeGroup.TargetSize(ctx)
+		assert.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+
+	// No node is deleted while the operation is running.
+	finished, ok := nodeGroupOperations.Register("ng")
+	assert.True(t, ok)
+	assert.Error(t, deleteNode())
+	assertTargetSize(3)
+
+	// The operation finished, but the cloud provider hasn't been refreshed since.
+	finished()
+	assert.Error(t, deleteNode())
+	assertTargetSize(3)
+
+	nodeGroupOperations.ForgetFinished()
+	assert.NoError(t, deleteNode())
+	assertTargetSize(2)
 }

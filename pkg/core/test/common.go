@@ -26,6 +26,7 @@ import (
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	testcloudprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/nodegroupoperations"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
@@ -205,6 +206,7 @@ func NewScaleTestAutoscalingContext(
 		ProcessorCallbacks:       processorCallbacks,
 		DebuggingSnapshotter:     debuggingSnapshotter,
 		RemainingPdbTracker:      remainingPdbTracker,
+		NodeGroupOperations:      nodegroupoperations.NewTracker(),
 		TemplateNodeInfoRegistry: templateNodeInfoRegistry,
 	}, nil
 }
