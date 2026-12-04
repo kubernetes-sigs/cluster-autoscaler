@@ -62,6 +62,14 @@ type CloudProvider struct {
 	// - If true, DeleteNodes() fails if deleting the Nodes would bring the target size of the NodeGroup below its min size, like many cloud provider
 	//   implementations do. NodeGroup.ForceDeleteNodes() ignores the min size either way.
 	deleteNodesEnforcesMinSize bool
+	// targetSizeCached controls the behavior of NodeGroup.TargetSize(), so that different behaviors can be tested:
+	// - [default] If false, TargetSize() returns the current target size of the NodeGroup.
+	// - If true, TargetSize() returns a cached target size, like cloud provider implementations that cache the target sizes of their node groups do. The
+	//   cached target size is dropped when CloudProvider.Refresh() is called and when an operation changing the NodeGroup is requested, but not when the
+	//   operation takes effect: a target size cached while the operation is in progress stays stale until the next CloudProvider.Refresh().
+	targetSizeCached bool
+	// cachedTargetSizes maps NodeGroup id -> cached target size, see targetSizeCached.
+	cachedTargetSizes map[string]int
 
 	// k8s is thread-safe, can be safely accessed without the CloudProvider mutex.
 	k8s *fakek8s.Kubernetes
@@ -73,8 +81,9 @@ type CloudProviderOption func(*CloudProvider)
 // NewCloudProvider creates a new instance of the fake CloudProvider.
 func NewCloudProvider(k8s *fakek8s.Kubernetes) *CloudProvider {
 	return &CloudProvider{
-		groups:      make(map[string]cloudprovider.NodeGroup),
-		nodeToGroup: make(map[string]string),
+		groups:            make(map[string]cloudprovider.NodeGroup),
+		nodeToGroup:       make(map[string]string),
+		cachedTargetSizes: make(map[string]int),
 		minLimits: map[string]int64{
 			cloudprovider.ResourceNameCores:  0,
 			cloudprovider.ResourceNameMemory: 0,
@@ -159,7 +168,12 @@ func (c *CloudProvider) GetNodeGpuConfig(ctx context.Context, node *apiv1.Node) 
 func (c *CloudProvider) Cleanup(ctx context.Context) error { return nil }
 
 // Refresh updates the internal state of the CloudProvider.
-func (c *CloudProvider) Refresh(ctx context.Context) error { return nil }
+func (c *CloudProvider) Refresh(ctx context.Context) error {
+	c.Lock()
+	defer c.Unlock()
+	clear(c.cachedTargetSizes)
+	return nil
+}
 
 // Name returns the name of the cloud provider.
 func (c *CloudProvider) Name() string { return "Provider" }
@@ -253,12 +267,37 @@ func WithOptions(opts *config.NodeGroupAutoscalingOptions) NodeGroupOption {
 	}
 }
 
+// WithDeleteNodesDelay can be used to simulate the cloud provider taking some time to delete nodes: DeleteNodes and ForceDeleteNodes block for
+// the delay before taking effect, like cloud provider implementations that wait for the deletion to complete do.
+func WithDeleteNodesDelay(delay time.Duration) NodeGroupOption {
+	return func(n *NodeGroup) {
+		n.deleteNodesDelay = delay
+	}
+}
+
+// WithIncreaseSizeDelay can be used to simulate the cloud provider taking some time to increase the size of the node group: IncreaseSize blocks
+// for the delay before taking effect.
+func WithIncreaseSizeDelay(delay time.Duration) NodeGroupOption {
+	return func(n *NodeGroup) {
+		n.increaseSizeDelay = delay
+	}
+}
+
 // WithFailedInstances adds count instances that the cloud provider failed to create (e.g. because of a stockout) to the node group. Like in
 // real cloud providers, the failed instances count towards the target size of the node group, are reported with a create error and never
 // register as Nodes; they stay in the node group until deleted via DeleteNodes.
 func WithFailedInstances(count int) NodeGroupOption {
 	return func(n *NodeGroup) {
 		n.addFailedInstances(count)
+	}
+}
+
+// WithIncreaseSizeFailedInstances can be used to simulate the cloud provider failing to create some of the instances that IncreaseSize asks
+// for: the first count instances requested via IncreaseSize are added to the node group as failed instances (see WithFailedInstances) instead
+// of nodes.
+func WithIncreaseSizeFailedInstances(count int) NodeGroupOption {
+	return func(n *NodeGroup) {
+		n.increaseSizeFailedInstances = count
 	}
 }
 
@@ -329,6 +368,33 @@ func (c *CloudProvider) ConfigureDeleteNodesBehavior(enforcesMinSize bool) {
 	c.deleteNodesEnforcesMinSize = enforcesMinSize
 }
 
+// ConfigureTargetSizeBehavior configures the behavior of NodeGroup.TargetSize(). See the comment on CloudProvider.targetSizeCached for more details.
+func (c *CloudProvider) ConfigureTargetSizeBehavior(cached bool) {
+	c.Lock()
+	defer c.Unlock()
+	c.targetSizeCached = cached
+}
+
+// cachedTargetSize returns the target size that NodeGroup.TargetSize() should return for the NodeGroup with the given id and current target size.
+func (c *CloudProvider) cachedTargetSize(id string, currentTargetSize int) int {
+	c.Lock()
+	defer c.Unlock()
+	if !c.targetSizeCached {
+		return currentTargetSize
+	}
+	if _, found := c.cachedTargetSizes[id]; !found {
+		c.cachedTargetSizes[id] = currentTargetSize
+	}
+	return c.cachedTargetSizes[id]
+}
+
+// dropCachedTargetSize drops the cached target size of the NodeGroup with the given id, if any.
+func (c *CloudProvider) dropCachedTargetSize(id string) {
+	c.Lock()
+	defer c.Unlock()
+	delete(c.cachedTargetSizes, id)
+}
+
 // NodeGroup is a fake implementation of the cloudprovider.NodeGroup interface for testing.
 type NodeGroup struct {
 	sync.RWMutex
@@ -348,7 +414,18 @@ type NodeGroup struct {
 	// nodeReadinessDelay can be used to simulate Node objects taking some time to transition to Ready after they appear in the K8s API. If unset,
 	// the Nodes will appear as Ready immediately after registration.
 	nodeReadinessDelay time.Duration
-	opts               *config.NodeGroupAutoscalingOptions
+	// deleteNodesDelay can be used to simulate the cloud provider taking some time to delete nodes. DeleteNodes and ForceDeleteNodes block for
+	// the delay before taking effect.
+	deleteNodesDelay time.Duration
+	// increaseSizeDelay can be used to simulate the cloud provider taking some time to increase the size of the node group. IncreaseSize blocks
+	// for the delay before taking effect.
+	increaseSizeDelay time.Duration
+	// increaseSizeFailedInstances is the number of instances that the cloud provider is yet to fail to create in IncreaseSize, see
+	// WithIncreaseSizeFailedInstances.
+	increaseSizeFailedInstances int
+	// failedInstancesAdded is the number of failed instances ever added to the node group. It keeps their names unique.
+	failedInstancesAdded int
+	opts                 *config.NodeGroupAutoscalingOptions
 }
 
 // MaxSize returns the maximum size of the node group.
@@ -378,6 +455,8 @@ func (n *NodeGroup) DeleteNodes(ctx context.Context, nodes []*apiv1.Node) error 
 
 // deleteNodes removes specific nodes from the node group, regardless of its min size, and updates the internal mapping.
 func (n *NodeGroup) deleteNodes(nodes []*apiv1.Node) error {
+	n.provider.dropCachedTargetSize(n.id)
+	simulateCloudOperationDelay(n.deleteNodesDelay)
 	n.Lock()
 	defer n.Unlock()
 
@@ -452,11 +531,12 @@ func (n *NodeGroup) ForceDeleteNodes(ctx context.Context, nodes []*apiv1.Node) e
 	return n.deleteNodes(nodes)
 }
 
-// DecreaseTargetSize reduces the target size of the node group by the specified delta.
+// DecreaseTargetSize reduces the target size of the node group by the specified delta, which is negative as per the cloudprovider.NodeGroup contract.
 func (n *NodeGroup) DecreaseTargetSize(ctx context.Context, delta int) error {
+	n.provider.dropCachedTargetSize(n.id)
 	n.Lock()
 	defer n.Unlock()
-	n.targetSize -= delta
+	n.targetSize += delta
 	return nil
 }
 
@@ -526,15 +606,19 @@ func (n *NodeGroup) SetTargetSize(size int) {
 	n.targetSize = size
 }
 
-// TargetSize returns the current target size of the node group.
+// TargetSize returns the target size of the node group.
+// The method behaves differently based on the CloudProvider.targetSizeCached field,
+// so that different behaviors can be tested (see the comment on the field for more details).
 func (n *NodeGroup) TargetSize(ctx context.Context) (int, error) {
 	n.Lock()
 	defer n.Unlock()
-	return n.targetSize, nil
+	return n.provider.cachedTargetSize(n.id, n.targetSize), nil
 }
 
 // IncreaseSize adds nodes to the node group and updates internal instance mapping.
 func (n *NodeGroup) IncreaseSize(ctx context.Context, delta int) error {
+	n.provider.dropCachedTargetSize(n.id)
+	simulateCloudOperationDelay(n.increaseSizeDelay)
 	n.Lock()
 	defer n.Unlock()
 
@@ -550,6 +634,11 @@ func (n *NodeGroup) IncreaseSize(ctx context.Context, delta int) error {
 
 	var newNodes []*apiv1.Node
 	for i := 0; i < delta; i++ {
+		if n.increaseSizeFailedInstances > 0 {
+			n.increaseSizeFailedInstances--
+			n.addFailedInstances(1)
+			continue
+		}
 		nodeName := fmt.Sprintf("%s-node-%s", n.id, rand.String(4))
 		newNode := n.addNodeFromTemplate(nodeName)
 		newNodes = append(newNodes, newNode)
@@ -584,11 +673,20 @@ func (n *NodeGroup) TemplateNodeInfo(ctx context.Context) (*framework.NodeInfo, 
 	return n.template, nil
 }
 
-// GetTargetSize returns the target size as a raw integer (helper method).
+// GetTargetSize returns the current target size as a raw integer (helper method).
 func (n *NodeGroup) GetTargetSize() int {
 	n.Lock()
 	defer n.Unlock()
 	return n.targetSize
+}
+
+// simulateCloudOperationDelay blocks for the delay configured for a cloud provider operation, if any. It should be called without holding the
+// NodeGroup mutex, so that only the caller of the delayed operation is blocked. (Under testing/synctest the sleep uses the bubble's fake clock,
+// which only advances while every goroutine in the bubble is durably blocked, and waiting for a mutex doesn't count as durably blocked.)
+func simulateCloudOperationDelay(delay time.Duration) {
+	if delay > 0 {
+		time.Sleep(delay)
+	}
 }
 
 // setTemplateFromNodeAndPods configures the result of TemplateNodeInfo() based on a copy of the provided Node and the provided Pods.
@@ -611,8 +709,9 @@ func (n *NodeGroup) addNodeFromTemplate(nodeName string) *apiv1.Node {
 // addFailedInstances adds count instances that the cloud provider failed to create to the node group, see WithFailedInstances.
 // Should be called during NodeGroup object initialization without the locks, or with the NodeGroup and CloudProvider mutexes already locked.
 func (n *NodeGroup) addFailedInstances(count int) {
-	for i := range count {
-		nodeName := fmt.Sprintf("%s-failed-%d", n.id, i)
+	for range count {
+		nodeName := fmt.Sprintf("%s-failed-%d", n.id, n.failedInstancesAdded)
+		n.failedInstancesAdded++
 		n.instances[providerIdForNode(n.id, nodeName)] = cloudprovider.InstanceStatus{
 			State: cloudprovider.InstanceCreating,
 			ErrorInfo: &cloudprovider.InstanceErrorInfo{
