@@ -442,7 +442,10 @@ func TestCreateSanitizedNodeInfo(t *testing.T) {
 		{Key: taints.ToBeDeletedTaint, Value: "2312532423", Effect: apiv1.TaintEffectNoSchedule},
 		{Key: "a", Value: "b", Effect: apiv1.TaintEffectNoSchedule},
 	}
-	taintConfig := taints.NewTaintConfig(config.AutoscalingOptions{StartupTaints: []string{"startup-taint"}})
+
+	opts := config.DefaultAutoscalingOptions()
+	opts.StartupTaints = []string{"startup-taint"}
+	taintConfig := taints.NewTaintConfig(opts)
 
 	taintsLabelsNode := labelsNode.DeepCopy()
 	taintsLabelsNode.Spec.Taints = taintsNode.Spec.Taints

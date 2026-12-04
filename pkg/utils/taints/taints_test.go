@@ -712,10 +712,12 @@ func TestCountNodeTaints(t *testing.T) {
 			Conditions: []apiv1.NodeCondition{},
 		},
 	}
-	taintConfig := NewTaintConfig(config.AutoscalingOptions{
-		StatusTaints:  []string{"status-me"},
-		StartupTaints: []string{"ignore-me"},
-	})
+
+	opts := config.DefaultAutoscalingOptions()
+	opts.StatusTaints = []string{"status-me"}
+	opts.StartupTaints = []string{"ignore-me"}
+	taintConfig := NewTaintConfig(opts)
+
 	want := map[string]int{
 		"ignore-taint.cluster-autoscaler.kubernetes.io/": 2,
 		"ToBeDeletedByClusterAutoscaler":                 1,
@@ -989,9 +991,8 @@ func TestNewTaintConfigWithCustomPrefixes(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := config.AutoscalingOptions{
-				StartupTaintPrefixes: tc.startupTaintPrefixes,
-			}
+			opts := config.DefaultAutoscalingOptions()
+			opts.StartupTaintPrefixes = tc.startupTaintPrefixes
 			taintConfig := NewTaintConfig(opts)
 
 			result := taintConfig.IsStartupTaint(tc.taintKeyToTest)

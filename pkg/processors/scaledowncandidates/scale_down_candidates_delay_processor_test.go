@@ -48,14 +48,11 @@ func TestGetScaleDownCandidates(t *testing.T) {
 		},
 	}
 
-	autoscalingCtx := ca_context.AutoscalingContext{
-		AutoscalingOptions: config.AutoscalingOptions{
-			ScaleDownDelayAfterAdd:     time.Minute * 10,
-			ScaleDownDelayAfterDelete:  time.Minute * 10,
-			ScaleDownDelayAfterFailure: time.Minute * 10,
-			ScaleDownDelayTypeLocal:    true,
-		},
-	}
+	opts := config.DefaultAutoscalingOptions()
+	opts.ScaleDownDelayAfterDelete = 10 * time.Minute
+	opts.ScaleDownDelayAfterFailure = 10 * time.Minute
+	opts.ScaleDownDelayTypeLocal = true
+	autoscalingCtx := ca_context.AutoscalingContext{AutoscalingOptions: opts}
 
 	testCases := map[string]struct {
 		autoscalingCtx ca_context.AutoscalingContext
