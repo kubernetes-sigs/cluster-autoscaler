@@ -200,18 +200,13 @@ func (o *checkCapacityProvClass) checkCapacity(ctx context.Context, unschedulabl
 	o.autoscalingCtx.ClusterSnapshot.Fork() // outer fork
 
 	if partialCapacityMode, ok := getPartialCapacityCheckMode(ctx, provReq); ok {
-		indices, counts, err := o.evaluatePartialCapacity(ctx, unschedulablePods, provReq)
+		schedulablePodCounts, err := o.evaluatePartialCapacity(unschedulablePods, provReq)
 		if err != nil {
 			o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork
 			return err
 		}
-		details, detailErr := marshalSchedulableDetails(provReq.Name, indices, counts)
-		if detailErr != nil {
-			o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork
-			return detailErr
-		}
 		// resolvePartialCapacityResult commits or reverts the outer fork and applies details.
-		return o.resolvePartialCapacityResult(ctx, provReq, combinedStatus, partialCapacityMode, indices, details)
+		return o.resolvePartialCapacityResult(ctx, provReq, combinedStatus, partialCapacityMode, schedulablePodCounts)
 	}
 
 	// Non-partial path: schedule all pods atomically and break on first failure.
@@ -234,14 +229,13 @@ func (o *checkCapacityProvClass) checkCapacity(ctx context.Context, unschedulabl
 	return err
 }
 
-// evaluatePartialCapacity schedules pods per PodSet using inner snapshot forks.
+// evaluatePartialCapacity schedules pods per PodSet using inner snapshot forks
+// and returns a map of 0-based PodSet index to schedulable pod count.
 // The caller must have already created an outer fork. This method only manages
 // inner forks (one per PodSet); the caller is responsible for the outer fork.
-func (o *checkCapacityProvClass) evaluatePartialCapacity(ctx context.Context, unschedulablePods []*apiv1.Pod, provReq *provreqwrapper.ProvisioningRequest) ([]int, []int, error) {
-	logger := klog.FromContext(ctx)
+func (o *checkCapacityProvClass) evaluatePartialCapacity(unschedulablePods []*apiv1.Pod, provReq *provreqwrapper.ProvisioningRequest) (map[int]int, error) {
 	podsByPodSet := groupPodsByPodSet(unschedulablePods, provReq)
-	schedulablePodSetIndices := make([]int, 0, len(provReq.Spec.PodSets))
-	schedulablePodCounts := make([]int, len(provReq.Spec.PodSets))
+	schedulablePodCounts := make(map[int]int, len(provReq.Spec.PodSets))
 
 	// PodSets are evaluated in spec order. Earlier PodSets that fit consume
 	// capacity within the simulation, which may prevent later PodSets from
@@ -250,12 +244,9 @@ func (o *checkCapacityProvClass) evaluatePartialCapacity(ctx context.Context, un
 	for i, podSetSpec := range provReq.Spec.PodSets {
 		pods := podsByPodSet[i]
 		if len(pods) != int(podSetSpec.Count) {
-			logger.Info("Unexpected pod count matched podset for ProvReq, treating as not schedulable", "podSetIndex", i, "matchedPods", len(pods), "expectedCount", podSetSpec.Count, "podTemplate", podSetSpec.PodTemplateRef.Name, "provReq", klog.KObj(provReq))
-			schedulablePodCounts[i] = 0
-			continue
+			return nil, fmt.Errorf("unexpected pod count matched podset %d for ProvReq %s/%s: matched %d, expected %d (podTemplate %s)", i, provReq.Namespace, provReq.Name, len(pods), podSetSpec.Count, podSetSpec.PodTemplateRef.Name)
 		}
 		if len(pods) == 0 {
-			schedulablePodSetIndices = append(schedulablePodSetIndices, i)
 			schedulablePodCounts[i] = 0
 			continue
 		}
@@ -263,21 +254,20 @@ func (o *checkCapacityProvClass) evaluatePartialCapacity(ctx context.Context, un
 		schedulingResult, err := o.schedulingSimulator.TrySchedulePods(context.Background(), o.autoscalingCtx.ClusterSnapshot, pods, true, clustersnapshot.SchedulingOptions{})
 		if err != nil {
 			o.autoscalingCtx.ClusterSnapshot.Revert() // revert inner fork
-			return nil, nil, err
+			return nil, err
 		}
 		schedulablePodCounts[i] = len(schedulingResult.Statuses)
-		if len(schedulingResult.Statuses) == len(pods) {
-			schedulablePodSetIndices = append(schedulablePodSetIndices, i)
-			if commitErr := o.autoscalingCtx.ClusterSnapshot.Commit(); commitErr != nil { // commit inner fork
-				o.autoscalingCtx.ClusterSnapshot.Revert() // revert inner fork
-				return nil, nil, commitErr
-			}
-		} else {
+		if len(schedulingResult.Statuses) != len(pods) {
 			o.autoscalingCtx.ClusterSnapshot.Revert() // revert inner fork
+			continue
+		}
+		if commitErr := o.autoscalingCtx.ClusterSnapshot.Commit(); commitErr != nil { // commit inner fork
+			o.autoscalingCtx.ClusterSnapshot.Revert() // revert inner fork
+			return nil, commitErr
 		}
 	}
 
-	return schedulablePodSetIndices, schedulablePodCounts, nil
+	return schedulablePodCounts, nil
 }
 
 type schedulableDetails struct {
@@ -290,34 +280,44 @@ func (d schedulableDetails) apply(provReq *provreqwrapper.ProvisioningRequest) {
 	provReq.SetProvisioningClassDetail(conditions.SchedulablePodCountsDetailKey, d.podCounts)
 }
 
-// marshalSchedulableDetails marshals the schedulablePodSets and schedulablePodCounts details
-// without mutating provReq, so callers only write them after snapshot Commit/Revert succeeds.
-func marshalSchedulableDetails(provReqName string, podSetIndices []int, podCounts []int) (schedulableDetails, error) {
-	if podSetIndices == nil {
-		podSetIndices = []int{}
-	}
-	if podCounts == nil {
-		podCounts = []int{}
+// marshalSchedulableDetails converts per-PodSet schedulable counts into the serialized
+// schedulablePodSets and schedulablePodCounts details without mutating provReq, so callers
+// only write them after snapshot Commit/Revert succeeds.
+func marshalSchedulableDetails(provReq *provreqwrapper.ProvisioningRequest, schedulablePodCounts map[int]int) (schedulableDetails, int, error) {
+	podSetIndices := make([]int, 0, len(provReq.Spec.PodSets))
+	podCounts := make([]int, len(provReq.Spec.PodSets))
+	for i, podSetSpec := range provReq.Spec.PodSets {
+		count := schedulablePodCounts[i]
+		podCounts[i] = count
+		if count == int(podSetSpec.Count) {
+			podSetIndices = append(podSetIndices, i)
+		}
 	}
 	schedulablePodSetsJSON, err := json.Marshal(podSetIndices)
 	if err != nil {
-		return schedulableDetails{}, fmt.Errorf("failed to marshal schedulablePodSets for ProvReq %s: %w", provReqName, err)
+		return schedulableDetails{}, 0, fmt.Errorf("failed to marshal schedulablePodSets for ProvReq %s: %w", provReq.Name, err)
 	}
 	schedulablePodCountsJSON, err := json.Marshal(podCounts)
 	if err != nil {
-		return schedulableDetails{}, fmt.Errorf("failed to marshal schedulablePodCounts for ProvReq %s: %w", provReqName, err)
+		return schedulableDetails{}, 0, fmt.Errorf("failed to marshal schedulablePodCounts for ProvReq %s: %w", provReq.Name, err)
 	}
 	return schedulableDetails{
 		podSets:   v1.Detail(schedulablePodSetsJSON),
 		podCounts: v1.Detail(schedulablePodCountsJSON),
-	}, nil
+	}, len(podSetIndices), nil
 }
 
 // resolvePartialCapacityResult commits or reverts the outer snapshot fork based on how many
 // PodSets were schedulable and the partialCapacityMode.
-func (o *checkCapacityProvClass) resolvePartialCapacityResult(ctx context.Context, provReq *provreqwrapper.ProvisioningRequest, combinedStatus *combinedStatusSet, partialCapacityMode string, schedulablePodSetIndices []int, details schedulableDetails) error {
+func (o *checkCapacityProvClass) resolvePartialCapacityResult(ctx context.Context, provReq *provreqwrapper.ProvisioningRequest, combinedStatus *combinedStatusSet, partialCapacityMode string, schedulablePodCounts map[int]int) error {
+	details, schedulablePodSetCount, err := marshalSchedulableDetails(provReq, schedulablePodCounts)
+	if err != nil {
+		o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork
+		return err
+	}
+
 	// Case 1: All podsets fit (both bookPartial and reportPartial book full capacity).
-	if len(schedulablePodSetIndices) == len(provReq.Spec.PodSets) {
+	if schedulablePodSetCount == len(provReq.Spec.PodSets) {
 		if commitErr := o.autoscalingCtx.ClusterSnapshot.Commit(); commitErr != nil { // commit outer fork
 			o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork
 			return commitErr
@@ -329,7 +329,7 @@ func (o *checkCapacityProvClass) resolvePartialCapacityResult(ctx context.Contex
 	}
 
 	// Case 2: Some podsets fit.
-	if len(schedulablePodSetIndices) > 0 {
+	if schedulablePodSetCount > 0 {
 		if partialCapacityMode == PartialCapacityCheckBookPartial {
 			if commitErr := o.autoscalingCtx.ClusterSnapshot.Commit(); commitErr != nil { // commit outer fork
 				o.autoscalingCtx.ClusterSnapshot.Revert() // revert outer fork

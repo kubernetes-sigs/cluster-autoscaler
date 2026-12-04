@@ -604,19 +604,14 @@ func TestCheckCapacityPartialCapacityMismatchedPodCount(t *testing.T) {
 
 	combinedStatus := NewCombinedStatusSet()
 	err = cc.checkCapacity(context.Background(), truncatedPods, pr, &combinedStatus)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "unexpected pod count matched podset 0")
 
-	assert.Equal(t, status.ScaleUpSuccessful, combinedStatus.Result)
-	cond := apimeta.FindStatusCondition(pr.Status.Conditions, v1.Provisioned)
-	require.NotNil(t, cond)
-	assert.Equal(t, metav1.ConditionTrue, cond.Status)
-	assert.Equal(t, conditions.PartialCapacityIsFoundReason, cond.Reason)
-	assert.Equal(t, v1.Detail(`[1]`), pr.Status.ProvisioningClassDetails[conditions.SchedulablePodSetsDetailKey])
-	assert.Equal(t, v1.Detail(`[0,2]`), pr.Status.ProvisioningClassDetails[conditions.SchedulablePodCountsDetailKey])
+	assert.Empty(t, pr.Status.Conditions)
+	assert.Empty(t, pr.Status.ProvisioningClassDetails)
 
 	nodeInfo, err := cc.autoscalingCtx.ClusterSnapshot.GetNodeInfo("node-0")
 	require.NoError(t, err)
-	assert.Equal(t, 2, len(nodeInfo.Pods()))
+	assert.Empty(t, nodeInfo.Pods())
 }
 
 type failingCommitSnapshot struct {
