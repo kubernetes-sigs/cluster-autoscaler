@@ -995,6 +995,7 @@ The following startup parameters are supported for cluster autoscaler:
 | `allowed-scheduler-names` | If set to non-empty value, CA will proceed only with pods targeting schedulers in the list, from the list of unschedulable and scheduler unprocessed pods |  |
 | `alsologtostderr` | log to standard error as well as files (no effect when -logtostderr=true) |  |
 | `async-node-groups` | Whether clusterautoscaler creates and deletes node groups asynchronously. Experimental: requires cloud provider supporting async node group operations, enable at your own risk. |  |
+| `async-nodes-cleanup` | Whether clusterautoscaler deletes long unregistered nodes and failed nodes asynchronously, without waiting for the cloud provider in the main loop. A node group is not scaled up or down while such a deletion is in progress. |  |
 | `aws-use-static-instance-list` | Should CA fetch instance types in runtime or use a static list. AWS only |  |
 | `balance-similar-node-groups` | Detect similar node groups and balance the number of nodes between them |  |
 | `balancing-ignore-label` | Specifies a label to ignore in addition to the basic and cloud-provider set of labels when comparing if two node groups are similar | [] |

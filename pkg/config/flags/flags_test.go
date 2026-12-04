@@ -396,6 +396,7 @@ func TestAutoscalingFlagsAllPossible(t *testing.T) {
 				"--check-capacity-provisioning-request-batch-timebox=5s",
 				"--force-delete-unregistered-nodes=true",
 				"--force-delete-failed-nodes=true",
+				"--async-nodes-cleanup=true",
 				"--enable-csi-node-aware-scheduling=false",
 				"--predicate-parallelism=8",
 				"--check-capacity-processor-instance=inst",
@@ -518,6 +519,7 @@ func TestAutoscalingFlagsAllPossible(t *testing.T) {
 				assert.Equal(t, 5*time.Second, opts.CheckCapacityProvisioningRequestBatchTimebox)
 				assert.True(t, opts.ForceDeleteLongUnregisteredNodes)
 				assert.True(t, opts.ForceDeleteFailedNodes)
+				assert.True(t, opts.AsyncNodesCleanupEnabled)
 				assert.False(t, opts.CSINodeAwareSchedulingEnabled)
 				assert.Equal(t, 8, opts.PredicateParallelism)
 				assert.Equal(t, "inst", opts.CheckCapacityProcessorInstance)
