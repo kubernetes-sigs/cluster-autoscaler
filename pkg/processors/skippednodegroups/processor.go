@@ -41,16 +41,16 @@ import (
 // lists the skipped node groups it could actually schedule on; skipped node groups that fail the
 // group's predicates are moved to RejectedNodeGroups together with the failing predicate.
 //
-// Verdicts come from the Evaluator's latest finished evaluation. Pairs without a verdict yet (until
-// the evaluation that includes them is done, or node groups without a template NodeInfo) are
-// conservatively left in SkippedNodeGroups.
+// Verdicts come from the Evaluator's cache. Pairs without a verdict (the first loop they are seen, or
+// once their verdict has expired) and node groups without a template NodeInfo are conservatively
+// left in SkippedNodeGroups.
 //
 // It must run after processors that remove pods from the status without reporting reasons (e.g.
 // proactive pod-injection filters) and before processors that report it (CapacityBuffer events,
 // pod events, visibility).
 //
-// Concurrency: Process is cheap (grouping and map lookups) and everything it shares with
-// the worker is guarded by the Evaluator's mutex, so it may be invoked from any goroutine (e.g. by
+// Concurrency: Process is cheap (grouping and cache lookups) and everything it shares with
+// the worker is guarded by mutexes, so it may be invoked from any goroutine (e.g. by
 // asynchronous node group initializers). Predicate checks only ever run on the Evaluator's goroutine.
 type ScaleUpStatusProcessor struct {
 	evaluator *Evaluator
@@ -61,7 +61,7 @@ func NewScaleUpStatusProcessor(evaluator *Evaluator) *ScaleUpStatusProcessor {
 	return &ScaleUpStatusProcessor{evaluator: evaluator}
 }
 
-// Process applies the latest verdicts to the status and hands the current pairs to the Evaluator.
+// Process applies cached verdicts to the status and hands unknown pairs to the Evaluator.
 func (p *ScaleUpStatusProcessor) Process(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, scaleUpStatus *status.ScaleUpStatus) {
 	if autoscalingCtx == nil || scaleUpStatus == nil || !autoscalingCtx.ScaleUpSimulationForSkippedNodeGroupsEnabled || len(scaleUpStatus.PodsRemainUnschedulable) == 0 {
 		return

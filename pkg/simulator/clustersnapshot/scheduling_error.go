@@ -105,6 +105,9 @@ func (se *schedulingError) Error() string {
 		msg = fmt.Sprintf("SchedulingErrorType type %v unknown - this shouldn't happen", se.errorType)
 	}
 
+	if se.pod == nil {
+		return msg
+	}
 	return fmt.Sprintf("can't schedule pod %s/%s: %s", se.pod.Namespace, se.pod.Name, msg)
 }
 
@@ -155,4 +158,17 @@ func NewNoNodesPassingPredicatesFoundError(pod *apiv1.Pod) SchedulingError {
 		errorType: NoNodesPassingPredicatesFoundError,
 		pod:       pod,
 	}
+}
+
+// WithoutPod returns a copy of err that no longer references the pod it was created for, so that it
+// can be cached and shared between pods without pinning the pod in memory or naming it in Error().
+// Errors that do not reference a pod, and other SchedulingError implementations, are returned as is.
+func WithoutPod(err SchedulingError) SchedulingError {
+	se, ok := err.(*schedulingError)
+	if !ok || se == nil || se.pod == nil {
+		return err
+	}
+	detached := *se
+	detached.pod = nil
+	return &detached
 }
