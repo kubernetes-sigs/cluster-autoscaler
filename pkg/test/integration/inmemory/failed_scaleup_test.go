@@ -43,8 +43,12 @@ func withNodeGroupBackoff(backoff time.Duration) integration.AutoscalingOptionOv
 // instances that the cloud provider failed to create, and then scales their node group up again, for
 // pending pods or to its min size. Other node groups are scaled up as well.
 func TestDeleteCreatedNodesWithErrors_NodeGroupIsScaledUpAgain(t *testing.T) {
+	forEachDeletionMode(t, testDeleteCreatedNodesWithErrorsNodeGroupIsScaledUpAgain)
+}
+
+func testDeleteCreatedNodesWithErrorsNodeGroupIsScaledUpAgain(t *testing.T, deletionMode integration.AutoscalingOptionOverride) {
 	t.Run("scale-up for pending pods", func(t *testing.T) {
-		options := integration.NewTestConfig().ResolveOptions()
+		options := integration.NewTestConfig().WithOverrides(deletionMode).ResolveOptions()
 		infra := integration.SetupInfrastructure(t)
 		fakes := infra.Fakes
 
@@ -83,7 +87,7 @@ func TestDeleteCreatedNodesWithErrors_NodeGroupIsScaledUpAgain(t *testing.T) {
 	})
 
 	t.Run("scale-up to the node group min size", func(t *testing.T) {
-		options := integration.NewTestConfig().ResolveOptions()
+		options := integration.NewTestConfig().WithOverrides(deletionMode).ResolveOptions()
 		infra := integration.SetupInfrastructure(t)
 		fakes := infra.Fakes
 
@@ -112,9 +116,14 @@ func TestDeleteCreatedNodesWithErrors_NodeGroupIsScaledUpAgain(t *testing.T) {
 // that hasn't registered as a node within maxNodeProvisionTime, it backs off the node group: a pending
 // pod gets a node from another node group.
 func TestRemoveOldUnregisteredNodes_BacksOffNodeGroup(t *testing.T) {
+	forEachDeletionMode(t, testRemoveOldUnregisteredNodesBacksOffNodeGroup)
+}
+
+func testRemoveOldUnregisteredNodesBacksOffNodeGroup(t *testing.T, deletionMode integration.AutoscalingOptionOverride) {
 	// nodeGroupBackoff outlasts the test, so that a backed off node group stays backed off.
 	const nodeGroupBackoff = time.Hour
 	options := integration.NewTestConfig().WithOverrides(
+		deletionMode,
 		integration.WithMaxNodeProvisionTime(maxNodeProvisionTime),
 		withNodeGroupBackoff(nodeGroupBackoff),
 	).ResolveOptions()
@@ -177,6 +186,10 @@ func TestRemoveOldUnregisteredNodes_BacksOffNodeGroup(t *testing.T) {
 // the request is fulfilled. So nothing should happen at its deadline: the request must not time out,
 // and the node that registered must not be reverted out of the target size of the node group.
 func TestRemoveOldUnregisteredNodes_DoesNotRevertFulfilledScaleUp(t *testing.T) {
+	forEachDeletionMode(t, testRemoveOldUnregisteredNodesDoesNotRevertFulfilledScaleUp)
+}
+
+func testRemoveOldUnregisteredNodesDoesNotRevertFulfilledScaleUp(t *testing.T, deletionMode integration.AutoscalingOptionOverride) {
 	const (
 		// scanInterval is the time between two ordinary autoscaler iterations.
 		scanInterval         = 10 * time.Second
@@ -185,6 +198,7 @@ func TestRemoveOldUnregisteredNodes_DoesNotRevertFulfilledScaleUp(t *testing.T) 
 		scaleUpGap = 5 * time.Minute
 	)
 	options := integration.NewTestConfig().WithOverrides(
+		deletionMode,
 		integration.WithMaxNodeProvisionTime(maxNodeProvisionTime),
 	).ResolveOptions()
 	infra := integration.SetupInfrastructure(t)

@@ -86,11 +86,16 @@ var (
 // being deleted must not be taken for nodes that keep the node group above its min size. Nodes above
 // the min size are scaled down, and so are the nodes of other node groups.
 func TestScaleDown_RespectsMinSizeWhenDeletingExtraInstances(t *testing.T) {
+	forEachDeletionMode(t, testScaleDownRespectsMinSizeWhenDeletingExtraInstances)
+}
+
+func testScaleDownRespectsMinSizeWhenDeletingExtraInstances(t *testing.T, deletionMode integration.AutoscalingOptionOverride) {
 	for _, extra := range []extraInstances{unregisteredInstances, failedInstances} {
 		// surplusNodes is the number of healthy nodes above the min size of the node group.
 		for _, surplusNodes := range []int{0, 1} {
 			t.Run(fmt.Sprintf("%s, %d surplus nodes", extra.name, surplusNodes), func(t *testing.T) {
 				options := integration.NewTestConfig().WithOverrides(
+					deletionMode,
 					integration.WithMaxNodeProvisionTime(maxNodeProvisionTime),
 					// Nodes can be scaled down in the iteration in which they become unneeded.
 					integration.WithScaleDownUnneededTime(0),
@@ -145,12 +150,17 @@ func TestScaleDown_RespectsMinSizeWhenDeletingExtraInstances(t *testing.T) {
 // scale-down of one of its nodes is in flight: neither the node that is being scaled down nor the
 // unregistered instance may be taken for a node that keeps the node group above its min size.
 func TestScaleDown_RespectsMinSizeWhileNodeDeletionInFlight(t *testing.T) {
+	forEachDeletionMode(t, testScaleDownRespectsMinSizeWhileNodeDeletionInFlight)
+}
+
+func testScaleDownRespectsMinSizeWhileNodeDeletionInFlight(t *testing.T, deletionMode integration.AutoscalingOptionOverride) {
 	const (
 		unneededTime = time.Second
 		// nodeDeletionTime is how long the scale-down of a node stays in flight.
 		nodeDeletionTime = time.Minute
 	)
 	options := integration.NewTestConfig().WithOverrides(
+		deletionMode,
 		integration.WithMaxNodeProvisionTime(maxNodeProvisionTime),
 		integration.WithScaleDownUnneededTime(unneededTime),
 		func(options *config.AutoscalingOptions) {
@@ -210,12 +220,17 @@ func TestScaleDown_RespectsMinSizeWhileNodeDeletionInFlight(t *testing.T) {
 // the autoscaler deletes an unregistered instance of the node group: the cloud provider refuses to
 // delete a node of a node group that is at its min size.
 func TestScaleDown_NodeDeletionInFlightFailsWhenNodeGroupReachesMinSize(t *testing.T) {
+	forEachDeletionMode(t, testScaleDownNodeDeletionInFlightFailsWhenNodeGroupReachesMinSize)
+}
+
+func testScaleDownNodeDeletionInFlightFailsWhenNodeGroupReachesMinSize(t *testing.T, deletionMode integration.AutoscalingOptionOverride) {
 	const (
 		unneededTime = time.Second
 		// nodeDeletionTime is how long the scale-down of a node stays in flight.
 		nodeDeletionTime = time.Minute
 	)
 	options := integration.NewTestConfig().WithOverrides(
+		deletionMode,
 		integration.WithMaxNodeProvisionTime(maxNodeProvisionTime),
 		integration.WithScaleDownUnneededTime(unneededTime),
 		func(options *config.AutoscalingOptions) {
@@ -262,6 +277,18 @@ func TestScaleDown_NodeDeletionInFlightFailsWhenNodeGroupReachesMinSize(t *testi
 		synctestutils.MustRunOnceAfter(ctx, t, autoscaler, time.Second)
 		assertNodeGroupSize(ctx, t, ng, minSize, minSize, "the node group should stay at its min size")
 		assertOnlyNodes(t, fakes, nodes, "the node group should stay at its min size")
+	})
+}
+
+// forEachDeletionMode runs test with the unregistered instances and the instances with create errors deleted
+// synchronously, in the main loop of the autoscaler, and with them deleted asynchronously. The test passes
+// deletionMode on to the options of its autoscaler.
+func forEachDeletionMode(t *testing.T, test func(t *testing.T, deletionMode integration.AutoscalingOptionOverride)) {
+	t.Run("synchronous deletion", func(t *testing.T) {
+		test(t, integration.WithAsyncNodesCleanup(false))
+	})
+	t.Run("asynchronous deletion", func(t *testing.T) {
+		test(t, integration.WithAsyncNodesCleanup(true))
 	})
 }
 

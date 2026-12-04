@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/fakepods"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/nodegroupoperations"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -181,7 +182,8 @@ func NewStaticAutoscaler(
 	}
 	// Register the scale up failures registry before CSR so that it is updated before the node group is sent to the backoff.
 	processors.ScaleStateNotifier.Register(scaleUpFailuresRegistry)
-	clusterStateRegistry := clusterstate.NewNotifiedClusterStateRegistry(cloudProvider, autoscalingKubeClients.LogRecorder, backoff, processors.NodeGroupConfigProcessor, templateNodeInfoRegistry, clusterstate.WithScaleUpFailuresRegistry(scaleUpFailuresRegistry), clusterstate.WithConfig(clusterStateConfig), clusterstate.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker), clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+	nodeGroupOperations := nodegroupoperations.NewTracker()
+	clusterStateRegistry := clusterstate.NewNotifiedClusterStateRegistry(cloudProvider, autoscalingKubeClients.LogRecorder, backoff, processors.NodeGroupConfigProcessor, templateNodeInfoRegistry, clusterstate.WithScaleUpFailuresRegistry(scaleUpFailuresRegistry), clusterstate.WithConfig(clusterStateConfig), clusterstate.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker), clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier), clusterstate.WithNodeGroupOperationInProgressChecker(nodeGroupOperations.InProgress))
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 	autoscalingCtx := ca_context.NewAutoscalingContext(
@@ -198,6 +200,7 @@ func NewStaticAutoscaler(
 		draProvider,
 		templateNodeInfoRegistry,
 		csiProvider)
+	autoscalingCtx.NodeGroupOperations = nodeGroupOperations
 
 	taintConfig := taints.NewTaintConfig(opts)
 
@@ -435,6 +438,9 @@ func (a *StaticAutoscaler) initializeLoopState(ctx context.Context, state *loopS
 		return false, caerrors.ToAutoscalerError(caerrors.ApiCallError, err)
 	}
 
+	// Forget the node group operations that finished before cache refresh. The node groups of the
+	// ones that finish later stay blocked until the next refresh.
+	a.NodeGroupOperations.ForgetFinished()
 	// Snapshot scale-down actuation status before cache refresh.
 	scaleDownActuationStatus := a.scaleDownActuator.CheckStatus()
 	// Call CloudProvider.Refresh before any other calls to cloud provider.
@@ -1146,6 +1152,10 @@ func fixNodeGroupSize(ctx context.Context, autoscalingCtx *ca_context.Autoscalin
 			}
 			delta := incorrectSize.CurrentSize - incorrectSize.ExpectedSize
 			if delta < 0 {
+				if autoscalingCtx.NodeGroupOperations.InProgress(nodeGroup.Id()) {
+					logger.V(5).Info("Skipping fixing node group size, an operation on the node group is in progress", "nodeGroupId", nodeGroup.Id())
+					continue
+				}
 				logger.Info("Decreasing size", "nodeGroupId", nodeGroup.Id(), "targetSize", incorrectSize.ExpectedSize, "size", incorrectSize.CurrentSize, "delta", delta)
 				if err := nodeGroup.DecreaseTargetSize(ctx, delta); err != nil {
 					return fixed, fmt.Errorf("failed to decrease %s: %v", nodeGroup.Id(), err)
@@ -1159,6 +1169,9 @@ func fixNodeGroupSize(ctx context.Context, autoscalingCtx *ca_context.Autoscalin
 
 // removeOldUnregisteredNodes removes unregistered nodes if needed. Returns true
 // if anything was removed and error if such occurred.
+//
+// If AsyncNodesCleanupEnabled is set, the nodes are removed in the background instead (see
+// removeUnregisteredNodesAsync), and the outcome isn't returned.
 func (a *StaticAutoscaler) removeOldUnregisteredNodes(ctx context.Context, allUnregisteredNodes []clusterstate.UnregisteredNode,
 	csr *clusterstate.ClusterStateRegistry, currentTime time.Time, logRecorder *utils.LogEventRecorder) (bool, error) {
 
@@ -1201,34 +1214,19 @@ func (a *StaticAutoscaler) removeOldUnregisteredNodes(ctx context.Context, allUn
 			continue
 		}
 
-		if a.ForceDeleteLongUnregisteredNodes {
-			err = nodeGroup.ForceDeleteNodes(ctx, nodesToDelete)
-			if err == cloudprovider.ErrNotImplemented {
-				err = nodeGroup.DeleteNodes(ctx, nodesToDelete)
-			}
-		} else {
-			err = nodeGroup.DeleteNodes(ctx, nodesToDelete)
+		if a.AsyncNodesCleanupEnabled {
+			a.removeUnregisteredNodesAsync(ctx, nodeGroup, nodesToDelete, csr, currentTime, logRecorder)
+			continue
 		}
+		err = deleteNodesFromNodeGroup(ctx, nodeGroup, nodesToDelete, a.ForceDeleteLongUnregisteredNodes)
 		csr.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
 		// Removing the nodes decreased the node group target size, which could make an active scale-up request look
 		// fulfilled before it times out, so the removal has to be registered as a failed scale-up.
 		csr.RegisterRemovedUnregisteredNodes(ctx, nodeGroup, len(nodesToDelete), currentTime)
+		reportUnregisteredNodesRemoval(ctx, nodeGroupId, nodesToDelete, err, logRecorder)
 		if err != nil {
-			metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonOldUnregistered, metrics.NodeDeletionFailed)
-			logger.Info("Failed to remove unregistered nodes from node group", "nodesToDeleteCount", len(nodesToDelete), "nodeGroupId", nodeGroupId, "err", err)
-			for _, node := range nodesToDelete {
-				logRecorder.Eventf(apiv1.EventTypeWarning, "DeleteUnregisteredFailed",
-					"Failed to remove node %s: %v", node.Name, err)
-			}
 			return removedAny, err
 		}
-		for _, node := range nodesToDelete {
-			logRecorder.Eventf(apiv1.EventTypeNormal, "DeleteUnregistered",
-				"Removed unregistered node %v", node.Name)
-		}
-		metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonOldUnregistered, metrics.NodeDeletionSucceeded)
-		//nolint:staticcheck // SA1019: the deprecated metric is reported until its scheduled removal.
-		metrics.RegisterOldUnregisteredNodesRemoved(len(nodesToDelete))
 		removedAny = true
 	}
 	return removedAny, nil
@@ -1271,6 +1269,8 @@ func toNodes(unregisteredNodes []clusterstate.UnregisteredNode) []*apiv1.Node {
 	return nodes
 }
 
+// deleteCreatedNodesWithErrors deletes nodes that failed to be created. If AsyncNodesCleanupEnabled
+// is set, the nodes are deleted in the background (see deleteNodesWithErrorsAsync).
 func (a *StaticAutoscaler) deleteCreatedNodesWithErrors(ctx context.Context) {
 	// We always schedule deleting of incoming errornous nodes
 	// TODO[lukaszos] Consider adding logic to not retry delete every loop iteration
@@ -1288,23 +1288,15 @@ func (a *StaticAutoscaler) deleteCreatedNodesWithErrors(ctx context.Context) {
 		if nodeGroup == nil {
 			err = fmt.Errorf("node group %s not found", nodeGroupId)
 		} else if nodesToDelete, err = overrideNodesToDeleteForZeroOrMax(ctx, a.NodeGroupDefaults, nodeGroup, nodesToDelete); err == nil && len(nodesToDelete) > 0 {
-			if a.ForceDeleteFailedNodes {
-				err = nodeGroup.ForceDeleteNodes(ctx, nodesToDelete)
-				if errors.Is(err, cloudprovider.ErrNotImplemented) {
-					err = nodeGroup.DeleteNodes(ctx, nodesToDelete)
-				}
-			} else {
-				err = nodeGroup.DeleteNodes(ctx, nodesToDelete)
+			if a.AsyncNodesCleanupEnabled {
+				a.deleteNodesWithErrorsAsync(ctx, nodeGroup, nodesToDelete)
+				continue
 			}
+			err = deleteNodesFromNodeGroup(ctx, nodeGroup, nodesToDelete, a.ForceDeleteFailedNodes)
 		}
 
-		if err != nil {
-			logger.Info("Error while trying to delete nodes", "nodeGroupId", nodeGroupId, "err", err)
-			metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonCreateErrors, metrics.NodeDeletionFailed)
-		} else if len(nodesToDelete) > 0 {
+		if a.finishNodesWithErrorsDeletion(ctx, nodeGroupId, nodeGroup, nodesToDelete, err) {
 			deletedAny = true
-			a.clusterStateRegistry.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
-			metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonCreateErrors, metrics.NodeDeletionSucceeded)
 		}
 	}
 
@@ -1312,6 +1304,120 @@ func (a *StaticAutoscaler) deleteCreatedNodesWithErrors(ctx context.Context) {
 		logger.Info("Some nodes that failed to create were removed, recalculating cluster state.")
 		a.clusterStateRegistry.Recalculate(ctx)
 	}
+}
+
+// startNodeGroupOperation runs op, a cloud provider operation that changes the size of the node
+// group, in the background, so that a slow cloud provider call doesn't block the main loop. It
+// does nothing and returns false if the node group already has an operation in progress. Until
+// the first cloud provider refresh after op finishes, the node group is not scaled up or down
+// and no other operation is started on it (see nodegroupoperations.Tracker).
+func startNodeGroupOperation(nodeGroupOperations *nodegroupoperations.Tracker, nodeGroupId string, op func()) bool {
+	finished, ok := nodeGroupOperations.Register(nodeGroupId)
+	if !ok {
+		return false
+	}
+	go func() {
+		defer finished()
+		op()
+	}()
+	return true
+}
+
+// removeUnregisteredNodesAsync removes the unregistered nodes from the node group in the
+// background, one batch per node group at a time (see startNodeGroupOperation): nodes that
+// become eligible for removal while a batch, or another background operation on the node group,
+// is in flight are removed in a later batch.
+func (a *StaticAutoscaler) removeUnregisteredNodesAsync(ctx context.Context, nodeGroup cloudprovider.NodeGroup, nodesToDelete []*apiv1.Node,
+	csr *clusterstate.ClusterStateRegistry, currentTime time.Time, logRecorder *utils.LogEventRecorder) {
+	logger := klog.FromContext(ctx)
+	started := startNodeGroupOperation(a.NodeGroupOperations, nodeGroup.Id(), func() {
+		err := deleteNodesFromNodeGroup(ctx, nodeGroup, nodesToDelete, a.ForceDeleteLongUnregisteredNodes)
+		csr.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+		reportUnregisteredNodesRemoval(ctx, nodeGroup.Id(), nodesToDelete, err, logRecorder)
+		if err == nil {
+			logger.Info("Removed unregistered nodes from node group", "nodesCount", len(nodesToDelete), "nodeGroupId", nodeGroup.Id())
+		}
+	})
+	if !started {
+		logger.V(5).Info("Not starting removal of unregistered nodes from node group, another background operation on the node group is still in progress", "nodeGroupId", nodeGroup.Id(), "nodesCount", len(nodesToDelete))
+		return
+	}
+	logger.Info("Removing a batch of unregistered nodes from node group in the background, the next batch will be started once it finishes", "nodesCount", len(nodesToDelete), "nodeGroupId", nodeGroup.Id())
+	// Removing the nodes decreases the node group target size, which could make an active scale-up
+	// request look fulfilled before it times out, so the removal has to be registered as a failed
+	// scale-up. It's registered right away, rather than once the removal completes, so that no
+	// iteration can observe the decreased target size before the removal is registered.
+	csr.RegisterRemovedUnregisteredNodes(ctx, nodeGroup, len(nodesToDelete), currentTime)
+}
+
+// reportUnregisteredNodesRemoval reports the outcome of removing unregistered nodes from a node
+// group, where err is the error the removal failed with, if any.
+func reportUnregisteredNodesRemoval(ctx context.Context, nodeGroupId string, nodesToDelete []*apiv1.Node, err error, logRecorder *utils.LogEventRecorder) {
+	logger := klog.FromContext(ctx)
+	if err != nil {
+		metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonOldUnregistered, metrics.NodeDeletionFailed)
+		logger.Info("Failed to remove unregistered nodes from node group", "nodesToDeleteCount", len(nodesToDelete), "nodeGroupId", nodeGroupId, "err", err)
+		for _, node := range nodesToDelete {
+			logRecorder.Eventf(apiv1.EventTypeWarning, "DeleteUnregisteredFailed",
+				"Failed to remove node %s: %v", node.Name, err)
+		}
+		return
+	}
+	for _, node := range nodesToDelete {
+		logRecorder.Eventf(apiv1.EventTypeNormal, "DeleteUnregistered",
+			"Removed unregistered node %v", node.Name)
+	}
+	metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonOldUnregistered, metrics.NodeDeletionSucceeded)
+	//nolint:staticcheck // SA1019: the deprecated metric is reported until its scheduled removal.
+	metrics.RegisterOldUnregisteredNodesRemoved(len(nodesToDelete))
+}
+
+// deleteNodesWithErrorsAsync deletes the nodes that failed to be created from the node group in
+// the background, one batch per node group at a time (see startNodeGroupOperation).
+func (a *StaticAutoscaler) deleteNodesWithErrorsAsync(ctx context.Context, nodeGroup cloudprovider.NodeGroup, nodesToDelete []*apiv1.Node) {
+	logger := klog.FromContext(ctx)
+	started := startNodeGroupOperation(a.NodeGroupOperations, nodeGroup.Id(), func() {
+		err := deleteNodesFromNodeGroup(ctx, nodeGroup, nodesToDelete, a.ForceDeleteFailedNodes)
+		if a.finishNodesWithErrorsDeletion(ctx, nodeGroup.Id(), nodeGroup, nodesToDelete, err) {
+			logger.Info("Deleted nodes with create errors from node group", "nodesCount", len(nodesToDelete), "nodeGroupId", nodeGroup.Id())
+		}
+	})
+	if !started {
+		logger.V(5).Info("Not starting deletion of nodes with create errors from node group, another background operation on the node group is still in progress", "nodeGroupId", nodeGroup.Id(), "nodesCount", len(nodesToDelete))
+		return
+	}
+	logger.V(1).Info("Deleting a batch of nodes with create errors from node group in the background, the next batch will be started once it finishes", "nodesCount", len(nodesToDelete), "nodeGroupId", nodeGroup.Id())
+}
+
+// finishNodesWithErrorsDeletion reports the outcome of deleting nodes with create errors from a
+// node group, where err is the error that prevented the deletion, if any; nodeGroup may be nil in
+// that case. If nodes were deleted, it invalidates the cached instances of the node group and
+// returns true.
+func (a *StaticAutoscaler) finishNodesWithErrorsDeletion(ctx context.Context, nodeGroupId string, nodeGroup cloudprovider.NodeGroup, nodesToDelete []*apiv1.Node, err error) bool {
+	logger := klog.FromContext(ctx)
+	if err != nil {
+		logger.Info("Error while trying to delete nodes", "nodeGroupId", nodeGroupId, "err", err)
+		metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonCreateErrors, metrics.NodeDeletionFailed)
+		return false
+	}
+	if len(nodesToDelete) == 0 {
+		return false
+	}
+	a.clusterStateRegistry.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+	metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonCreateErrors, metrics.NodeDeletionSucceeded)
+	return true
+}
+
+// deleteNodesFromNodeGroup deletes the nodes from the node group. If force is set, the node
+// group's constraints (like its min size) are ignored, for cloud providers that support it.
+func deleteNodesFromNodeGroup(ctx context.Context, nodeGroup cloudprovider.NodeGroup, nodes []*apiv1.Node, force bool) error {
+	if force {
+		err := nodeGroup.ForceDeleteNodes(ctx, nodes)
+		if !errors.Is(err, cloudprovider.ErrNotImplemented) {
+			return err
+		}
+	}
+	return nodeGroup.DeleteNodes(ctx, nodes)
 }
 
 // overrideNodesToDeleteForZeroOrMax returns a list of nodes to delete, taking into account that
