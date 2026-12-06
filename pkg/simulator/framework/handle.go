@@ -21,12 +21,16 @@ import (
 	"fmt"
 	"sync"
 
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
+	schedulerinterface "k8s.io/kube-scheduler/framework"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	schedulerconfiglatest "k8s.io/kubernetes/pkg/scheduler/apis/config/latest"
 	schedulerimpl "k8s.io/kubernetes/pkg/scheduler/framework"
 	schedulerplugins "k8s.io/kubernetes/pkg/scheduler/framework/plugins"
+	schedulerpluginsfeature "k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodevolumelimits"
+	schedulerpreemption "k8s.io/kubernetes/pkg/scheduler/framework/preemption"
 	schedulerframeworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	schedulermetrics "k8s.io/kubernetes/pkg/scheduler/metrics"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources"
@@ -62,6 +66,11 @@ func NewHandle(ctx context.Context, informerFactory informers.SharedInformerFact
 		schedulerframeworkruntime.WithInformerFactory(informerFactory),
 		schedulerframeworkruntime.WithSnapshotSharedLister(sharedLister),
 		schedulerframeworkruntime.WithSharedCSIManager(sharedCSIManager),
+		// Cluster Autoscaler never runs the preemption logic, but the scheduler plugins which implement it require
+		// the PreemptionManager to be set in order to be initialized. Use the same one as the scheduler does.
+		schedulerframeworkruntime.WithPreemptionManager(func(fh schedulerinterface.Handle) schedulerinterface.PreemptionManager {
+			return schedulerpreemption.NewPreemptionManager(fh, schedulerpluginsfeature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate))
+		}),
 	}
 
 	if draEnabled {

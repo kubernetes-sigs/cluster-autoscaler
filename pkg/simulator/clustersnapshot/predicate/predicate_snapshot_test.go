@@ -31,12 +31,16 @@ import (
 	apiv1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apiserver/pkg/util/feature"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuretesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/dranodeallocatableresources"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/kubernetes/pkg/features"
 	schedulerimpl "k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/store"
 	csisnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/csi/snapshot"
@@ -114,7 +118,14 @@ func compareStates(t *testing.T, a, b snapshotState) {
 	if err != nil {
 		t.Errorf("ResourceSlices().List(): unexpected error: %v", err)
 	}
-	if diff := cmp.Diff(aSlices, bSlices, cmpopts.EquateEmpty(), IgnoreObjectOrder[*resourceapi.ResourceSlice]()); diff != "" {
+	sliceDiffOpts := []cmp.Option{
+		cmpopts.EquateEmpty(),
+		IgnoreObjectOrder[*draapi.ResourceSlice](),
+		// The ResourceSlices returned by the lister contain unexported fields, which cmp can't handle by default.
+		cmpopts.EquateComparable(draapi.UniqueString{}),
+		cmpopts.IgnoreUnexported(draapi.ResourceSlice{}),
+	}
+	if diff := cmp.Diff(aSlices, bSlices, sliceDiffOpts...); diff != "" {
 		t.Errorf("ResourceSlices().List(): unexpected diff (-want +got): %s", diff)
 	}
 
@@ -178,6 +189,9 @@ type modificationTestCase struct {
 	wantErr       error
 	state         snapshotState
 	modifiedState snapshotState
+
+	// Has to be set before the snapshot is created, the scheduler plugins read it then.
+	draNodeAllocatableResources bool
 }
 
 func (tc modificationTestCase) runAndValidateOp(t *testing.T, snapshot clustersnapshot.ClusterSnapshot) {
@@ -337,6 +351,26 @@ func validTestCases(t *testing.T, snapshotName string) []modificationTestCase {
 
 	deviceClasses := map[string]*resourceapi.DeviceClass{
 		"defaultClass": {ObjectMeta: metav1.ObjectMeta{Name: "defaultClass", UID: "defaultClassUid"}},
+	}
+
+	// The driver.foo.com devices take 1 CPU each, which only Nodes declaring the feature support.
+	nodeWithDeclaredFeatures := BuildTestNode(node.Name, 4000, 100)
+	nodeWithDeclaredFeatures.Status.DeclaredFeatures = []string{dranodeallocatableresources.DRANodeAllocatableResourcesFeature}
+	nodeAllocatableSlices := []*resourceapi.ResourceSlice{resourceSlices[0].DeepCopy(), resourceSlices[1]}
+	for i := range nodeAllocatableSlices[0].Spec.Devices {
+		nodeAllocatableSlices[0].Spec.Devices[i].NodeAllocatableResources = map[apiv1.ResourceName]resourceapi.NodeAllocatableResource{
+			apiv1.ResourceCPU: {Mapping: &resourceapi.NodeAllocatableMapping{DeviceMultiplier: ptr.To(resource.MustParse("1"))}},
+		}
+	}
+	// podOwnedClaim gets the 3 driver.foo.com devices, so the pod takes 3 CPUs more on the Node.
+	podWithClaimsOnNode := withNodeName(podWithClaims, node.Name)
+	podWithClaimsOnNode.Status.ExtraNodeAllocatableResources = []apiv1.ExtraNodeAllocatableResource{
+		{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("3")}, Limits: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("3")}},
+	}
+	// The status is left over from an attempt to schedule the pod on another Node.
+	podWithStaleStatus := pod.DeepCopy()
+	podWithStaleStatus.Status.ExtraNodeAllocatableResources = []apiv1.ExtraNodeAllocatableResource{
+		{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("1")}},
 	}
 
 	testCases := []modificationTestCase{
@@ -1315,6 +1349,102 @@ func validTestCases(t *testing.T, snapshotName string) []modificationTestCase {
 				csiSnapshot: createCSISnapshot(csiNode, otherCSINode),
 			},
 		},
+		{
+			name:                        "schedule pod with node allocatable DRA devices",
+			draNodeAllocatableResources: true,
+			state: snapshotState{
+				nodes:       []*apiv1.Node{nodeWithDeclaredFeatures},
+				csiSnapshot: createCSISnapshot(csiNode),
+				draSnapshot: drasnapshot.NewSnapshot(
+					map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
+						drasnapshot.GetClaimId(podOwnedClaim): podOwnedClaim.DeepCopy(),
+						drasnapshot.GetClaimId(sharedClaim):   sharedClaim.DeepCopy(),
+					},
+					map[string][]*resourceapi.ResourceSlice{node.Name: nodeAllocatableSlices}, nil, deviceClasses),
+			},
+			op: func(snapshot clustersnapshot.ClusterSnapshot) error {
+				err := snapshot.SchedulePod(podWithClaims, node.Name)
+				if podWithClaims.Spec.NodeName != "" || podWithClaims.Status.ExtraNodeAllocatableResources != nil {
+					t.Errorf("SchedulePod() modified the provided pod")
+				}
+				return err
+			},
+			// The pod should be tracked with the Node and the CPU of the devices set.
+			modifiedState: snapshotState{
+				nodes:       []*apiv1.Node{nodeWithDeclaredFeatures},
+				csiSnapshot: createCSISnapshot(csiNode),
+				podsByNode:  map[string][]*apiv1.Pod{node.Name: {podWithClaimsOnNode}},
+				draSnapshot: drasnapshot.NewSnapshot(
+					map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
+						drasnapshot.GetClaimId(podOwnedClaim): drautils.TestClaimWithPodReservations(drautils.TestClaimWithAllocation(podOwnedClaim, podOwnedClaimAlloc), podWithClaims),
+						drasnapshot.GetClaimId(sharedClaim):   drautils.TestClaimWithPodReservations(drautils.TestClaimWithAllocation(sharedClaim, sharedClaimAlloc), podWithClaims),
+					},
+					map[string][]*resourceapi.ResourceSlice{node.Name: nodeAllocatableSlices}, nil, deviceClasses),
+			},
+		},
+		{
+			name:                        "schedule pod with node allocatable DRA devices on any Node matching",
+			draNodeAllocatableResources: true,
+			state: snapshotState{
+				nodes:       []*apiv1.Node{nodeWithDeclaredFeatures},
+				csiSnapshot: createCSISnapshot(csiNode),
+				draSnapshot: drasnapshot.NewSnapshot(
+					map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
+						drasnapshot.GetClaimId(podOwnedClaim): podOwnedClaim.DeepCopy(),
+						drasnapshot.GetClaimId(sharedClaim):   sharedClaim.DeepCopy(),
+					},
+					map[string][]*resourceapi.ResourceSlice{node.Name: nodeAllocatableSlices}, nil, deviceClasses),
+			},
+			op: func(snapshot clustersnapshot.ClusterSnapshot) error {
+				_, err := snapshot.SchedulePodOnAnyNodeMatching(podWithClaims, clustersnapshot.SchedulingOptions{IsNodeAcceptable: func(_ *framework.NodeInfo) bool { return true }})
+				return err
+			},
+			// The pod should be tracked with the Node and the CPU of the devices set.
+			modifiedState: snapshotState{
+				nodes:       []*apiv1.Node{nodeWithDeclaredFeatures},
+				csiSnapshot: createCSISnapshot(csiNode),
+				podsByNode:  map[string][]*apiv1.Pod{node.Name: {podWithClaimsOnNode}},
+				draSnapshot: drasnapshot.NewSnapshot(
+					map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
+						drasnapshot.GetClaimId(podOwnedClaim): drautils.TestClaimWithPodReservations(drautils.TestClaimWithAllocation(podOwnedClaim, podOwnedClaimAlloc), podWithClaims),
+						drasnapshot.GetClaimId(sharedClaim):   drautils.TestClaimWithPodReservations(drautils.TestClaimWithAllocation(sharedClaim, sharedClaimAlloc), podWithClaims),
+					},
+					map[string][]*resourceapi.ResourceSlice{node.Name: nodeAllocatableSlices}, nil, deviceClasses),
+			},
+		},
+		{
+			name:                        "schedule pod with stale status.extraNodeAllocatableResources",
+			draNodeAllocatableResources: true,
+			state: snapshotState{
+				nodes:       []*apiv1.Node{node},
+				csiSnapshot: createCSISnapshot(csiNode),
+			},
+			op: func(snapshot clustersnapshot.ClusterSnapshot) error {
+				return snapshot.SchedulePod(podWithStaleStatus, node.Name)
+			},
+			// The stale status should be dropped.
+			modifiedState: snapshotState{
+				nodes:       []*apiv1.Node{node},
+				podsByNode:  map[string][]*apiv1.Pod{node.Name: {withNodeName(pod, node.Name)}},
+				csiSnapshot: createCSISnapshot(csiNode),
+			},
+		},
+		{
+			name: "schedule pod with stale status.extraNodeAllocatableResources, DRANodeAllocatableResources disabled",
+			state: snapshotState{
+				nodes:       []*apiv1.Node{node},
+				csiSnapshot: createCSISnapshot(csiNode),
+			},
+			op: func(snapshot clustersnapshot.ClusterSnapshot) error {
+				return snapshot.SchedulePod(podWithStaleStatus, node.Name)
+			},
+			// The pod should be tracked as is.
+			modifiedState: snapshotState{
+				nodes:       []*apiv1.Node{node},
+				podsByNode:  map[string][]*apiv1.Pod{node.Name: {podWithStaleStatus}},
+				csiSnapshot: createCSISnapshot(csiNode),
+			},
+		},
 	}
 
 	for i := range testCases {
@@ -1345,11 +1475,11 @@ func TestForking(t *testing.T) {
 	//if err := fs.Set("v", "10"); err != nil {
 	//	t.Fatalf("Error while setting higher klog verbosity: %v", err)
 	//}
-	featuretesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
 
 	node := BuildTestNode("specialNode-2", 10, 100)
 	for snapshotName, snapshotFactory := range snapshots {
 		for _, tc := range validTestCases(t, snapshotName) {
+			featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, tc.draNodeAllocatableResources)
 			t.Run(fmt.Sprintf("%s: %s base", snapshotName, tc.name), func(t *testing.T) {
 				snapshot := startSnapshot(t, snapshotFactory, tc.state)
 				tc.runAndValidateOp(t, snapshot)
@@ -2008,11 +2138,11 @@ func TestWithForkedSnapshot(t *testing.T) {
 	//if err := fs.Set("v", "10"); err != nil {
 	//	t.Fatalf("Error while setting higher klog verbosity: %v", err)
 	//}
-	featuretesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
 
 	err := fmt.Errorf("some error")
 	for snapshotName, snapshotFactory := range snapshots {
 		for _, tc := range validTestCases(t, snapshotName) {
+			featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, tc.draNodeAllocatableResources)
 			snapshot := startSnapshot(t, snapshotFactory, tc.state)
 			successFunc := func() (bool, error) {
 				tc.runAndValidateOp(t, snapshot)

@@ -86,12 +86,13 @@ func ClearPodNodeNames(pods []*apiv1.Pod) []*apiv1.Pod {
 
 // PodRequests calculates Pod requests using a common resource helper shared with the scheduler
 func PodRequests(pod *apiv1.Pod) apiv1.ResourceList {
-	inPlacePodVerticalScalingEnabled := utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling)
 	podLevelResourcesEnabled := utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources)
+	extraNodeAllocatableResourcesEnabled := utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources) && pod.Spec.NodeName != ""
 
 	return resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{
-		UseStatusResources:    inPlacePodVerticalScalingEnabled,
-		SkipPodLevelResources: !podLevelResourcesEnabled,
+		UseStatusResources:               true,
+		SkipPodLevelResources:            !podLevelResourcesEnabled,
+		UseExtraNodeAllocatableResources: extraNodeAllocatableResourcesEnabled,
 	})
 }
 

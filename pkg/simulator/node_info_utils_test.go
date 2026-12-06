@@ -31,6 +31,7 @@ import (
 	apiv1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/kubernetes/pkg/controller/daemon"
@@ -182,6 +183,10 @@ func TestSanitizedTemplateNodeInfoFromNodeInfo(t *testing.T) {
 		apiv1.LabelTopologyRegion:     "some-region",
 	}
 	exampleNode.Status.DeclaredFeatures = []string{"RestartAllContainersOnContainerExits"}
+	dsPodWithExtraNodeAllocatableResources := buildDSPod(ds1, "n")
+	dsPodWithExtraNodeAllocatableResources.Status.ExtraNodeAllocatableResources = []apiv1.ExtraNodeAllocatableResource{
+		{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("1")}},
+	}
 
 	testCases := []struct {
 		name       string
@@ -352,6 +357,11 @@ func TestSanitizedTemplateNodeInfoFromNodeInfo(t *testing.T) {
 				buildDSPod(ds4, "n"),
 			},
 			wantCSINode: true,
+		},
+		{
+			name:     "node with a DS pod with extraNodeAllocatableResources",
+			pods:     []*apiv1.Pod{dsPodWithExtraNodeAllocatableResources},
+			wantPods: []*apiv1.Pod{dsPodWithExtraNodeAllocatableResources},
 		},
 	}
 

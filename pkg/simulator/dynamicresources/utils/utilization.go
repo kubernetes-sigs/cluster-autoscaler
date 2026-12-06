@@ -23,12 +23,15 @@ import (
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 )
 
 // CalculateDynamicResourceUtilization calculates a map of ResourceSlice pool utilization grouped by the driver and pool. Returns
 // an error if the NodeInfo doesn't have all ResourceSlices from a pool.
+// Devices which map to node allocatable resources (e.g. CPU) are not counted, and pools with only such Devices are skipped.
 func CalculateDynamicResourceUtilization(nodeInfo *framework.NodeInfo) (map[string]map[string]float64, error) {
 	result := map[string]map[string]float64{}
 	claims := nodeInfo.ResourceClaims()
@@ -36,6 +39,7 @@ func CalculateDynamicResourceUtilization(nodeInfo *framework.NodeInfo) (map[stri
 	if err != nil {
 		return nil, err
 	}
+	nodeAllocatableResourcesEnabled := utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources)
 	for driverName, slicesByPool := range groupSlices(nodeInfo.LocalResourceSlices) {
 		result[driverName] = map[string]float64{}
 		for poolName, poolSlices := range slicesByPool {
@@ -44,6 +48,13 @@ func CalculateDynamicResourceUtilization(nodeInfo *framework.NodeInfo) (map[stri
 				return nil, fmt.Errorf("pool %q error: %v", poolName, err)
 			}
 			poolDevices := getAllDevices(currentSlices)
+			if nodeAllocatableResourcesEnabled {
+				// The CPU and memory utilization of the Node covers these Devices.
+				poolDevices = slices.DeleteFunc(poolDevices, mapsNodeAllocatableResources)
+				if len(poolDevices) == 0 {
+					continue
+				}
+			}
 			allocatedDeviceNames := allocatedDevices[driverName][poolName]
 			unallocated, allocated := splitDevicesByAllocation(poolDevices, allocatedDeviceNames)
 			result[driverName][poolName] = calculatePoolUtil(unallocated, allocated, currentSlices)
@@ -52,7 +63,18 @@ func CalculateDynamicResourceUtilization(nodeInfo *framework.NodeInfo) (map[stri
 	return result, nil
 }
 
-// HighestDynamicResourceUtilization returns the ResourceSlice driver and pool with the highest utilization.
+// mapsNodeAllocatableResources returns whether the Device maps to a node allocatable resource, as opposed to only adding overhead to it.
+func mapsNodeAllocatableResources(device resourceapi.Device) bool {
+	for _, nodeAllocatableResource := range device.NodeAllocatableResources {
+		if nodeAllocatableResource.Mapping != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// HighestDynamicResourceUtilization returns the ResourceSlice driver and pool with the highest utilization. The name is empty
+// if no pool is counted.
 func HighestDynamicResourceUtilization(nodeInfo *framework.NodeInfo) (v1.ResourceName, float64, error) {
 	utils, err := CalculateDynamicResourceUtilization(nodeInfo)
 	if err != nil {
@@ -162,8 +184,12 @@ func calculateConsumedCounters(devices []resourceapi.Device) map[string]map[stri
 }
 
 // addCounterSetToMapping updates existingMapping with the provided counters under the specified counterSetName.
-func addCounterSetToMapping(counterSetName string, counters map[string]resourceapi.Counter, existingMapping map[string]map[string]resource.Quantity) map[string]map[string]resource.Quantity {
+func addCounterSetToMapping(counterSetName string, counters map[string]resourceapi.CounterRequirement, existingMapping map[string]map[string]resource.Quantity) map[string]map[string]resource.Quantity {
 	for counterName, counter := range counters {
+		if counter.Value == nil {
+			// The consumed amount isn't static (the counter uses ValueFrom), so there's nothing to add here.
+			continue
+		}
 		if _, ok := existingMapping[counterSetName]; !ok {
 			existingMapping[counterSetName] = map[string]resource.Quantity{}
 		}
@@ -171,7 +197,7 @@ func addCounterSetToMapping(counterSetName string, counters map[string]resourcea
 			existingMapping[counterSetName][counterName] = resource.Quantity{}
 		}
 		v := existingMapping[counterSetName][counterName]
-		v.Add(counter.Value)
+		v.Add(*counter.Value)
 		existingMapping[counterSetName][counterName] = v
 	}
 	return existingMapping

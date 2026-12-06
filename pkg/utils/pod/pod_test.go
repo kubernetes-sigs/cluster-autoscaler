@@ -21,7 +21,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuretesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/types"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
@@ -287,6 +291,52 @@ func TestClearPodNodeNames(t *testing.T) {
 				cleanedPod.Spec.NodeName = tc.pods[i].Spec.NodeName
 				assert.Equal(t, tc.pods[i], cleanedPod)
 			}
+		})
+	}
+}
+
+func TestPodRequests(t *testing.T) {
+	// The pod requests 500m CPU, and its DRA devices take 2 CPUs more.
+	newPod := func(nodeName string) *apiv1.Pod {
+		pod := BuildTestPod("pod", 500, 1000, WithNodeName(nodeName))
+		pod.Status.ExtraNodeAllocatableResources = []apiv1.ExtraNodeAllocatableResource{
+			{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("2")}},
+		}
+		return pod
+	}
+
+	tests := []struct {
+		name                        string
+		draNodeAllocatableResources bool
+		pod                         *apiv1.Pod
+		wantMilliCPU                int64
+	}{
+		{
+			name:                        "scheduled pod with extraNodeAllocatableResources",
+			draNodeAllocatableResources: true,
+			pod:                         newPod("node"),
+			wantMilliCPU:                2500,
+		},
+		{
+			name:                        "pending pod with extraNodeAllocatableResources",
+			draNodeAllocatableResources: true,
+			pod:                         newPod(""),
+			wantMilliCPU:                500,
+		},
+		{
+			name:         "scheduled pod with extraNodeAllocatableResources, DRANodeAllocatableResources disabled",
+			pod:          newPod("node"),
+			wantMilliCPU: 500,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, tc.draNodeAllocatableResources)
+
+			requests := PodRequests(tc.pod)
+
+			assert.Equal(t, tc.wantMilliCPU, requests.Cpu().MilliValue())
 		})
 	}
 }
