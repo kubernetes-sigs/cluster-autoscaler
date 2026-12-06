@@ -95,6 +95,10 @@ When analyzing whether to consolidate/scale-down a given Node that has Node-loca
 Node utilization very similarly to how it calculates GPU utilization:
 * If a Node has Node-local DRA Devices exposed, only the utilization of these DRA Devices matters for the final utilization value - CPU and
   memory utilization is ignored.
+  * Devices which directly model node allocatable resources of the Node (e.g. CPU cores, see [DRA Node Allocatable Resources](#dra-node-allocatable-resources))
+    are an exception if the `DRANodeAllocatableResources` feature gate is enabled. They are not taken into account when calculating the DRA utilization.
+    If a Node has other Devices exposed, only the utilization of those Devices matters. Otherwise, the utilization of the Node is calculated based on CPU and
+    memory - the same as for a Node without any Devices.
 * The utilization is calculated separately for each ResourcePool among the Node-local Devices, then the final utilization is the maximum among the
   ResourcePool utilizations. In a typical case, there's only a single ResourcePool.
 * The utilization of a given ResourcePool of Node-local Devices is calculated differently depending on if the ResourcePool utilizes Partitionable Devices:
@@ -102,6 +106,34 @@ Node utilization very similarly to how it calculates GPU utilization:
     number of Devices in the pool.
   * If a ResourcePool utilizes Partitionable Devices, the utilization is calculated as the average of utilizations of every SharedCounter in the pool. The utilization of
     a given SharedCounter is calculated as the maximum of utilizations among its Counters.
+
+### DRA Node Allocatable Resources
+
+With [KEP-5517](https://github.com/kubernetes/enhancements/blob/master/keps/sig-scheduling/5517-dra-node-allocatable-resources/README.md),
+a Device can declare that allocating it consumes node allocatable resources of its Node (e.g. CPU, memory, hugepages). There are two kinds of such Devices:
+* Devices which directly model a node allocatable resource - for example CPU cores exposed by a CPU DRA driver.
+* Devices for which using them incurs an overhead on a node allocatable resource - for example an accelerator which needs some host memory to be used.
+
+The consumed resources are not a part of the Pod spec. kube-scheduler computes them for a particular Node when scheduling a Pod, counts them on top of
+the Pod's resource requests, and records them in `status.extraNodeAllocatableResources` of the Pod when binding it.
+
+Cluster Autoscaler handles such Devices if the `DRANodeAllocatableResources` feature gate is enabled (`--feature-gates=DRANodeAllocatableResources=true`).
+The feature gate should be set to the same value as in kube-scheduler, otherwise the two components will disagree on which Pods fit on which Nodes.
+Cluster Autoscaler 1.38 doesn't enable it by default, also if the control plane has it enabled through `--min-compatibility-version=1.38`.
+With the feature gate enabled:
+
+* In scheduling simulations, the resources which a Pod consumes through Devices are computed for the simulated Node using the exact same logic as kube-scheduler,
+  and they are subtracted from what is left on the Node for other Pods. This applies both when determining how many Nodes are needed for pending Pods, and
+  when checking if the Pods from a Node considered for consolidation fit on other Nodes.
+* The resources recorded in the status of the Pods scheduled on a Node are included in the CPU and memory utilization of the Node.
+* Devices which directly model node allocatable resources are not included in the DRA utilization of the Node, as described in the
+  [Node consolidation section](#node-consolidation). Devices which only incur an overhead are still included.
+
+Pods using such Devices can only be scheduled on Nodes which declare the `DRAExtraNodeAllocatableResources` feature in `status.declaredFeatures`. The feature is
+declared by kubelet if it has the feature gate enabled. This also has to be the case for the Nodes predicted when scaling a NodeGroup up from 0 Nodes, which
+depends on the cloud provider integration - see the [CloudProvider integration section](#cloudprovider-integration).
+
+Consult the [Limitations/Caveats section](#limitationscaveats) for the limitations specific to this feature.
 
 ### Observability
 
@@ -126,6 +158,9 @@ later releases.
   supported since [Cluster Autoscaler 1.35.0](https://github.com/kubernetes/autoscaler/releases/tag/cluster-autoscaler-1.35.0)
 * [KEP-4815: DRA: Add support for partitionable devices](https://github.com/kubernetes/enhancements/blob/master/keps/sig-scheduling/4815-dra-partitionable-devices/README.md):
   supported since [Cluster Autoscaler 1.36.0](https://github.com/kubernetes/autoscaler/releases/tag/cluster-autoscaler-1.36.0)
+* [KEP-5517: DRA: Node Allocatable Resources](https://github.com/kubernetes/enhancements/blob/master/keps/sig-scheduling/5517-dra-node-allocatable-resources/README.md):
+  supported since Cluster Autoscaler 1.38.0, if the `DRANodeAllocatableResources` feature gate is enabled. See the
+  [DRA Node Allocatable Resources section](#dra-node-allocatable-resources) for details.
 
 TODO(#10009): Document support for the rest of DRA KEPs.
 
@@ -179,6 +214,15 @@ The following parts of Cluster Autoscaler logic interact with DRA:
     in ClusterSnapshot instead of the real API.
   * Any time a Pod referencing ResourceClaims is scheduled on a Node in Cluster Autoscaler ClusterSnapshot simulations, CA has to
     call the Reserve phase in addition to PreFilter and Filter, so that the claim allocations are persisted in ClusterSnapshot.
+* Devices can consume node allocatable resources of a Node (see [DRA Node Allocatable Resources](#dra-node-allocatable-resources)), which is handled as follows:
+  * The DRA scheduler plugin computes the resources consumed by a Pod on a given Node during the Filter phase, and caches them in CycleState. kube-scheduler
+    then sets them in `status.extraNodeAllocatableResources` of the Pod it assumes on the Node, and persists them in the PreBind phase. The scheduler framework
+    only adds them to the requests of Pods which have `spec.nodeName` set.
+  * Cluster Autoscaler doesn't run the PreBind phase. When a Pod which consumes such resources is scheduled on a Node in ClusterSnapshot simulations, CA takes
+    the resources from CycleState and tracks a copy of the Pod with `spec.nodeName` and `status.extraNodeAllocatableResources` set in the snapshot. The original
+    Pod object is never modified, so there is nothing to clean up when the Pod is unscheduled or the snapshot is reverted.
+  * Sanitized Pods on template NodeInfos keep their `status.extraNodeAllocatableResources`, since a new Node is assumed to be identical to the one they were
+    copied from.
 * Scale-from-0 logic used for predicting how a new Node should look like in a NodeGroup with 0 Nodes now also needs to predict ResourceSlices
   containing Node-local Devices for that Node. This is fully deferred to cloud-provider-specific logic via `NodeGroup.TemplateNodeInfo()`.
 * Readiness-hacking logic in CustomResourcesProcessor hacks DRA Nodes to be not-Ready until all the expected ResourceSlices are published. This is similar to the
@@ -197,6 +241,8 @@ The following parts of Cluster Autoscaler logic interact with DRA:
   * For each ResourcePool with partitioned Devices, the utilization is calculated [as explained in this section](#node-consolidation).
   * This logic mirrors the existing logic for GPU utilization, and should work well for Devices similar to GPUs. The logic won't work well for other kinds of devices,
     see the [Limitations/Caveats](#limitationscaveats) section for details.
+  * Devices which directly model node allocatable resources (i.e. have a `mapping` set in `nodeAllocatableResources`) are skipped when calculating the DRA utilization.
+    If no ResourcePool has any other Devices, the Node has no DRA utilization and the regular CPU/memory utilization is used instead.
 
 ### CloudProvider integration
 
@@ -218,5 +264,11 @@ through the `NodeGroup.TemplateNodeInfo()` method:
 * If a DaemonSet Pod targeting an autoscaled NodeGroup references ResourceClaims, the ResourceClaims should be included in the result of `NodeGroup.TemplateNodeInfo()` -
   in `PodInfo.NeededResourceClaims`. The claims should be returned already allocated. There are limitations on the kinds of ResourceClaims that a DS Pod can reference,
   see the [Limitations/Caveats](#limitationscaveats) section for details.
+* If the Devices consume node allocatable resources of the Node (see [DRA Node Allocatable Resources](#dra-node-allocatable-resources)):
+  * The Devices in the returned ResourceSlices should have `nodeAllocatableResources` set, the same as the DRA driver would set it.
+  * The returned Node should have the `DRAExtraNodeAllocatableResources` feature in `status.declaredFeatures`, the same as kubelet would declare it. Without it,
+    scheduler filters will reject the Node for all Pods using such Devices, and the NodeGroup will not be scaled up from 0 Nodes for them.
+  * DaemonSet Pods which are returned with ResourceClaims allocated to such Devices should also have `status.extraNodeAllocatableResources` set to
+    the resources they consume through the Devices.
 * There is a new `dra_node_template_resources_mismatch` metric that will report differences in the DRA objects returned for scale-from-0 from `NodeGroup.TemplateNodeInfo()`,
   and the real DRA objects created in the cluster.
