@@ -28,6 +28,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuretesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
@@ -38,6 +41,17 @@ func TestDynamicResourceUtilization(t *testing.T) {
 	barDriver := "driver.bar.com"
 	node := test.BuildTestNode("node", 1000, 1000)
 	noDraPod := test.BuildTestPod("noDraPod", 500, 500, test.WithNodeName("node"))
+	// The devices of pool1 are CPUs of the Node in cpuSlices, and only need some memory of the Node in memoryOverheadSlices.
+	cpuSlices := testResourceSlices(fooDriver, "pool1", "node", 0, 10, 1)
+	memoryOverheadSlices := testResourceSlices(fooDriver, "pool1", "node", 0, 10, 1)
+	for i := range cpuSlices {
+		cpuSlices[i].Spec.Devices[0].NodeAllocatableResources = map[apiv1.ResourceName]resourceapi.NodeAllocatableResource{
+			apiv1.ResourceCPU: {Mapping: &resourceapi.NodeAllocatableMapping{DeviceMultiplier: ptr.To(resource.MustParse("1"))}},
+		}
+		memoryOverheadSlices[i].Spec.Devices[0].NodeAllocatableResources = map[apiv1.ResourceName]resourceapi.NodeAllocatableResource{
+			apiv1.ResourceMemory: {Overhead: &resourceapi.NodeAllocatableOverhead{PerPod: ptr.To(resource.MustParse("100"))}},
+		}
+	}
 
 	for _, tc := range []struct {
 		testName                   string
@@ -46,6 +60,8 @@ func TestDynamicResourceUtilization(t *testing.T) {
 		wantHighestUtilizationName apiv1.ResourceName
 		wantHighestUtilization     float64
 		wantErr                    error
+
+		draNodeAllocatableResources bool
 	}{
 		{
 			testName:                   "no DRA resources",
@@ -283,8 +299,36 @@ func TestDynamicResourceUtilization(t *testing.T) {
 			wantHighestUtilization:     0.4,
 			wantHighestUtilizationName: apiv1.ResourceName(fmt.Sprintf("%s/%s", fooDriver, "pool1")),
 		},
+		{
+			testName:                    "pool with only node allocatable devices is skipped",
+			draNodeAllocatableResources: true,
+			nodeInfo: framework.NewNodeInfo(node,
+				cpuSlices,
+				testPodsWithClaims(fooDriver, "pool1", "node", 6, 1, false, 0)...,
+			),
+			wantUtilization: map[string]map[string]float64{
+				fooDriver: {},
+			},
+		},
+		{
+			testName:                    "devices with only a node allocatable overhead are counted",
+			draNodeAllocatableResources: true,
+			nodeInfo: framework.NewNodeInfo(node,
+				memoryOverheadSlices,
+				testPodsWithClaims(fooDriver, "pool1", "node", 6, 1, false, 0)...,
+			),
+			wantUtilization: map[string]map[string]float64{
+				fooDriver: {
+					"pool1": 0.6,
+				},
+			},
+			wantHighestUtilization:     0.6,
+			wantHighestUtilizationName: apiv1.ResourceName(fmt.Sprintf("%s/%s", fooDriver, "pool1")),
+		},
 	} {
 		t.Run(tc.testName, func(t *testing.T) {
+			featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, tc.draNodeAllocatableResources)
+
 			utilization, err := CalculateDynamicResourceUtilization(tc.nodeInfo)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("CalculateDynamicResourceUtilization(): unexpected error (-want +got): %s", diff)

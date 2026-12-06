@@ -88,7 +88,10 @@ func Calculate(ctx context.Context, nodeInfo *framework.NodeInfo, skipDaemonSetP
 		if err != nil {
 			return Info{}, err
 		}
-		return Info{DynamicResourceUtil: highestUtil, Utilization: highestUtil, ResourceName: resourceName}, nil
+		// If all the Devices map to node allocatable resources (e.g. CPU), use CPU and memory utilization instead.
+		if resourceName != "" {
+			return Info{DynamicResourceUtil: highestUtil, Utilization: highestUtil, ResourceName: resourceName}, nil
+		}
 	}
 
 	cpu, err := CalculateUtilizationOfResource(nodeInfo, apiv1.ResourceCPU, skipDaemonSetPods, skipMirrorPods, currentTime)

@@ -28,6 +28,9 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuretesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/types"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
@@ -423,6 +426,42 @@ func TestCalculateWithDynamicResources(t *testing.T) {
 		framework.NewPodInfo(pod1, []*resourceapi.ResourceClaim{pod1Claim1, pod1Claim2}),
 		framework.NewPodInfo(pod2, []*resourceapi.ResourceClaim{pod2Claim}))
 
+	// 4 devices, each of them is 250m CPU of the Node.
+	cpuPerDevice := resource.MustParse("250m")
+	cpuDevice := func(name string) resourceapi.Device {
+		return resourceapi.Device{Name: name, NodeAllocatableResources: map[apiv1.ResourceName]resourceapi.NodeAllocatableResource{
+			apiv1.ResourceCPU: {Mapping: &resourceapi.NodeAllocatableMapping{DeviceMultiplier: &cpuPerDevice}},
+		}}
+	}
+	cpuResourceSlice := &resourceapi.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-cpus", UID: "node-cpus"},
+		Spec: resourceapi.ResourceSliceSpec{
+			Driver:  "driver.cpu.com",
+			Pool:    resourceapi.ResourcePool{Name: "node-cpus", ResourceSliceCount: 1},
+			Devices: []resourceapi.Device{cpuDevice("dev1"), cpuDevice("dev2"), cpuDevice("dev3"), cpuDevice("dev4")},
+		},
+	}
+	// cpuPod requests 250m CPU, and has 2 of the CPU devices allocated.
+	cpuPod := BuildTestPod("cpuPod", 250, 0, WithNodeName("node"))
+	cpuPod.Status.ExtraNodeAllocatableResources = []apiv1.ExtraNodeAllocatableResource{{
+		Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("500m")},
+	}}
+	cpuClaim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-claim", UID: "cpu-claim"},
+		Status: resourceapi.ResourceClaimStatus{
+			Allocation: &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{
+						{Request: "req1", Driver: "driver.cpu.com", Pool: "node-cpus", Device: "dev1"},
+						{Request: "req1", Driver: "driver.cpu.com", Pool: "node-cpus", Device: "dev2"},
+					},
+				},
+			},
+		},
+	}
+	nodeInfoCpuDevices := framework.NewNodeInfo(node, []*resourceapi.ResourceSlice{cpuResourceSlice},
+		framework.NewPodInfo(cpuPod, []*resourceapi.ResourceClaim{cpuClaim}))
+
 	for _, tc := range []struct {
 		testName     string
 		draEnabled   bool
@@ -430,6 +469,8 @@ func TestCalculateWithDynamicResources(t *testing.T) {
 		gpuConfig    *cloudprovider.GpuConfig
 		wantUtilInfo Info
 		wantErr      error
+
+		draNodeAllocatableResources bool
 	}{
 		{
 			testName:     "no DRA resources, DRA disabled -> normal resource util returned",
@@ -494,8 +535,23 @@ func TestCalculateWithDynamicResources(t *testing.T) {
 			wantUtilInfo: Info{},
 			wantErr:      cmpopts.AnyError,
 		},
+		{
+			testName:                    "CPU devices and claims present, DRA enabled, DRANodeAllocatableResources enabled -> normal resource util returned",
+			nodeInfo:                    nodeInfoCpuDevices,
+			draEnabled:                  true,
+			draNodeAllocatableResources: true,
+			wantUtilInfo:                Info{CpuUtil: 0.75, Utilization: 0.75, ResourceName: apiv1.ResourceCPU},
+		},
+		{
+			testName:     "CPU devices and claims present, DRA enabled, DRANodeAllocatableResources disabled -> DRA util returned",
+			nodeInfo:     nodeInfoCpuDevices,
+			draEnabled:   true,
+			wantUtilInfo: Info{DynamicResourceUtil: 0.5, Utilization: 0.5, ResourceName: apiv1.ResourceName("driver.cpu.com/node-cpus")},
+		},
 	} {
 		t.Run(tc.testName, func(t *testing.T) {
+			featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, tc.draNodeAllocatableResources)
+
 			utilInfo, err := Calculate(context.Background(), tc.nodeInfo, false, false, tc.draEnabled, tc.gpuConfig, now)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("Calculate(): unexpected error (-want +got): %s", diff)

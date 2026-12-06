@@ -202,6 +202,8 @@ func TestStaticAutoscalerDynamicResources(t *testing.T) {
 	baseSmallPodWith1CpuDevice.Status.ExtraNodeAllocatableResources = []apiv1.ExtraNodeAllocatableResource{{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("1")}}}
 	base200mCpuPodWith1CpuDevice := BuildTestPod("", 200, 100)
 	base200mCpuPodWith1CpuDevice.Status.ExtraNodeAllocatableResources = []apiv1.ExtraNodeAllocatableResource{{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("1")}}}
+	base500mCpuPodWith1CpuDevice := BuildTestPod("", 500, 100)
+	base500mCpuPodWith1CpuDevice.Status.ExtraNodeAllocatableResources = []apiv1.ExtraNodeAllocatableResource{{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("1")}}}
 
 	req1GpuA := testDeviceRequest{name: "req1GpuA", count: 1, selectors: singleAttrSelector(exampleDriver, gpuAttribute, gpuTypeA)}
 	req2GpuA := testDeviceRequest{name: "req2GpuA", count: 2, selectors: singleAttrSelector(exampleDriver, gpuAttribute, gpuTypeA)}
@@ -410,6 +412,18 @@ func TestStaticAutoscalerDynamicResources(t *testing.T) {
 			expectedNoScaleDowns: []noScaleDownDef{
 				{nodeName: node4Cpu1slice.name + "-0", reason: simulator.NoPlaceToMovePods},
 				{nodeName: node4Cpu1slice.name + "-1", reason: simulator.NoPlaceToMovePods},
+			},
+		},
+		"no scale-down: CPU dra devices count towards node utilization": {
+			draNodeAllocatableResources: true,
+			nodeGroups:                  map[*testNodeGroupDef]int{node4Cpu1slice: 1},
+			pods: []testPod{
+				// 500m + 1 CPU device + 2000m = 3500m of 4 CPUs. Only 1 of 4 CPU devices is allocated.
+				scheduledPod(base500mCpuPodWith1CpuDevice, "scheduled-0", node4Cpu1slice.name+"-0", map[*testDeviceRequest][]string{&req1Cpu: {cpuDevice + "-0"}}),
+				scheduledPod(base2CpuPod, "scheduled-1", node4Cpu1slice.name+"-0", nil),
+			},
+			expectedNoScaleDowns: []noScaleDownDef{
+				{nodeName: node4Cpu1slice.name + "-0", reason: simulator.NotUnderutilized},
 			},
 		},
 	}
