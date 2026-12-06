@@ -23,9 +23,11 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	schedulerinterface "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/features"
 	schedulerimpl "k8s.io/kubernetes/pkg/scheduler/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	csisnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/csi/snapshot"
@@ -284,7 +286,7 @@ func (s *PredicateSnapshot) SchedulePod(pod *apiv1.Pod, nodeName string) cluster
 		}
 	}
 
-	podInfo, err := s.createPodInfo(pod)
+	podInfo, err := s.createPodInfo(podAssumedOnNode(pod, nodeName, cycleState))
 	if err != nil {
 		return clustersnapshot.NewSchedulingInternalError(pod, err.Error())
 	}
@@ -312,7 +314,7 @@ func (s *PredicateSnapshot) SchedulePodOnAnyNodeMatching(pod *apiv1.Pod, opts cl
 		}
 	}
 
-	podInfo, err := s.createPodInfo(pod)
+	podInfo, err := s.createPodInfo(podAssumedOnNode(pod, node.Name, cycleState))
 	if err != nil {
 		return "", clustersnapshot.NewSchedulingInternalError(pod, err.Error())
 	}
@@ -465,6 +467,24 @@ func (s *PredicateSnapshot) createPodInfo(pod *apiv1.Pod) (*framework.PodInfo, e
 		}
 	}
 	return framework.NewPodInfo(pod, claims), nil
+}
+
+// podAssumedOnNode mirrors the assume step of kube-scheduler. It returns a copy of the pod with spec.nodeName and
+// status.extraNodeAllocatableResources set from the Filter results for the Node. The provided pod is never modified.
+func podAssumedOnNode(pod *apiv1.Pod, nodeName string, postFilterState *schedulerimpl.CycleState) *apiv1.Pod {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources) {
+		return pod
+	}
+	extraResources := schedulerimpl.GetExtraNodeAllocatableResources(postFilterState, nodeName)
+	if len(extraResources) == 0 && len(pod.Status.ExtraNodeAllocatableResources) == 0 {
+		// Nothing to record, and nothing stale to drop.
+		return pod
+	}
+	assumedPod := pod.DeepCopy()
+	assumedPod.Spec.NodeName = nodeName
+	// Any resources already in the status were computed for a different Node, or in a different scheduling attempt.
+	assumedPod.Status.ExtraNodeAllocatableResources = extraResources
+	return assumedPod
 }
 
 func (s *PredicateSnapshot) modifyResourceClaimsForScheduledPod(pod *apiv1.Pod, node *apiv1.Node, postFilterState *schedulerimpl.CycleState) error {

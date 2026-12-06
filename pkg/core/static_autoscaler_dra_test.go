@@ -36,6 +36,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuretesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/dranodeallocatableresources"
+	"k8s.io/kubernetes/pkg/features"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
 	scaledownstatus "sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/status"
@@ -57,6 +61,10 @@ const (
 	nicDevice    = "nicDevice"
 	nicAttribute = "nicType"
 	nicTypeA     = "nicA"
+
+	cpuDevice    = "cpuDevice"
+	cpuAttribute = "cpuType"
+	cpuTypeA     = "cpuA"
 
 	globalDevice       = "globalDev"
 	globalDevAttribute = "globalDevType"
@@ -106,9 +114,10 @@ type testDeviceRequest struct {
 }
 
 type testDevice struct {
-	name       string
-	attributes map[string]string
-	capacity   map[string]string
+	name                     string
+	attributes               map[string]string
+	capacity                 map[string]string
+	nodeAllocatableResources map[apiv1.ResourceName]resourceapi.NodeAllocatableResource
 }
 
 type testAllocation struct {
@@ -132,6 +141,7 @@ type testPod struct {
 type testNodeGroupDef struct {
 	name               string
 	cpu, mem           int64
+	declaredFeatures   []string
 	slicesTemplateFunc func(nodeName string) []*resourceapi.ResourceSlice
 }
 
@@ -168,28 +178,53 @@ func TestStaticAutoscalerDynamicResources(t *testing.T) {
 		{name: nicDevice + "-0", attributes: map[string]string{nicAttribute: nicTypeA}},
 	})}
 
+	// DRA devices which take 1 CPU of the Node each when allocated.
+	oneCPU := resource.MustParse("1")
+	cpuDevices := testDevices(cpuDevice, 4, map[string]string{cpuAttribute: cpuTypeA}, nil)
+	for i := range cpuDevices {
+		cpuDevices[i].nodeAllocatableResources = map[apiv1.ResourceName]resourceapi.NodeAllocatableResource{
+			apiv1.ResourceCPU: {Mapping: &resourceapi.NodeAllocatableMapping{DeviceMultiplier: &oneCPU}},
+		}
+	}
+	// Nodes with 4 CPUs, all of them also DRA devices.
+	node4Cpu1slice := &testNodeGroupDef{name: "node4Cpu1slice", cpu: 4000, mem: 1000,
+		declaredFeatures:   []string{dranodeallocatableresources.DRANodeAllocatableResourcesFeature},
+		slicesTemplateFunc: nodeTemplateResourceSlices(exampleDriver, 1, 0, cpuDevices),
+	}
+
 	baseBigPod := BuildTestPod("", 600, 100)
 	baseSmallPod := BuildTestPod("", 100, 100)
+	base500mCpuPod := BuildTestPod("", 500, 100)
+	base1500mCpuPod := BuildTestPod("", 1500, 100)
+	base2CpuPod := BuildTestPod("", 2000, 100)
+	// Scheduled pods have the CPU taken by their DRA devices in their status.
+	baseSmallPodWith1CpuDevice := BuildTestPod("", 100, 100)
+	baseSmallPodWith1CpuDevice.Status.ExtraNodeAllocatableResources = []apiv1.ExtraNodeAllocatableResource{{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("1")}}}
+	base200mCpuPodWith1CpuDevice := BuildTestPod("", 200, 100)
+	base200mCpuPodWith1CpuDevice.Status.ExtraNodeAllocatableResources = []apiv1.ExtraNodeAllocatableResource{{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("1")}}}
 
 	req1GpuA := testDeviceRequest{name: "req1GpuA", count: 1, selectors: singleAttrSelector(exampleDriver, gpuAttribute, gpuTypeA)}
 	req2GpuA := testDeviceRequest{name: "req2GpuA", count: 2, selectors: singleAttrSelector(exampleDriver, gpuAttribute, gpuTypeA)}
 	req1GpuB := testDeviceRequest{name: "req1GpuB", count: 1, selectors: singleAttrSelector(exampleDriver, gpuAttribute, gpuTypeB)}
 	req1Nic := testDeviceRequest{name: "req1Nic", count: 1, selectors: singleAttrSelector(exampleDriver, nicAttribute, nicTypeA)}
+	req1Cpu := testDeviceRequest{name: "req1Cpu", count: 1, selectors: singleAttrSelector(exampleDriver, cpuAttribute, cpuTypeA)}
+	req2Cpu := testDeviceRequest{name: "req2Cpu", count: 2, selectors: singleAttrSelector(exampleDriver, cpuAttribute, cpuTypeA)}
 	req1Global := testDeviceRequest{name: "req1Global", count: 1, selectors: singleAttrSelector(exampleDriver, globalDevAttribute, globalDevTypeA)}
 
 	sharedGpuBClaim := testResourceClaim("sharedGpuBClaim", nil, "", []testDeviceRequest{req1GpuB}, nil)
 	sharedAllocatedGlobalClaim := testResourceClaim("sharedGlobalClaim", nil, "", []testDeviceRequest{req1Global}, []testAllocation{{request: req1Global.name, driver: exampleDriver, pool: "global-pool", device: globalDevice + "-0"}})
 
 	testCases := map[string]struct {
-		nodeGroups           map[*testNodeGroupDef]int
-		templatePods         map[string][]testPod
-		pods                 []testPod
-		extraResourceSlices  []*resourceapi.ResourceSlice
-		extraResourceClaims  []*resourceapi.ResourceClaim
-		expectedScaleUps     map[string]int
-		expectedScaleDowns   map[string][]string
-		expectedNoScaleUps   []noScaleUpDef
-		expectedNoScaleDowns []noScaleDownDef
+		nodeGroups                  map[*testNodeGroupDef]int
+		templatePods                map[string][]testPod
+		pods                        []testPod
+		extraResourceSlices         []*resourceapi.ResourceSlice
+		extraResourceClaims         []*resourceapi.ResourceClaim
+		expectedScaleUps            map[string]int
+		expectedScaleDowns          map[string][]string
+		expectedNoScaleUps          []noScaleUpDef
+		expectedNoScaleDowns        []noScaleDownDef
+		draNodeAllocatableResources bool
 	}{
 		"scale-up: one pod per node, one device per node": {
 			// 1xGPU nodes, pods requesting 1xGPU: 1 scheduled, 3 unschedulable -> 3 nodes needed
@@ -326,10 +361,63 @@ func TestStaticAutoscalerDynamicResources(t *testing.T) {
 				{nodeName: node3GpuA1slice.name + "-2", reason: simulator.NoPlaceToMovePods},
 			},
 		},
+		"scale-up: CPU devices count towards node CPU": {
+			draNodeAllocatableResources: true,
+			// Nodes with 4 CPUs, pods requesting 500m + 2 CPU devices = 2500m: 2 unschedulable -> 2 nodes needed
+			nodeGroups:       map[*testNodeGroupDef]int{node4Cpu1slice: 0},
+			pods:             unscheduledPods(base500mCpuPod, "unschedulable", 2, []testDeviceRequest{req2Cpu}),
+			expectedScaleUps: map[string]int{node4Cpu1slice.name: 2},
+		},
+		"scale-up: CPU devices count towards node CPU, pods packed on existing nodes": {
+			draNodeAllocatableResources: true,
+			// Nodes with 4 CPUs, pods requesting 500m + 2 CPU devices = 2500m: 2 unschedulable, 1 fits the existing node -> 1 node needed
+			nodeGroups:       map[*testNodeGroupDef]int{node4Cpu1slice: 1},
+			pods:             unscheduledPods(base500mCpuPod, "unschedulable", 2, []testDeviceRequest{req2Cpu}),
+			expectedScaleUps: map[string]int{node4Cpu1slice.name: 1},
+		},
+		"scale-up: CPU devices of a pod leave no room for a pod without devices": {
+			draNodeAllocatableResources: true,
+			// Nodes with 4 CPUs. The pod requesting 500m + 2 CPU devices = 2500m is packed first, the pod requesting 2000m doesn't fit -> 1 node needed
+			nodeGroups: map[*testNodeGroupDef]int{node4Cpu1slice: 1},
+			pods: []testPod{
+				unscheduledPod(BuildTestPod("", 500, 100, WithPodPriority(100)), "unschedulable-devices", "unschedulable-devices", []testDeviceRequest{req2Cpu}),
+				unscheduledPod(base2CpuPod, "unschedulable-no-devices", "unschedulable-no-devices", nil),
+			},
+			expectedScaleUps: map[string]int{node4Cpu1slice.name: 1},
+		},
+		"scale-up: scale from 0 nodes in a node group, with pods on the template nodes consuming CPU devices": {
+			draNodeAllocatableResources: true,
+			// Nodes with 4 CPUs, 1100m taken by the template pod (100m + 1 CPU device). Pods requesting 1500m: 2 unschedulable -> 2 nodes needed
+			nodeGroups: map[*testNodeGroupDef]int{node4Cpu1slice: 0},
+			templatePods: map[string][]testPod{
+				node4Cpu1slice.name: {
+					scheduledPod(baseSmallPodWith1CpuDevice, "template-0", node4Cpu1slice.name+"-template", map[*testDeviceRequest][]string{&req1Cpu: {cpuDevice + "-0"}}),
+				},
+			},
+			pods:             unscheduledPods(base1500mCpuPod, "unschedulable", 2, nil),
+			expectedScaleUps: map[string]int{node4Cpu1slice.name: 2},
+		},
+		"no scale-down: no place to reschedule, CPU devices count towards node CPU": {
+			draNodeAllocatableResources: true,
+			nodeGroups:                  map[*testNodeGroupDef]int{node4Cpu1slice: 2},
+			pods: []testPod{
+				// Node 0: 2 pods requesting 200m + 1 CPU device = 1200m.
+				scheduledPod(base200mCpuPodWith1CpuDevice, "scheduled-0", node4Cpu1slice.name+"-0", map[*testDeviceRequest][]string{&req1Cpu: {cpuDevice + "-0"}}),
+				scheduledPod(base200mCpuPodWith1CpuDevice, "scheduled-1", node4Cpu1slice.name+"-0", map[*testDeviceRequest][]string{&req1Cpu: {cpuDevice + "-1"}}),
+				// Node 1: 2000m of 4 CPUs. Only 1 of the pods from node 0 fits.
+				scheduledPod(base2CpuPod, "scheduled-2", node4Cpu1slice.name+"-1", nil),
+			},
+			expectedNoScaleDowns: []noScaleDownDef{
+				{nodeName: node4Cpu1slice.name + "-0", reason: simulator.NoPlaceToMovePods},
+				{nodeName: node4Cpu1slice.name + "-1", reason: simulator.NoPlaceToMovePods},
+			},
+		},
 	}
 
 	for tcName, tc := range testCases {
 		t.Run(tcName, func(t *testing.T) {
+			featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, tc.draNodeAllocatableResources)
+
 			var nodeGroups []*nodeGroup
 			var allNodes []*apiv1.Node
 			allResourceSlices := tc.extraResourceSlices
@@ -337,6 +425,7 @@ func TestStaticAutoscalerDynamicResources(t *testing.T) {
 				var nodes []*apiv1.Node
 				for i := range count {
 					node := BuildTestNode(fmt.Sprintf("%s-%d", nodeGroupDef.name, i), nodeGroupDef.cpu, nodeGroupDef.mem)
+					node.Status.DeclaredFeatures = nodeGroupDef.declaredFeatures
 					SetNodeReadyState(node, true, now)
 					nodes = append(nodes, node)
 					if nodeGroupDef.slicesTemplateFunc != nil {
@@ -346,6 +435,7 @@ func TestStaticAutoscalerDynamicResources(t *testing.T) {
 				}
 
 				templateNode := BuildTestNode(fmt.Sprintf("%s-template", nodeGroupDef.name), nodeGroupDef.cpu, nodeGroupDef.mem)
+				templateNode.Status.DeclaredFeatures = nodeGroupDef.declaredFeatures
 				templateSlices := nodeGroupDef.slicesTemplateFunc(templateNode.Name)
 				templateNodeInfo := framework.NewNodeInfo(templateNode, templateSlices)
 				for _, pod := range tc.templatePods[nodeGroupDef.name] {
@@ -728,9 +818,10 @@ func testResourceSlices(driver, poolName string, poolSliceCount, poolGen int64, 
 	var devices []resourceapi.Device
 	for _, deviceDef := range deviceDefs {
 		device := resourceapi.Device{
-			Name:       deviceDef.name,
-			Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{},
-			Capacity:   map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{},
+			Name:                     deviceDef.name,
+			Attributes:               map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{},
+			Capacity:                 map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{},
+			NodeAllocatableResources: deviceDef.nodeAllocatableResources,
 		}
 		for name, val := range deviceDef.attributes {
 			val := val
