@@ -373,8 +373,8 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("10Gi")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("10Gi"))},
 							},
 						},
 					},
@@ -398,8 +398,8 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("5Gi")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
 							},
 						},
 					},
@@ -411,8 +411,8 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("10Gi")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("10Gi"))},
 							},
 						},
 					},
@@ -422,8 +422,8 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("5Gi")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
 							},
 						},
 					},
@@ -447,8 +447,8 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("5Gi")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
 							},
 						},
 					},
@@ -458,8 +458,8 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("5Gi")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
 							},
 						},
 					},
@@ -471,8 +471,8 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("10Gi")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("10Gi"))},
 							},
 						},
 					},
@@ -496,8 +496,8 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("10Gi")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("10Gi"))},
 							},
 						},
 					},
@@ -509,8 +509,8 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("5Gi")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
 							},
 						},
 					},
@@ -520,8 +520,8 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("5Gi")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
 							},
 						},
 					},
@@ -545,9 +545,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("10Gi")},
-								"cores":  {Value: resource.MustParse("8")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("10Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("8"))},
 							},
 						},
 					},
@@ -559,9 +559,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("5Gi")},
-								"cores":  {Value: resource.MustParse("6")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("6"))},
 							},
 						},
 					},
@@ -571,9 +571,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("5Gi")},
-								"cores":  {Value: resource.MustParse("2")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("2"))},
 							},
 						},
 					},
@@ -598,9 +598,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("5Gi")},
-								"cores":  {Value: resource.MustParse("6")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("6"))},
 							},
 						},
 					},
@@ -612,9 +612,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("10Gi")},
-								"cores":  {Value: resource.MustParse("8")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("10Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("8"))},
 							},
 						},
 					},
@@ -624,9 +624,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("5Gi")},
-								"cores":  {Value: resource.MustParse("2")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("2"))},
 							},
 						},
 					},
@@ -651,9 +651,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("25Gi")},
-								"cores":  {Value: resource.MustParse("8")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("25Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("8"))},
 							},
 						},
 					},
@@ -663,9 +663,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("50Gi")},
-								"cores":  {Value: resource.MustParse("8")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("50Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("8"))},
 							},
 						},
 					},
@@ -675,9 +675,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-1",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("50Gi")},
-								"cores":  {Value: resource.MustParse("16")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("50Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("16"))},
 							},
 						},
 					},
@@ -687,9 +687,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-1",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("50Gi")},
-								"cores":  {Value: resource.MustParse("16")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("50Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("16"))},
 							},
 						},
 					},
@@ -699,9 +699,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-2",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("100Gi")},
-								"cores":  {Value: resource.MustParse("32")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("100Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("32"))},
 							},
 						},
 					},
@@ -713,9 +713,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("100Gi")},
-								"cores":  {Value: resource.MustParse("32")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("100Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("32"))},
 							},
 						},
 					},
@@ -725,9 +725,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-0",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("25Gi")},
-								"cores":  {Value: resource.MustParse("16")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("25Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("16"))},
 							},
 						},
 					},
@@ -737,9 +737,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-1",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("100Gi")},
-								"cores":  {Value: resource.MustParse("32")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("100Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("32"))},
 							},
 						},
 					},
@@ -749,9 +749,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-2",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("100Gi")},
-								"cores":  {Value: resource.MustParse("32")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("100Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("32"))},
 							},
 						},
 					},
@@ -761,9 +761,9 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: "counter-set-3",
-							Counters: map[string]resourceapi.Counter{
-								"memory": {Value: resource.MustParse("100Gi")},
-								"cores":  {Value: resource.MustParse("32")},
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("100Gi"))},
+								"cores":  {Value: ptr.To(resource.MustParse("32"))},
 							},
 						},
 					},
@@ -800,6 +800,34 @@ func TestCalculatePartitionableDevicesPoolUtilization(t *testing.T) {
 				},
 			},
 			wantUtilization: 0.6875,
+		},
+		{
+			testName: "counters consumed without a static value are ignored",
+			allocated: []resourceapi.Device{
+				{
+					Name: "dev-0-partition-0",
+					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
+						{
+							CounterSet: "counter-set-0",
+							Counters: map[string]resourceapi.CounterRequirement{
+								"memory": {Value: ptr.To(resource.MustParse("5Gi"))},
+								"cores":  {ValueFrom: &resourceapi.CounterValueFrom{CapacityName: "cores"}},
+							},
+						},
+					},
+				},
+			},
+			unallocated: []resourceapi.Device{},
+			sharedCounters: []resourceapi.CounterSet{
+				{
+					Name: "counter-set-0",
+					Counters: map[string]resourceapi.Counter{
+						"memory": {Value: resource.MustParse("10Gi")},
+						"cores":  {Value: resource.MustParse("8")},
+					},
+				},
+			},
+			wantUtilization: 0.5,
 		},
 	} {
 		t.Run(tc.testName, func(t *testing.T) {
@@ -855,12 +883,12 @@ func testResourceSlicesWithPartitionableDevices(driverName, poolName, nodeName s
 					ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 						{
 							CounterSet: fmt.Sprintf("%s-counter-set", deviceName),
-							Counters: map[string]resourceapi.Counter{
+							Counters: map[string]resourceapi.CounterRequirement{
 								"memory": {
-									Value: resource.MustParse("10Gi"),
+									Value: ptr.To(resource.MustParse("10Gi")),
 								},
 								"cpu": {
-									Value: resource.MustParse("100m"),
+									Value: ptr.To(resource.MustParse("100m")),
 								},
 							},
 						},
@@ -882,12 +910,12 @@ func testResourceSlicesWithPartitionableDevices(driverName, poolName, nodeName s
 				ConsumesCounters: []resourceapi.DeviceCounterConsumption{
 					{
 						CounterSet: fmt.Sprintf("%s-counter-set", deviceName),
-						Counters: map[string]resourceapi.Counter{
+						Counters: map[string]resourceapi.CounterRequirement{
 							"memory": {
-								Value: resource.MustParse(fmt.Sprintf("%dGi", 10*partitionCount)),
+								Value: ptr.To(resource.MustParse(fmt.Sprintf("%dGi", 10*partitionCount))),
 							},
 							"cpu": {
-								Value: resource.MustParse(fmt.Sprintf("%dm", 100*partitionCount)),
+								Value: ptr.To(resource.MustParse(fmt.Sprintf("%dm", 100*partitionCount))),
 							},
 						},
 					},
@@ -944,9 +972,9 @@ func addPartitionableDeviceToResourceSlices(resourceSlices []*resourceapi.Resour
 	// Use the existing pool's CounterSet name so the device is counted as a partition of the same physical device.
 	counterSetName := countersResourceSlice.Spec.SharedCounters[0].Name
 
-	counters := make(map[string]resourceapi.Counter, len(consumedCounters))
+	counters := make(map[string]resourceapi.CounterRequirement, len(consumedCounters))
 	for name, qty := range consumedCounters {
-		counters[name] = resourceapi.Counter{Value: qty.DeepCopy()}
+		counters[name] = resourceapi.CounterRequirement{Value: ptr.To(qty)}
 	}
 	device := resourceapi.Device{
 		Name: deviceName,
@@ -963,7 +991,7 @@ func addPartitionableDeviceToResourceSlices(resourceSlices []*resourceapi.Resour
 	for i, cs := range countersResourceSlice.Spec.SharedCounters {
 		if cs.Name == counterSetName {
 			for name, qty := range additionalSharedCounters {
-				countersResourceSlice.Spec.SharedCounters[i].Counters[name] = resourceapi.Counter{Value: qty.DeepCopy()}
+				countersResourceSlice.Spec.SharedCounters[i].Counters[name] = resourceapi.Counter{Value: qty}
 			}
 			break
 		}

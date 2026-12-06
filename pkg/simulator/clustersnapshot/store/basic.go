@@ -21,7 +21,6 @@ import (
 	"fmt"
 
 	apiv1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/klog/v2"
 	schedulerinterface "k8s.io/kube-scheduler/framework"
@@ -368,6 +367,6 @@ func (snapshot *basicSnapshotStoreCompositePodGroupStateLister) Get(namespace st
 
 // This method is never supposed to be called in the cluster autoscaler simulations
 // until CompositePodGroups are integrated with cluster autoscaler.
-func (snapshot *basicSnapshotStoreCompositePodGroupLister) Get(namespace string, name string) (*schedulingv1alpha3.CompositePodGroup, error) {
+func (snapshot *basicSnapshotStoreCompositePodGroupLister) Get(namespace string, name string) (*schedulingv1beta1.CompositePodGroup, error) {
 	return nil, errorGettingCompositePodGroup
 }

@@ -33,9 +33,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apiserver/pkg/util/feature"
-	featuretesting "k8s.io/component-base/featuregate/testing"
-	"k8s.io/kubernetes/pkg/features"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	schedulerimpl "k8s.io/kubernetes/pkg/scheduler/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/store"
@@ -114,7 +112,14 @@ func compareStates(t *testing.T, a, b snapshotState) {
 	if err != nil {
 		t.Errorf("ResourceSlices().List(): unexpected error: %v", err)
 	}
-	if diff := cmp.Diff(aSlices, bSlices, cmpopts.EquateEmpty(), IgnoreObjectOrder[*resourceapi.ResourceSlice]()); diff != "" {
+	sliceDiffOpts := []cmp.Option{
+		cmpopts.EquateEmpty(),
+		IgnoreObjectOrder[*draapi.ResourceSlice](),
+		// The ResourceSlices returned by the lister contain unexported fields, which cmp can't handle by default.
+		cmpopts.EquateComparable(draapi.UniqueString{}),
+		cmpopts.IgnoreUnexported(draapi.ResourceSlice{}),
+	}
+	if diff := cmp.Diff(aSlices, bSlices, sliceDiffOpts...); diff != "" {
 		t.Errorf("ResourceSlices().List(): unexpected diff (-want +got): %s", diff)
 	}
 
@@ -1345,7 +1350,6 @@ func TestForking(t *testing.T) {
 	//if err := fs.Set("v", "10"); err != nil {
 	//	t.Fatalf("Error while setting higher klog verbosity: %v", err)
 	//}
-	featuretesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
 
 	node := BuildTestNode("specialNode-2", 10, 100)
 	for snapshotName, snapshotFactory := range snapshots {
@@ -2008,7 +2012,6 @@ func TestWithForkedSnapshot(t *testing.T) {
 	//if err := fs.Set("v", "10"); err != nil {
 	//	t.Fatalf("Error while setting higher klog verbosity: %v", err)
 	//}
-	featuretesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
 
 	err := fmt.Errorf("some error")
 	for snapshotName, snapshotFactory := range snapshots {

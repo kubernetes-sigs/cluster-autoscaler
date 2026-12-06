@@ -17,7 +17,7 @@ limitations under the License.
 package snapshot
 
 import (
-	resourceapi "k8s.io/api/resource/v1"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 )
 
 type snapshotSliceLister struct {
@@ -25,6 +25,6 @@ type snapshotSliceLister struct {
 }
 
 // TODO(DRA): Actually handle the taint rules.
-func (sl snapshotSliceLister) ListWithDeviceTaintRules() ([]*resourceapi.ResourceSlice, error) {
-	return sl.snapshot.listResourceSlices(), nil
+func (sl snapshotSliceLister) ListWithDeviceTaintRules() ([]*draapi.ResourceSlice, error) {
+	return sl.snapshot.listResourceSlices()
 }

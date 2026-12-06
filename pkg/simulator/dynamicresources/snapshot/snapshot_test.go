@@ -530,7 +530,7 @@ func TestSnapshotResourceSlices(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ResourceSlices().List(): unexpected error: %v", err)
 				}
-				if diff := cmp.Diff(tc.wantAllSlices, allSlices, cmpopts.EquateEmpty(), test.IgnoreObjectOrder[*resourceapi.ResourceSlice]()); diff != "" {
+				if diff := cmp.Diff(convertSlices(t, tc.wantAllSlices), allSlices, convertedSlicesDiffOpts...); diff != "" {
 					t.Errorf("Snapshot: unexpected ResourceSlice state (-want +got): %s", diff)
 				}
 			}

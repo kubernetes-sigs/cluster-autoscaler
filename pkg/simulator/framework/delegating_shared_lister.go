@@ -21,11 +21,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
-	schedulingalpha "k8s.io/api/scheduling/v1alpha3"
 	schedulingbeta "k8s.io/api/scheduling/v1beta1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/structured"
 	"k8s.io/klog/v2"
 	schedulerinterface "k8s.io/kube-scheduler/framework"
@@ -205,7 +205,7 @@ func (u *unsetResourceClaimTracker) AssumedClaimRestore(namespace, claimName str
 	klog.ErrorS(nil, "lister not set in delegate")
 }
 
-func (u *unsetResourceSliceLister) ListWithDeviceTaintRules() ([]*resourceapi.ResourceSlice, error) {
+func (u *unsetResourceSliceLister) ListWithDeviceTaintRules() ([]*draapi.ResourceSlice, error) {
 	return nil, fmt.Errorf("lister not set in delegate")
 }
 
@@ -226,7 +226,7 @@ func (l *unsetPodGroupLister) Get(namespace, podGroupName string) (*schedulingbe
 	return nil, fmt.Errorf("lister not set in delegate")
 }
 
-func (l *unsetCompositePodGroupLister) Get(namespace, name string) (*schedulingalpha.CompositePodGroup, error) {
+func (l *unsetCompositePodGroupLister) Get(namespace, name string) (*schedulingbeta.CompositePodGroup, error) {
 	return nil, fmt.Errorf("lister not set in delegate")
 }
 
