@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -888,65 +889,39 @@ const (
 	antiAffinityApps = 20
 )
 
-// withAppAntiAffinity labels the pod with app=<app> and adds a required hostname anti-affinity on
-// it ("one replica per node"), which makes the InterPodAffinity PreFilter scan every pod.
-func withAppAntiAffinity(app string) func(*corev1.Pod) {
-	return func(pod *corev1.Pod) {
-		if pod.Labels == nil {
-			pod.Labels = map[string]string{}
-		}
-		pod.Labels["app"] = app
-		if pod.Spec.Affinity == nil {
-			pod.Spec.Affinity = &corev1.Affinity{}
-		}
-		pod.Spec.Affinity.PodAntiAffinity = &corev1.PodAntiAffinity{
-			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
-				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": app}},
-				TopologyKey:   corev1.LabelHostname,
-			}},
-		}
-	}
-}
-
-// withAppTopologySpread labels the pod with app=<app> and adds a hostname topology spread
-// constraint on it (maxSkew 1, DoNotSchedule), the alternative to withAppAntiAffinity for
+// withPodHostnameTopologySpread adds a hostname topology spread constraint (maxSkew 1,
+// DoNotSchedule) on the pods matching labels, the alternative to WithPodHostnameAntiAffinity for
 // spreading replicas over nodes. It makes the PodTopologySpread PreFilter count the pods of every
 // node.
-func withAppTopologySpread(app string) func(*corev1.Pod) {
+func withPodHostnameTopologySpread(labels map[string]string) func(*corev1.Pod) {
 	return func(pod *corev1.Pod) {
-		if pod.Labels == nil {
-			pod.Labels = map[string]string{}
-		}
-		pod.Labels["app"] = app
 		pod.Spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
 			MaxSkew:           1,
 			TopologyKey:       corev1.LabelHostname,
 			WhenUnsatisfiable: corev1.DoNotSchedule,
-			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": app}},
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: maps.Clone(labels)},
 		}}
 	}
 }
 
-// addFullNodesWithAntiAffinityPods adds nodesCount nodes to the ngName node group, each filled
-// with podsPerNode pods (using all of its resources) spread over antiAffinityApps apps with
-// hostname anti-affinity. Nodes get their own hostname label, like real nodes.
+// addFullNodesWithAntiAffinityPods adds nodesCount nodes with the given labels to the ngName node
+// group, each filled with podsPerNode pods (using all of its resources) spread over
+// antiAffinityApps apps with hostname anti-affinity. Nodes get their own hostname label, like
+// real nodes.
 func addFullNodesWithAntiAffinityPods(clusterFakes *integration.FakeSet, nodesCount, podsPerNode int, labels map[string]string) {
-	var opts []testprovider.NodeGroupOption
-	for i := range nodesCount {
-		node := BuildTestNode(fmt.Sprintf("%s-node-%d", ngName, i), nodeCPU, nodeMem)
-		SetNodeReadyState(node, true, time.Now())
-		node.Labels[corev1.LabelHostname] = node.Name
-		for k, v := range labels {
-			node.Labels[k] = v
-		}
-		opts = append(opts, testprovider.WithNode(node))
-	}
-	opts = append(opts, testprovider.WithNGSize(0, maxNGSize))
-	clusterFakes.CloudProvider.AddNodeGroup(ngName, opts...)
+	nTemplate := BuildTestNode("n-template", nodeCPU, nodeMem)
+	SetNodeReadyState(nTemplate, true, time.Now())
+	maps.Copy(nTemplate.Labels, labels)
+	clusterFakes.CloudProvider.AddNodeGroup(ngName,
+		testprovider.WithNodes(nTemplate, nodesCount),
+		testprovider.WithNGSize(0, maxNGSize),
+	)
+	labelNodeHostnames(clusterFakes)
 
 	for i := range nodesCount * podsPerNode {
+		appLabels := map[string]string{"app": fmt.Sprintf("app-%d", i%antiAffinityApps)}
 		pod := BuildTestPod(fmt.Sprintf("pod-%d", i), int64(nodeCPU/podsPerNode), int64(nodeMem/podsPerNode),
-			WithNodeName(fmt.Sprintf("%s-node-%d", ngName, i/podsPerNode)), withAppAntiAffinity(fmt.Sprintf("app-%d", i%antiAffinityApps)))
+			WithNodeName(fmt.Sprintf("%s-node-%d", ngName, i/podsPerNode)), WithLabels(appLabels), WithPodHostnameAntiAffinity(appLabels))
 		// The fake client doesn't set ResourceVersions, the API server always does.
 		pod.ResourceVersion = "1"
 		clusterFakes.K8s.AddPod(pod)
@@ -959,9 +934,9 @@ func addFullNodesWithAntiAffinityPods(clusterFakes *integration.FakeSet, nodesCo
 // instance type or architecture).
 //
 // The existing nodes are full, and the pending pods are pendingApps ReplicaSets of
-// replicasPerApp pods spread one per node by pendingPodSpread (withAppAntiAffinity or
-// withAppTopologySpread), so the scale-up adds replicasPerApp nodes to ngName.
-func setupScaleUpExcludedNodeGroups(nodesCount, excludedNodeGroups, pendingApps, replicasPerApp int, pendingPodSpread func(app string) func(*corev1.Pod)) func(*integration.FakeSet) error {
+// replicasPerApp pods spread one per node by pendingPodSpread (WithPodHostnameAntiAffinity or
+// withPodHostnameTopologySpread), so the scale-up adds replicasPerApp nodes to ngName.
+func setupScaleUpExcludedNodeGroups(nodesCount, excludedNodeGroups, pendingApps, replicasPerApp int, pendingPodSpread func(labels map[string]string) func(*corev1.Pod)) func(*integration.FakeSet) error {
 	return func(clusterFakes *integration.FakeSet) error {
 		addFullNodesWithAntiAffinityPods(clusterFakes, nodesCount, 10, map[string]string{poolLabel: "general"})
 
@@ -977,9 +952,10 @@ func setupScaleUpExcludedNodeGroups(nodesCount, excludedNodeGroups, pendingApps,
 
 		for app := range pendingApps {
 			appName := fmt.Sprintf("pending-app-%d", app)
+			appLabels := map[string]string{"app": appName}
 			for r := range replicasPerApp {
 				pod := BuildTestPod(fmt.Sprintf("%s-%d", appName, r), nodeCPU/10, nodeMem/10, MarkUnschedulable(),
-					WithControllerOwnerRef(appName, "ReplicaSet", types.UID(appName)), pendingPodSpread(appName))
+					WithControllerOwnerRef(appName, "ReplicaSet", types.UID(appName)), WithLabels(appLabels), pendingPodSpread(appLabels))
 				pod.ResourceVersion = "1"
 				if pod.Spec.Affinity == nil {
 					pod.Spec.Affinity = &corev1.Affinity{}
@@ -1231,7 +1207,7 @@ func BenchmarkRunOnceScaleDownDRA(b *testing.B) {
 func BenchmarkRunOnceScaleUpExcludedNodeGroups(b *testing.B) {
 	const nodes, replicas = 500, 20
 	s := scenario{
-		setup:  setupScaleUpExcludedNodeGroups(nodes, 100, 10, replicas, withAppAntiAffinity),
+		setup:  setupScaleUpExcludedNodeGroups(nodes, 100, 10, replicas, WithPodHostnameAntiAffinity),
 		verify: verifyTargetSize(nodes + replicas),
 		config: func(opts *config.AutoscalingOptions) {
 			opts.MaxNodesPerScaleUp = maxNGSize
@@ -1248,7 +1224,7 @@ func BenchmarkRunOnceScaleUpExcludedNodeGroups(b *testing.B) {
 func BenchmarkRunOnceScaleUpExcludedNodeGroupsTopologySpread(b *testing.B) {
 	const nodes, replicas = 500, 20
 	s := scenario{
-		setup:  setupScaleUpExcludedNodeGroups(nodes, 100, 10, replicas, withAppTopologySpread),
+		setup:  setupScaleUpExcludedNodeGroups(nodes, 100, 10, replicas, withPodHostnameTopologySpread),
 		verify: verifyTargetSize(nodes + replicas),
 		config: func(opts *config.AutoscalingOptions) {
 			opts.MaxNodesPerScaleUp = maxNGSize
