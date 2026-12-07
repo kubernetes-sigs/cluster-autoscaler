@@ -908,6 +908,25 @@ func withAppAntiAffinity(app string) func(*corev1.Pod) {
 	}
 }
 
+// withAppTopologySpread labels the pod with app=<app> and adds a hostname topology spread
+// constraint on it (maxSkew 1, DoNotSchedule), the alternative to withAppAntiAffinity for
+// spreading replicas over nodes. It makes the PodTopologySpread PreFilter count the pods of every
+// node.
+func withAppTopologySpread(app string) func(*corev1.Pod) {
+	return func(pod *corev1.Pod) {
+		if pod.Labels == nil {
+			pod.Labels = map[string]string{}
+		}
+		pod.Labels["app"] = app
+		pod.Spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
+			MaxSkew:           1,
+			TopologyKey:       corev1.LabelHostname,
+			WhenUnsatisfiable: corev1.DoNotSchedule,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": app}},
+		}}
+	}
+}
+
 // addFullNodesWithAntiAffinityPods adds nodesCount nodes to the ngName node group, each filled
 // with podsPerNode pods (using all of its resources) spread over antiAffinityApps apps with
 // hostname anti-affinity. Nodes get their own hostname label, like real nodes.
@@ -940,9 +959,9 @@ func addFullNodesWithAntiAffinityPods(clusterFakes *integration.FakeSet, nodesCo
 // instance type or architecture).
 //
 // The existing nodes are full, and the pending pods are pendingApps ReplicaSets of
-// replicasPerApp pods with hostname anti-affinity, so the scale-up adds replicasPerApp nodes to
-// ngName.
-func setupScaleUpExcludedNodeGroups(nodesCount, excludedNodeGroups, pendingApps, replicasPerApp int) func(*integration.FakeSet) error {
+// replicasPerApp pods spread one per node by pendingPodSpread (withAppAntiAffinity or
+// withAppTopologySpread), so the scale-up adds replicasPerApp nodes to ngName.
+func setupScaleUpExcludedNodeGroups(nodesCount, excludedNodeGroups, pendingApps, replicasPerApp int, pendingPodSpread func(app string) func(*corev1.Pod)) func(*integration.FakeSet) error {
 	return func(clusterFakes *integration.FakeSet) error {
 		addFullNodesWithAntiAffinityPods(clusterFakes, nodesCount, 10, map[string]string{poolLabel: "general"})
 
@@ -960,8 +979,11 @@ func setupScaleUpExcludedNodeGroups(nodesCount, excludedNodeGroups, pendingApps,
 			appName := fmt.Sprintf("pending-app-%d", app)
 			for r := range replicasPerApp {
 				pod := BuildTestPod(fmt.Sprintf("%s-%d", appName, r), nodeCPU/10, nodeMem/10, MarkUnschedulable(),
-					WithControllerOwnerRef(appName, "ReplicaSet", types.UID(appName)), withAppAntiAffinity(appName))
+					WithControllerOwnerRef(appName, "ReplicaSet", types.UID(appName)), pendingPodSpread(appName))
 				pod.ResourceVersion = "1"
+				if pod.Spec.Affinity == nil {
+					pod.Spec.Affinity = &corev1.Affinity{}
+				}
 				pod.Spec.Affinity.NodeAffinity = &corev1.NodeAffinity{
 					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
 						MatchExpressions: []corev1.NodeSelectorRequirement{{Key: poolLabel, Operator: corev1.NodeSelectorOpNotIn, Values: []string{excludedPool}}},
@@ -1209,10 +1231,28 @@ func BenchmarkRunOnceScaleDownDRA(b *testing.B) {
 func BenchmarkRunOnceScaleUpExcludedNodeGroups(b *testing.B) {
 	const nodes, replicas = 500, 20
 	s := scenario{
-		setup:  setupScaleUpExcludedNodeGroups(nodes, 100, 10, replicas),
+		setup:  setupScaleUpExcludedNodeGroups(nodes, 100, 10, replicas, withAppAntiAffinity),
 		verify: verifyTargetSize(nodes + replicas),
 		config: func(opts *config.AutoscalingOptions) {
 			opts.MaxNodesPerScaleUp = maxNGSize
+		},
+	}
+	s.run(b)
+}
+
+// BenchmarkRunOnceScaleUpExcludedNodeGroupsTopologySpread is BenchmarkRunOnceScaleUpExcludedNodeGroups
+// with the pending pods spread over nodes by a topology spread constraint instead of anti-affinity,
+// and with the InterPodAffinityHostnameFastPath gate on (--enable-inter-pod-affinity-hostname-fast-path).
+// The fast path removes most of the InterPodAffinity PreFilter cost of the existing pods'
+// hostname anti-affinity, but not the PodTopologySpread PreFilter one.
+func BenchmarkRunOnceScaleUpExcludedNodeGroupsTopologySpread(b *testing.B) {
+	const nodes, replicas = 500, 20
+	s := scenario{
+		setup:  setupScaleUpExcludedNodeGroups(nodes, 100, 10, replicas, withAppTopologySpread),
+		verify: verifyTargetSize(nodes + replicas),
+		config: func(opts *config.AutoscalingOptions) {
+			opts.MaxNodesPerScaleUp = maxNGSize
+			opts.InterPodAffinityHostnameFastPath = true
 		},
 	}
 	s.run(b)
