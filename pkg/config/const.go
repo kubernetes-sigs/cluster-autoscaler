@@ -60,4 +60,14 @@ const (
 	DefaultExpanderName = "least-waste"
 	// DefaultMaxGracefulTerminationSec is the default maximum graceful termination time in seconds.
 	DefaultMaxGracefulTerminationSec = 600
+
+	// UnreadyNodesScopeCluster makes the cluster-wide unready node check count
+	// unready nodes across every node in the cluster.
+	UnreadyNodesScopeCluster = "cluster"
+	// UnreadyNodesScopeAutoscaled makes the cluster-wide unready node check count
+	// nodes that belong to an autoscaled node group or whose node group lookup failed.
+	UnreadyNodesScopeAutoscaled = "autoscaled"
 )
+
+// AvailableUnreadyNodesScopes is a list of available scopes for the cluster-wide unready node check.
+var AvailableUnreadyNodesScopes = []string{UnreadyNodesScopeCluster, UnreadyNodesScopeAutoscaled}
