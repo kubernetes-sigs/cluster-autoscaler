@@ -30,9 +30,11 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	apimachineryruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	apimachinerywatch "k8s.io/apimachinery/pkg/watch"
@@ -982,6 +984,61 @@ func setupSteadyState(nodesCount int) func(*integration.FakeSet) error {
 	}
 }
 
+// setupSteadyStateDaemonSets prepares a cluster with nothing to do, nodeGroups node groups and
+// daemonSetCount DaemonSets. Only ngName has nodes (full, so there is nothing to scale down).
+// The other node groups are empty: their template nodes come from the cloud provider without
+// DaemonSet pods, so every loop works out which DaemonSets would run on each of them.
+//
+// Like real node pools, the templates differ in architecture, pool label and pool taint. The
+// DaemonSets tolerate the pool taints and select nodes with a required node affinity: 4 in 5
+// exclude one of the pools, the others run on all of them.
+func setupSteadyStateDaemonSets(nodesCount, nodeGroups, daemonSetCount int) func(*integration.FakeSet) error {
+	return func(clusterFakes *integration.FakeSet) error {
+		addFullNodesWithAntiAffinityPods(clusterFakes, nodesCount, 10, map[string]string{poolLabel: "general", corev1.LabelArchStable: "amd64"})
+
+		const pools = 4
+		for i := range nodeGroups - 1 {
+			pool := fmt.Sprintf("pool-%d", i%pools)
+			template := BuildTestNode(fmt.Sprintf("pool-template-%d", i), nodeCPU, nodeMem)
+			SetNodeReadyState(template, true, time.Now())
+			template.Labels[corev1.LabelArchStable] = []string{"amd64", "arm64"}[i%2]
+			template.Labels[poolLabel] = pool
+			template.Spec.Taints = []corev1.Taint{{Key: poolLabel, Value: pool, Effect: corev1.TaintEffectNoSchedule}}
+			clusterFakes.CloudProvider.AddNodeGroup(fmt.Sprintf("pool-ng-%d", i),
+				testprovider.WithTemplate(framework.NewNodeInfo(template, nil)),
+				testprovider.WithNGSize(0, maxNGSize),
+			)
+		}
+
+		for i := range daemonSetCount {
+			name := fmt.Sprintf("ds-%d", i)
+			podLabels := map[string]string{"app": name}
+			podSpec := BuildTestPod(name, nodeCPU/100, nodeMem/100).Spec
+			podSpec.Tolerations = []corev1.Toleration{{Key: poolLabel, Operator: corev1.TolerationOpExists}}
+			podSpec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchExpressions: []corev1.NodeSelectorRequirement{
+						{Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{"amd64", "arm64"}},
+						{Key: poolLabel, Operator: corev1.NodeSelectorOpNotIn, Values: []string{fmt.Sprintf("pool-%d", i%(pools+1))}},
+					},
+				}}},
+			}}
+			ds := &appsv1.DaemonSet{
+				// The fake client doesn't set Generation, the API server always does.
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "kube-system", UID: types.UID(name), Generation: 1},
+				Spec: appsv1.DaemonSetSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: podLabels},
+					Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: podLabels}, Spec: podSpec},
+				},
+			}
+			if _, err := clusterFakes.KubeClient.AppsV1().DaemonSets(ds.Namespace).Create(context.Background(), ds, metav1.CreateOptions{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 // verifyTargetSize returns a verification function that checks if the node group's target size
 // matches the expected value.
 func verifyTargetSize(expectedTargetSize int) func(*integration.FakeSet) error {
@@ -1018,6 +1075,35 @@ func verifyToBeDeleted(expectedDeletedSize int) func(*integration.FakeSet) error
 		}
 
 		return fmt.Errorf("invalid number of deleted nodes, got: %v, expected: %v", toBeDeleted, expectedDeletedSize)
+	}
+}
+
+// verifyDaemonSetsListed returns a verification function that checks that the informers the
+// autoscaler reads from list the expected number of DaemonSets, so that a scenario relying on
+// them doesn't silently measure a cluster without any.
+func verifyDaemonSetsListed(expectedCount int) func(*integration.FakeSet) error {
+	return func(clusterFakes *integration.FakeSet) error {
+		daemonSets, err := clusterFakes.InformerFactory.Apps().V1().DaemonSets().Lister().List(labels.Everything())
+		if err != nil {
+			return err
+		}
+		if len(daemonSets) != expectedCount {
+			return fmt.Errorf("expected %d DaemonSets, got %d", expectedCount, len(daemonSets))
+		}
+		return nil
+	}
+}
+
+// verifyAll returns a verification function that runs each of verifiers in turn and returns the
+// first error.
+func verifyAll(verifiers ...func(*integration.FakeSet) error) func(*integration.FakeSet) error {
+	return func(clusterFakes *integration.FakeSet) error {
+		for _, verify := range verifiers {
+			if err := verify(clusterFakes); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 }
 
@@ -1138,6 +1224,24 @@ func BenchmarkRunOnceSteadyState(b *testing.B) {
 	s := scenario{
 		setup:       setupSteadyState(2000),
 		verify:      verifyToBeDeleted(0),
+		warmupLoops: 1,
+		config: func(opts *config.AutoscalingOptions) {
+			opts.ScaleDownEnabled = true
+			opts.ScaleDownDelayAfterAdd = 0
+			opts.NodeGroupDefaults.ScaleDownUnneededTime = 0
+		},
+	}
+	s.run(b)
+}
+
+// BenchmarkRunOnceSteadyStateDaemonSets measures a loop with nothing to do, after a first loop
+// on the same autoscaler, in a cluster with 400 node groups (all but one empty) and 50
+// DaemonSets: the fixed cost of building template nodes on every loop.
+func BenchmarkRunOnceSteadyStateDaemonSets(b *testing.B) {
+	const daemonSets = 50
+	s := scenario{
+		setup:       setupSteadyStateDaemonSets(100, 400, daemonSets),
+		verify:      verifyAll(verifyToBeDeleted(0), verifyDaemonSetsListed(daemonSets)),
 		warmupLoops: 1,
 		config: func(opts *config.AutoscalingOptions) {
 			opts.ScaleDownEnabled = true
