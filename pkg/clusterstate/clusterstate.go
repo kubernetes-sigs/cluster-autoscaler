@@ -73,6 +73,9 @@ type ScaleUpRequest struct {
 }
 
 // ScaleDownRequest contains information about the requested node deletion.
+//
+// Deprecated: ScaleDownRequest is no longer used by ClusterStateRegistry and
+// will be removed in a future release.
 type ScaleDownRequest struct {
 	// NodeName is the name of the node to be deleted.
 	NodeName string
@@ -124,12 +127,11 @@ type ClusterStateRegistry struct {
 	sync.Mutex
 	config                             ClusterStateRegistryConfig
 	scaleUpRequests                    map[string]*ScaleUpRequest // nodeGroupName -> ScaleUpRequest
-	scaleDownRequests                  []*ScaleDownRequest
 	nodes                              []*apiv1.Node
 	cloudProvider                      cloudprovider.CloudProvider
 	perNodeGroupReadiness              map[string]Readiness
 	totalReadiness                     Readiness
-	acceptableRanges                   map[string]AcceptableRange
+	acceptableRanges                   map[string]acceptableRange
 	unknownTargetSizes                 map[string]bool // Running node groups whose target size couldn't be determined in the last update.
 	incorrectNodeGroupSizes            map[string]IncorrectNodeGroupSize
 	unregisteredNodes                  map[string]UnregisteredNode
@@ -218,13 +220,12 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 
 	return &ClusterStateRegistry{
 		scaleUpRequests:                 make(map[string]*ScaleUpRequest),
-		scaleDownRequests:               make([]*ScaleDownRequest, 0),
 		nodes:                           make([]*apiv1.Node, 0),
 		templateNodeInfoRegistry:        templateNodeInfoRegistry,
 		cloudProvider:                   cloudProvider,
 		config:                          registryOpts.config,
 		perNodeGroupReadiness:           make(map[string]Readiness),
-		acceptableRanges:                make(map[string]AcceptableRange),
+		acceptableRanges:                make(map[string]acceptableRange),
 		incorrectNodeGroupSizes:         make(map[string]IncorrectNodeGroupSize),
 		unregisteredNodes:               make(map[string]UnregisteredNode),
 		deletedNodes:                    make(map[string]struct{}),
@@ -243,7 +244,7 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 
 // NewNotifiedClusterStateRegistry creates a new ClusterStateRegistry and registers it with scaleStateNotifier.
 // This registers the newly created ClusterStateRegistry as new NodeGroupChangeObserver to scaleStateNotifier,
-// enabling it to receive notifications about scale up and scale down events (e.g., failed scale ups).
+// enabling it to receive notifications about scale-up events (e.g., failed scale-ups).
 func NewNotifiedClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecorder *utils.LogEventRecorder, backoff backoff.Backoff, nodeGroupConfigProcessor nodegroupconfig.NodeGroupConfigProcessor, templateNodeInfoRegistry TemplateNodeInfoRegistry, opts ...Option) *ClusterStateRegistry {
 	csr := NewClusterStateRegistry(cloudProvider, logRecorder, backoff, nodeGroupConfigProcessor, templateNodeInfoRegistry, opts...)
 	csr.scaleStateNotifier.Register(csr)
@@ -327,18 +328,9 @@ func (csr *ClusterStateRegistry) registerOrUpdateScaleUpNoLock(ctx context.Conte
 	}
 }
 
-// RegisterScaleDown registers node scale down.
-func (csr *ClusterStateRegistry) RegisterScaleDown(nodeGroup cloudprovider.NodeGroup,
-	nodeName string, currentTime time.Time, expectedDeleteTime time.Time) {
-	request := &ScaleDownRequest{
-		NodeGroup:          nodeGroup,
-		NodeName:           nodeName,
-		Time:               currentTime,
-		ExpectedDeleteTime: expectedDeleteTime,
-	}
-	csr.Lock()
-	defer csr.Unlock()
-	csr.scaleDownRequests = append(csr.scaleDownRequests, request)
+// RegisterScaleDown is a no-op retained to satisfy nodegroupchange.NodeGroupChangeObserver.
+// ClusterStateRegistry does not track individual scale-down requests.
+func (csr *ClusterStateRegistry) RegisterScaleDown(_ cloudprovider.NodeGroup, _ string, _ time.Time, _ time.Time) {
 }
 
 type failedScaleUp struct {
@@ -397,13 +389,6 @@ func (csr *ClusterStateRegistry) updateScaleRequests(ctx context.Context, curren
 		}
 	}
 
-	newScaleDownRequests := make([]*ScaleDownRequest, 0)
-	for _, scaleDownRequest := range csr.scaleDownRequests {
-		if scaleDownRequest.ExpectedDeleteTime.After(currentTime) {
-			newScaleDownRequests = append(newScaleDownRequests, scaleDownRequest)
-		}
-	}
-	csr.scaleDownRequests = newScaleDownRequests
 	return failedScaleUps
 }
 
@@ -508,7 +493,7 @@ func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context,
 	return failedScaleUps
 }
 
-// Recalculate cluster state after scale-ups or scale-downs were registered.
+// Recalculate recalculates cluster state after scale-ups or scale-downs.
 func (csr *ClusterStateRegistry) Recalculate(ctx context.Context) {
 	logger := klog.FromContext(ctx)
 	targetSizes, err := getTargetSizes(ctx, csr.cloudProvider)
@@ -568,7 +553,7 @@ func (csr *ClusterStateRegistry) IsNodeGroupHealthy(ctx context.Context, nodeGro
 	readiness, found := csr.perNodeGroupReadiness[nodeGroupName]
 	if !found {
 		// No nodes but target == 0 or just scaling up.
-		if acceptable.CurrentTarget == 0 || (acceptable.MinNodes == 0 && acceptable.CurrentTarget > 0) {
+		if acceptable.currentTarget == 0 || (acceptable.minNodes == 0 && acceptable.currentTarget > 0) {
 			return true
 		}
 		logger.V(5).Info("Failed to find readiness information", "nodeGroupName", nodeGroupName)
@@ -577,10 +562,9 @@ func (csr *ClusterStateRegistry) IsNodeGroupHealthy(ctx context.Context, nodeGro
 
 	unjustifiedUnready := 0
 	// Too few nodes, something is missing. Below the expected node count.
-	if len(readiness.Ready)+len(readiness.Suspended) < acceptable.MinNodes {
-		unjustifiedUnready += acceptable.MinNodes - len(readiness.Ready) - len(readiness.Suspended)
+	if len(readiness.Ready)+len(readiness.Suspended) < acceptable.minNodes {
+		unjustifiedUnready += acceptable.minNodes - len(readiness.Ready) - len(readiness.Suspended)
 	}
-	// TODO: verify against max nodes as well.
 	if unjustifiedUnready > csr.config.OkTotalUnreadyCount &&
 		float64(unjustifiedUnready) > csr.config.MaxTotalUnreadyPercentage/100.0*
 			float64(len(readiness.Ready)+len(readiness.Unready)+len(readiness.NotStarted)+len(readiness.Suspended)) {
@@ -649,11 +633,11 @@ func (csr *ClusterStateRegistry) getUpcomingNodesInNodeGroup(ctx context.Context
 
 	readiness, found := csr.perNodeGroupReadiness[nodeGroupName]
 	if !found {
-		if acceptable.MinNodes != 0 {
+		if acceptable.minNodes != 0 {
 			// No need to warn if node group has size 0 (was scaled to 0 before).
 			logger.Info("Failed to find readiness information", "nodeGroupName", nodeGroupName)
 		}
-		return acceptable.CurrentTarget, true
+		return acceptable.currentTarget, true
 	}
 	// TODO: Unify the logic determining the input to calculateUpcomingNodesInNodeGroup() with GetUpcomingNodes().
 	return calculateUpcomingNodesInNodeGroup(readiness, acceptable), true
@@ -709,23 +693,20 @@ func (csr *ClusterStateRegistry) HasNodeGroupStartedScaleUp(nodeGroupName string
 	return found
 }
 
-// AcceptableRange contains information about acceptable size of a node group.
-type AcceptableRange struct {
-	// MinNodes is the minimum number of nodes in the group.
-	MinNodes int
-	// MaxNodes is the maximum number of nodes in the group.
-	MaxNodes int
-	// CurrentTarget is the current target size of the group.
-	CurrentTarget int
+// acceptableRange contains information about acceptable size of a node group.
+type acceptableRange struct {
+	// minNodes is the minimum number of nodes in the group.
+	minNodes int
+	// currentTarget is the current target size of the group.
+	currentTarget int
 }
 
 // updateAcceptableRanges updates cluster state registry with how many nodes can be in a cluster.
 // The function assumes that the nodeGroup.TargetSize() is the desired number of nodes.
-// So if there has been a recent scale up of size 5 then there should be between targetSize-5 and targetSize
-// nodes in ready state. In the same way, if there have been 3 nodes removed recently then
-// the expected number of ready nodes is between targetSize and targetSize + 3.
+// So if there has been a recent scale up of size 5 then there should be at least targetSize-5
+// nodes in ready state.
 func (csr *ClusterStateRegistry) updateAcceptableRanges(ctx context.Context, targetSize map[string]int) {
-	result := make(map[string]AcceptableRange)
+	result := make(map[string]acceptableRange)
 	// The target size of node groups for which it couldn't be determined must not be assumed to be 0, otherwise
 	// their scale-up requests would be considered fulfilled.
 	unknownTargetSizes := make(map[string]bool)
@@ -736,27 +717,18 @@ func (csr *ClusterStateRegistry) updateAcceptableRanges(ctx context.Context, tar
 			continue
 		}
 		readiness := csr.perNodeGroupReadiness[nodeGroup.Id()]
-		result[nodeGroup.Id()] = AcceptableRange{
-			MinNodes:      size - len(readiness.LongUnregistered),
-			MaxNodes:      size,
-			CurrentTarget: size,
+		result[nodeGroup.Id()] = acceptableRange{
+			minNodes:      size - len(readiness.LongUnregistered),
+			currentTarget: size,
 		}
 	}
 	for nodeGroupName, scaleUpRequest := range csr.scaleUpRequests {
 		if unknownTargetSizes[nodeGroupName] {
 			continue
 		}
-		acceptableRange := result[nodeGroupName]
-		acceptableRange.MinNodes -= scaleUpRequest.Increase
-		result[nodeGroupName] = acceptableRange
-	}
-	for _, scaleDownRequest := range csr.scaleDownRequests {
-		if unknownTargetSizes[scaleDownRequest.NodeGroup.Id()] {
-			continue
-		}
-		acceptableRange := result[scaleDownRequest.NodeGroup.Id()]
-		acceptableRange.MaxNodes++
-		result[scaleDownRequest.NodeGroup.Id()] = acceptableRange
+		accRange := result[nodeGroupName]
+		accRange.minNodes -= scaleUpRequest.Increase
+		result[nodeGroupName] = accRange
 	}
 	csr.acceptableRanges = result
 	csr.unknownTargetSizes = unknownTargetSizes
@@ -889,25 +861,25 @@ func (csr *ClusterStateRegistry) updateIncorrectNodeGroupSizes(ctx context.Conte
 	logger := klog.FromContext(ctx)
 	result := make(map[string]IncorrectNodeGroupSize)
 	for _, nodeGroup := range csr.getRunningNodeGroups(ctx) {
-		acceptableRange, found := csr.acceptableRanges[nodeGroup.Id()]
+		accRange, found := csr.acceptableRanges[nodeGroup.Id()]
 		if !found {
 			logger.Info("Acceptable range for node group not found", "nodeGroupId", nodeGroup.Id())
 			continue
 		}
 		readiness, found := csr.perNodeGroupReadiness[nodeGroup.Id()]
 		if !found {
-			// if MinNodes == 0 node group has been scaled to 0 and everything's fine
-			if acceptableRange.MinNodes != 0 {
+			// if minNodes == 0 node group has been scaled to 0 and everything's fine
+			if accRange.minNodes != 0 {
 				logger.Info("Readiness for node group not found", "nodeGroupId", nodeGroup.Id())
 			}
 			continue
 		}
 		unregisteredNodes := len(readiness.Unregistered) + len(readiness.LongUnregistered)
-		if len(readiness.Registered) > acceptableRange.CurrentTarget ||
-			len(readiness.Registered) < acceptableRange.CurrentTarget-unregisteredNodes {
+		if len(readiness.Registered) > accRange.currentTarget ||
+			len(readiness.Registered) < accRange.currentTarget-unregisteredNodes {
 			incorrect := IncorrectNodeGroupSize{
 				CurrentSize:   len(readiness.Registered),
-				ExpectedSize:  acceptableRange.CurrentTarget,
+				ExpectedSize:  accRange.currentTarget,
 				FirstObserved: currentTime,
 			}
 			existing, found := csr.incorrectNodeGroupSizes[nodeGroup.Id()]
@@ -1042,10 +1014,10 @@ func buildNodeCount(readiness Readiness) api.NodeCount {
 	}
 }
 
-func buildHealthStatusNodeGroup(isHealthy bool, readiness Readiness, acceptable AcceptableRange, minSize, maxSize int, lastStatus api.NodeGroupHealthCondition) api.NodeGroupHealthCondition {
+func buildHealthStatusNodeGroup(isHealthy bool, readiness Readiness, acceptable acceptableRange, minSize, maxSize int, lastStatus api.NodeGroupHealthCondition) api.NodeGroupHealthCondition {
 	condition := api.NodeGroupHealthCondition{
 		NodeCounts:          buildNodeCount(readiness),
-		CloudProviderTarget: acceptable.CurrentTarget,
+		CloudProviderTarget: acceptable.currentTarget,
 		MinSize:             minSize,
 		MaxSize:             maxSize,
 		LastProbeTime:       metav1.Time{Time: readiness.Time},
@@ -1063,7 +1035,7 @@ func buildHealthStatusNodeGroup(isHealthy bool, readiness Readiness, acceptable 
 	return condition
 }
 
-func (csr *ClusterStateRegistry) buildScaleUpStatusNodeGroup(ctx context.Context, nodeGroup cloudprovider.NodeGroup, readiness Readiness, acceptable AcceptableRange, now time.Time, lastStatus api.NodeGroupScaleUpCondition) api.NodeGroupScaleUpCondition {
+func (csr *ClusterStateRegistry) buildScaleUpStatusNodeGroup(ctx context.Context, nodeGroup cloudprovider.NodeGroup, readiness Readiness, acceptable acceptableRange, now time.Time, lastStatus api.NodeGroupScaleUpCondition) api.NodeGroupScaleUpCondition {
 	isScaleUpInProgress := csr.IsNodeGroupScalingUp(ctx, nodeGroup.Id())
 	scaleUpSafety := csr.NodeGroupScaleUpSafety(ctx, nodeGroup, now)
 	condition := api.NodeGroupScaleUpCondition{
@@ -1246,8 +1218,8 @@ func (csr *ClusterStateRegistry) GetUpcomingNodes(ctx context.Context) (upcoming
 
 // calculateUpcomingNodesInNodeGroup calculates how many upcoming Nodes there are in a given NodeGroup, based on the provided CSR tracking
 // objects for the NodeGroup.
-func calculateUpcomingNodesInNodeGroup(ngReadiness Readiness, ngAcceptableRange AcceptableRange) int {
-	return ngAcceptableRange.CurrentTarget - (len(ngReadiness.Ready) + len(ngReadiness.Unready) + len(ngReadiness.Suspended) + len(ngReadiness.LongUnregistered))
+func calculateUpcomingNodesInNodeGroup(ngReadiness Readiness, ngAcceptableRange acceptableRange) int {
+	return ngAcceptableRange.currentTarget - (len(ngReadiness.Ready) + len(ngReadiness.Unready) + len(ngReadiness.Suspended) + len(ngReadiness.LongUnregistered))
 }
 
 // getRunningNodeGroups returns running node groups, filters out upcoming ones.
@@ -1329,7 +1301,7 @@ func (csr *ClusterStateRegistry) GetAutoscaledNodesCount() (currentSize, targetS
 	defer csr.Unlock()
 
 	for _, accRange := range csr.acceptableRanges {
-		targetSize += accRange.CurrentTarget
+		targetSize += accRange.currentTarget
 	}
 	for _, readiness := range csr.perNodeGroupReadiness {
 		currentSize += len(readiness.Registered) - len(readiness.NotStarted)
