@@ -97,7 +97,8 @@ func (ds *GroupDeletionScheduler) scheduleDeletion(ctx context.Context, nodeInfo
 		return
 	}
 	if opts == nil {
-		opts = &config.NodeGroupAutoscalingOptions{}
+		ngOpts := config.DefaultNodeGroupAutoscalingOptions()
+		opts = &ngOpts
 	}
 
 	nodeDeleteResult := ds.prepareNodeForDeletion(ctx, nodeInfo, drain, force)
