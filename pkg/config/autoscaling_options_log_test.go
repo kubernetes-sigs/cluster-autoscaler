@@ -32,20 +32,14 @@ import (
 	logsapi "k8s.io/component-base/logs/api/v1"
 	logsjson "k8s.io/component-base/logs/json"
 	scheduler_config "k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/gce/localssdsize"
 )
 
 func testLogOptions(schedulerConfig *scheduler_config.KubeSchedulerConfiguration) AutoscalingOptions {
-	return AutoscalingOptions{
-		NodeGroupDefaults: NodeGroupAutoscalingOptions{ScaleDownUnneededTime: 10 * time.Minute},
-		MaxNodesTotal:     100,
-		ExpanderNames:     "least-waste",
-		SchedulerConfig:   schedulerConfig,
-		GCEOptions: GCEOptions{
-			ConcurrentRefreshes:      2,
-			LocalSSDDiskSizeProvider: localssdsize.NewSimpleLocalSSDProvider(),
-		},
-	}
+	opts := DefaultAutoscalingOptions()
+	opts.MaxNodesTotal = 100
+	opts.SchedulerConfig = schedulerConfig
+	opts.GCEOptions.ConcurrentRefreshes = 2
+	return opts
 }
 
 func TestLoggableAutoscalingOptionsString(t *testing.T) {
@@ -270,14 +264,11 @@ func TestStructLogFieldsAllTypes(t *testing.T) {
 
 func TestStructLogFieldsEdgeCases(t *testing.T) {
 	t.Run("non-finite floats", func(t *testing.T) {
-		opts := AutoscalingOptions{
-			NodeGroupDefaults: NodeGroupAutoscalingOptions{
-				ScaleDownUtilizationThreshold:    math.NaN(),
-				ScaleDownGpuUtilizationThreshold: math.Inf(1),
-			},
-			MaxTotalUnreadyPercentage: math.Inf(-1),
-			KubeClientOpts:            KubeClientOptions{KubeClientQPS: float32(math.NaN())},
-		}
+		opts := DefaultAutoscalingOptions()
+		opts.NodeGroupDefaults.ScaleDownUtilizationThreshold = math.NaN()
+		opts.NodeGroupDefaults.ScaleDownGpuUtilizationThreshold = math.Inf(1)
+		opts.MaxTotalUnreadyPercentage = math.Inf(-1)
+		opts.KubeClientOpts.KubeClientQPS = float32(math.NaN())
 		loggable := LoggableAutoscalingOptions(opts)
 
 		marshalled, err := json.Marshal(loggable.MarshalLog())
