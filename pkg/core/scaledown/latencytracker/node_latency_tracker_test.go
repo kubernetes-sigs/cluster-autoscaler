@@ -62,14 +62,14 @@ func TestNodeLatencyTracker_ScaleDownNotTriedSkipsTimeout(t *testing.T) {
 
 		time.Sleep(scaleDownNodeRemovalTimeout + time.Minute)
 		tracker.Process(ctx, &ca_context.AutoscalingContext{}, &status.ScaleDownStatus{Result: status.ScaleDownNotTried})
-		if tracker.unneededNodes["node1"].reported {
-			t.Fatalf("Process(ScaleDownNotTried) marked node1 reported before candidates were refreshed")
+		if tracker.unneededNodes["node1"].scaleDownTimeout {
+			t.Fatalf("Process(ScaleDownNotTried) marked node1 timed out before candidates were refreshed")
 		}
 
 		tracker.UpdateScaleDownCandidates(ctx, candidates, time.Now())
 		tracker.Process(ctx, &ca_context.AutoscalingContext{}, &status.ScaleDownStatus{Result: status.ScaleDownNoNodeDeleted})
-		if !tracker.unneededNodes["node1"].reported {
-			t.Fatalf("Process(ScaleDownNoNodeDeleted) did not mark timed-out node1 reported")
+		if !tracker.unneededNodes["node1"].scaleDownTimeout {
+			t.Fatalf("Process(ScaleDownNoNodeDeleted) did not mark timed-out node1 with scaleDownTimeout")
 		}
 	})
 }
@@ -88,7 +88,7 @@ func TestNodeLatencyTracker_SimulationLoop(t *testing.T) {
 		unremovableReason     map[string]simulator.UnremovableReason // Nodes failed to delete with specific reasons
 		nodeDeleteResults     map[string]status.NodeDeleteResult     // Node deletion results reported in this loop
 		wantTrackedNodes      []string                               // Expected internal state after this loop
-		wantReportedNodes     []string                               // Expected nodes marked reported after this loop
+		wantTimedOutNodes     []string                               // Expected nodes with scaleDownTimeout=true after this loop
 		wantThresholds        map[string]time.Duration               // Expected threshold values in internal state
 		wantScaleDownReasons  map[string]metrics.NodeScaleDownReason // Expected scaleDownReason values in internal state
 		wantLatestDelayReason map[string]string                      // Expected latestDelayReason values in internal state
@@ -306,7 +306,7 @@ func TestNodeLatencyTracker_SimulationLoop(t *testing.T) {
 			},
 		},
 		{
-			name: "Timeout boundary: marks reported only strictly past 60m past removalThreshold",
+			name: "Timeout boundary: marks scaleDownTimeout only strictly past 60m past removalThreshold",
 			steps: []step{
 				{
 					// Step 0: node1 becomes unneeded with a 10m threshold
@@ -324,12 +324,12 @@ func TestNodeLatencyTracker_SimulationLoop(t *testing.T) {
 					wantThresholds:   map[string]time.Duration{"node1": 10 * time.Minute},
 				},
 				{
-					// Step 2: 1s past 60m (latency = 60m1s > 3600s) -> marks reported while remaining tracked
+					// Step 2: 1s past 60m (latency = 60m1s > 3600s) -> marks scaleDownTimeout while remaining tracked
 					stepDuration:      time.Second,
 					unneededList:      []string{"node1"},
 					thresholds:        map[string]time.Duration{"node1": 10 * time.Minute},
 					wantTrackedNodes:  []string{"node1"},
-					wantReportedNodes: []string{"node1"},
+					wantTimedOutNodes: []string{"node1"},
 					wantThresholds:    map[string]time.Duration{"node1": 10 * time.Minute},
 				},
 				{
@@ -359,7 +359,7 @@ func TestNodeLatencyTracker_SimulationLoop(t *testing.T) {
 						"node1": {ResultType: status.NodeDeleteErrorFailedToMarkToBeDeleted},
 					},
 					wantTrackedNodes:      []string{"node1"},
-					wantReportedNodes:     []string{"node1"},
+					wantTimedOutNodes:     []string{"node1"},
 					wantScaleDownReasons:  map[string]metrics.NodeScaleDownReason{"node1": metrics.Underutilized},
 					wantLatestDelayReason: map[string]string{"node1": FailedToMarkToBeDeleted},
 				},
@@ -370,7 +370,7 @@ func TestNodeLatencyTracker_SimulationLoop(t *testing.T) {
 					wantTrackedNodes: []string{},
 				},
 				{
-					// Later in the same CA run, node enters a brand-new unneeded episode with reported=false
+					// Later in the same CA run, node enters a brand-new unneeded episode with scaleDownTimeout=false
 					stepDuration:     5 * time.Minute,
 					unneededList:     []string{"node1"},
 					wantTrackedNodes: []string{"node1"},
@@ -378,7 +378,7 @@ func TestNodeLatencyTracker_SimulationLoop(t *testing.T) {
 			},
 		},
 		{
-			name: "Threshold and scaleDownReason updates preserve reported=true after timeout",
+			name: "Threshold and scaleDownReason updates preserve scaleDownTimeout=true after timeout",
 			steps: []step{
 				{
 					unneededList:     []string{"node1"},
@@ -391,7 +391,7 @@ func TestNodeLatencyTracker_SimulationLoop(t *testing.T) {
 					unneededList:      []string{"node1"},
 					thresholds:        map[string]time.Duration{"node1": time.Minute},
 					wantTrackedNodes:  []string{"node1"},
-					wantReportedNodes: []string{"node1"},
+					wantTimedOutNodes: []string{"node1"},
 					wantThresholds:    map[string]time.Duration{"node1": time.Minute},
 				},
 				{
@@ -400,7 +400,7 @@ func TestNodeLatencyTracker_SimulationLoop(t *testing.T) {
 					thresholds:           map[string]time.Duration{"node1": 10 * time.Minute},
 					scaleDownReasons:     map[string]metrics.NodeScaleDownReason{"node1": metrics.Underutilized},
 					wantTrackedNodes:     []string{"node1"},
-					wantReportedNodes:    []string{"node1"},
+					wantTimedOutNodes:    []string{"node1"},
 					wantThresholds:       map[string]time.Duration{"node1": 10 * time.Minute},
 					wantScaleDownReasons: map[string]metrics.NodeScaleDownReason{"node1": metrics.Underutilized},
 				},
@@ -438,15 +438,15 @@ func TestNodeLatencyTracker_SimulationLoop(t *testing.T) {
 						t.Errorf("Step %d: incorrect tracked nodes:\ngot:  %v\nwant: %v", i, sets.List(gotTracked), sets.List(wantTracked))
 					}
 
-					gotReported := sets.New[string]()
+					gotTimedOut := sets.New[string]()
 					for nodeName, info := range tracker.unneededNodes {
-						if info.reported {
-							gotReported.Insert(nodeName)
+						if info.scaleDownTimeout {
+							gotTimedOut.Insert(nodeName)
 						}
 					}
-					wantReported := sets.New(step.wantReportedNodes...)
-					if !gotReported.Equal(wantReported) {
-						t.Errorf("Step %d: incorrect reported nodes:\ngot:  %v\nwant: %v", i, sets.List(gotReported), sets.List(wantReported))
+					wantTimedOut := sets.New(step.wantTimedOutNodes...)
+					if !gotTimedOut.Equal(wantTimedOut) {
+						t.Errorf("Step %d: incorrect timed-out nodes:\ngot:  %v\nwant: %v", i, sets.List(gotTimedOut), sets.List(wantTimedOut))
 					}
 
 					for _, nodeName := range step.wantTrackedNodes {

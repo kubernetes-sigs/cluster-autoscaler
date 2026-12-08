@@ -38,10 +38,9 @@ const (
 	// longer than this threshold will be logged at a more visible level
 	scaleDownLatencyLogThreshold = 3 * time.Minute
 
-	// scaleDownNodeRemovalTimeout is the removal latency threshold past which a
-	// still-unneeded node emits a one-time timeout sample (deleted="false").
-	// Set to 60m to match the 3600s highest finite bucket of
-	// node_removal_latency_seconds so timeout samples land in the +Inf bucket.
+	// scaleDownNodeRemovalTimeout is the removal latency past which a node emits
+	// a one-time deleted="false" timeout sample and stops emitting further samples.
+	// Matches the highest finite bucket of node_removal_latency_seconds.
 	scaleDownNodeRemovalTimeout = 60 * time.Minute
 
 	// FailedToMarkToBeDeleted is the delay reason recorded when a node's deletion
@@ -54,7 +53,11 @@ type unneededNodeState struct {
 	removalThreshold  time.Duration
 	latestDelayReason string
 	scaleDownReason   metrics.NodeScaleDownReason
-	reported          bool
+	// scaleDownTimeout marks that this node exceeded scaleDownNodeRemovalTimeout;
+	// no further metric samples are emitted while true. It starts false in
+	// UpdateScaleDownCandidates and is reset when recordAndCleanup deletes the
+	// entry (on scale-down or when dropped from UpdateScaleDownCandidates).
+	scaleDownTimeout bool
 }
 
 // NodeLatencyTracker keeps track of nodes that are marked as unneeded, when they became unneeded,
@@ -122,7 +125,7 @@ func (t *NodeLatencyTracker) Process(ctx context.Context, autoscalingCtx *ca_con
 }
 
 // reportTimedOutNodes emits a one-time deleted="false" timeout sample once an
-// unneeded node's latency past removalThreshold exceeds scaleDownNodeRemovalTimeout.
+// unneeded node's latency exceeds scaleDownNodeRemovalTimeout.
 func (t *NodeLatencyTracker) reportTimedOutNodes(ctx context.Context, result status.ScaleDownResult) {
 	// StaticAutoscaler.scaleDown defers Process before checking shouldScaleDown()
 	// (e.g. loops skipped by GracefulDegradation) or fetching candidates. Skip
@@ -136,12 +139,13 @@ func (t *NodeLatencyTracker) reportTimedOutNodes(ctx context.Context, result sta
 	now := time.Now()
 	for nodeName, info := range t.unneededNodes {
 		duration, latency := info.durations(now)
-		if info.reported || latency <= scaleDownNodeRemovalTimeout {
+		if info.scaleDownTimeout || latency <= scaleDownNodeRemovalTimeout {
 			continue
 		}
 		delayReason := info.delayReason()
 		metrics.UpdateScaleDownNodeRemovalLatency(false, delayReason, info.scaleDownReason, latency)
-		info.reported = true
+		// Keep tracking with scaleDownTimeout=true so subsequent loops don't restart or re-emit.
+		info.scaleDownTimeout = true
 		t.unneededNodes[nodeName] = info
 		logger.V(2).Info("Unneeded node exceeded removal latency timeout", "nodeName", nodeName, "unneededDuration", duration, "removalThreshold", info.removalThreshold, "delayReason", delayReason, "latency", latency)
 	}
@@ -157,7 +161,7 @@ func (t *NodeLatencyTracker) recordAndCleanup(ctx context.Context, nodeName stri
 	delete(t.unneededNodes, nodeName)
 
 	duration, latency := info.durations(time.Now())
-	if !info.reported && latency > 0 {
+	if !info.scaleDownTimeout && latency > 0 {
 		metrics.UpdateScaleDownNodeRemovalLatency(isRemoved, info.delayReason(), info.scaleDownReason, latency)
 	}
 	if isRemoved {
