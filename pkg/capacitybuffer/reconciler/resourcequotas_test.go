@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package controller
+package reconciler
 
 import (
 	"slices"
@@ -539,7 +539,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 				}
 			}
 
-			errs := allocator.Allocate("default", tt.buffers)
+			errs := allocator.allocate("default", tt.buffers, nil)
 			assert.Empty(t, errs)
 
 			for i, buffer := range tt.buffers {
@@ -954,21 +954,21 @@ func TestResourceQuotaAllocatorDeterministicQuotaOrder(t *testing.T) {
 				testutil.WithStatusPodTemplateGeneration(0),
 				testutil.WithStatusReplicas(5),
 			)
-			if errs := allocator.Allocate(namespace, []*v1.CapacityBuffer{freshBuf}); len(errs) != 0 {
-				t.Fatalf("Allocate(%q, [b-fresh]) errors = %v, want none", namespace, errs)
+			if errs := allocator.allocate(namespace, []*v1.CapacityBuffer{freshBuf}, nil); len(errs) != 0 {
+				t.Fatalf("allocate(%q, [b-fresh]) errors = %v, want none", namespace, errs)
 			}
 			if got := *freshBuf.Status.Replicas; got != 1 {
-				t.Errorf("Allocate(%q, [b-fresh]) replicas = %d, want 1", namespace, got)
+				t.Errorf("allocate(%q, [b-fresh]) replicas = %d, want 1", namespace, got)
 			}
 			cond := meta.FindStatusCondition(freshBuf.Status.Conditions, capacitybuffer.LimitedByQuotasCondition)
 			if cond == nil {
-				t.Fatalf("Allocate(%q, [b-fresh]) missing %q condition", namespace, capacitybuffer.LimitedByQuotasCondition)
+				t.Fatalf("allocate(%q, [b-fresh]) missing %q condition", namespace, capacitybuffer.LimitedByQuotasCondition)
 			}
 			if cond.Status != metav1.ConditionTrue {
-				t.Errorf("Allocate(%q, [b-fresh]) %s status = %q, want %q", namespace, capacitybuffer.LimitedByQuotasCondition, cond.Status, metav1.ConditionTrue)
+				t.Errorf("allocate(%q, [b-fresh]) %s status = %q, want %q", namespace, capacitybuffer.LimitedByQuotasCondition, cond.Status, metav1.ConditionTrue)
 			}
 			if cond.Message != wantMsg {
-				t.Errorf("Allocate(%q, [b-fresh]) %s message = %q, want %q", namespace, capacitybuffer.LimitedByQuotasCondition, cond.Message, wantMsg)
+				t.Errorf("allocate(%q, [b-fresh]) %s message = %q, want %q", namespace, capacitybuffer.LimitedByQuotasCondition, cond.Message, wantMsg)
 			}
 
 			steadyBuf := testutil.NewBuffer(
@@ -988,14 +988,14 @@ func TestResourceQuotaAllocatorDeterministicQuotaOrder(t *testing.T) {
 				},
 			}
 			wantStatus := *steadyBuf.Status.DeepCopy()
-			// Mimic Translate restoring desired replicas before Allocate runs on re-reconciliation.
+			// Mimic Reconciler restoring desired replicas before allocate runs on re-reconciliation.
 			steadyBuf.Status.Replicas = new(int32(5))
 
-			if errs := allocator.Allocate(namespace, []*v1.CapacityBuffer{steadyBuf}); len(errs) != 0 {
-				t.Fatalf("Allocate(%q, [b-steady]) errors = %v, want none", namespace, errs)
+			if errs := allocator.allocate(namespace, []*v1.CapacityBuffer{steadyBuf}, nil); len(errs) != 0 {
+				t.Fatalf("allocate(%q, [b-steady]) errors = %v, want none", namespace, errs)
 			}
 			if !apiequality.Semantic.DeepEqual(wantStatus, steadyBuf.Status) {
-				t.Errorf("Allocate(%q, [b-steady]) status diff (-want +got):\n%s", namespace, cmp.Diff(wantStatus, steadyBuf.Status))
+				t.Errorf("allocate(%q, [b-steady]) status diff (-want +got):\n%s", namespace, cmp.Diff(wantStatus, steadyBuf.Status))
 			}
 		})
 	}

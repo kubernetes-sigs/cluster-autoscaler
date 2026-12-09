@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package translator
+package reconciler
 
 import (
 	"testing"
@@ -27,7 +27,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
 )
 
-func TestGetPodTemplateFromSpec(t *testing.T) {
+func TestPodTemplateForBuffer(t *testing.T) {
 	testCases := []struct {
 		name   string
 		pts    *corev1.PodTemplateSpec
@@ -122,13 +122,13 @@ func TestGetPodTemplateFromSpec(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := getPodTemplateFromSpec(tc.pts, tc.buffer)
+			got := podTemplateForBuffer(tc.pts, tc.buffer)
 			assert.Equal(t, tc.want, got)
 		})
 	}
 }
 
-func TestGetPodTemplateSpecFromPod(t *testing.T) {
+func TestPodTemplateSpecFromPod(t *testing.T) {
 	testCases := []struct {
 		name string
 		pod  *corev1.Pod
@@ -219,7 +219,7 @@ func TestGetPodTemplateSpecFromPod(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := getPodTemplateSpecFromPod(tc.pod)
+			got := podTemplateSpecFromPod(tc.pod)
 			assert.Equal(t, tc.want, got)
 		})
 	}

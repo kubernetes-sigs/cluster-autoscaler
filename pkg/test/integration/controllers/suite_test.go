@@ -42,6 +42,7 @@ import (
 	cbctrl "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/controller"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/fakepods"
 	cbmetrics "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/metrics"
+	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/reconciler"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/utils"
 	cqctrl "sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas/capacityquota"
 )
@@ -63,6 +64,7 @@ var ctx context.Context
 var cancel context.CancelFunc
 var reconciliationCache *cbmetrics.ReconciliationCache
 var readyReplicasController *cbctrl.ReadyReplicasController
+var capacityBufferClient *cbclient.CapacityBufferClient
 var clock = clockutil.RealClock{}
 
 var _ = BeforeSuite(func() {
@@ -112,17 +114,19 @@ var _ = BeforeSuite(func() {
 	err = cqctrl.NewCapacityQuotaReconciler(mgr.GetClient(), cqctrl.ReconcilerOptions{NodeFilter: utils.VirtualKubeletNodeFilter{}}).SetupWithManager(mgr)
 	Expect(err).ToNot(HaveOccurred())
 
-	client, err := cbclient.NewCapacityBufferClientFromManager(mgr)
+	capacityBufferClient, err = cbclient.NewCapacityBufferClientFromManager(mgr)
 	Expect(err).NotTo(HaveOccurred())
 
 	resolver := fakepods.NewDryRunResolver(k8sClient)
 	reconciliationCache = cbmetrics.NewReconciliationCache()
 	controller := cbctrl.NewDefaultBufferController(
-		client,
-		resolver,
-		[]string{cbapi.ActiveProvisioningStrategy, ""},
-		reconciliationCache,
-		clock,
+		capacityBufferClient,
+		reconciler.Options{
+			FakePodResolver:     resolver,
+			Strategies:          []string{cbapi.ActiveProvisioningStrategy, ""},
+			ReconciliationCache: reconciliationCache,
+			Clock:               clock,
+		},
 	)
 	// Registers the buffer controller and the dynamic scalable ref watcher it owns.
 	err = controller.SetupWithManager(ctx, mgr)

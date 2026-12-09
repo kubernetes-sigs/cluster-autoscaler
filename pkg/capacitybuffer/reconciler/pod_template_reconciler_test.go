@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package translator
+package reconciler
 
 import (
 	"fmt"
@@ -37,7 +37,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/testutil"
 )
 
-func TestPodTemplateBufferTranslator(t *testing.T) {
+func TestPodTemplateReconciler(t *testing.T) {
 	registeredPodTemplate := &corev1.PodTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       testutil.SomePodTemplateRefName,
@@ -236,8 +236,10 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			resolver := fakepods.NewDefaultingResolver()
-			podTemplateBufferTranslator := NewPodTemplateBufferTranslator(fakeCapacityBuffersClient, resolver)
-			errors := podTemplateBufferTranslator.Translate(test.buffers)
+			rec := New(fakeCapacityBuffersClient, Options{
+				FakePodResolver: resolver,
+			})
+			_, errors := rec.reconcileBuffers(t.Context(), test.buffers)
 			assert.Equal(t, len(errors), test.expectedNumberOfErrors)
 			for i, buffer := range test.buffers {
 				wantStatus := test.expectedStatus[i]
@@ -249,7 +251,7 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 	}
 }
 
-func TestPodTemplateBufferTranslator_ManagedPodTemplate(t *testing.T) {
+func TestPodTemplateReconciler_ManagedPodTemplate(t *testing.T) {
 	bufferPodTemplate := testutil.NewPodTemplate(
 		testutil.WithPodTemplateName("test-pod-template"),
 		withResources(nil, corev1.ResourceList{
@@ -286,9 +288,11 @@ func TestPodTemplateBufferTranslator_ManagedPodTemplate(t *testing.T) {
 	fakeClient := fakeClient.NewSimpleClientset(bufferPodTemplate)
 	fakeCapacityBuffersClient, _ := cbclient.NewCapacityBufferClient(nil, fakeClient, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	resolver := fakepods.NewDefaultingResolver()
-	podTemplateBufferTranslator := NewPodTemplateBufferTranslator(fakeCapacityBuffersClient, resolver)
+	rec := New(fakeCapacityBuffersClient, Options{
+		FakePodResolver: resolver,
+	})
 	buffers := []*v1.CapacityBuffer{buffer}
-	errors := podTemplateBufferTranslator.Translate(buffers)
+	_, errors := rec.reconcileBuffers(t.Context(), buffers)
 	assert.Equal(t, 0, len(errors))
 
 	gotManagedPodTemplate, err := fakeClient.CoreV1().PodTemplates("default").Get(t.Context(), "capacitybuffer-test-buffer-pod-template", metav1.GetOptions{})

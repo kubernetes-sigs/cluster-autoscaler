@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package translator
+package reconciler
 
 import (
 	"testing"
@@ -37,7 +37,7 @@ import (
 
 const defaultNamespace = "default"
 
-func TestScalableObjectsTranslator(t *testing.T) {
+func TestScalableObjectsReconciler(t *testing.T) {
 	podTemplate1 := &corev1.PodTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "podTemp1",
@@ -262,8 +262,10 @@ func TestScalableObjectsTranslator(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			resolver := fakepods.NewDefaultingResolver()
-			translator := NewDefaultScalableObjectsTranslator(fakeCapacityBuffersClient, resolver)
-			errors := translator.Translate(test.buffers)
+			rec := New(fakeCapacityBuffersClient, Options{
+				FakePodResolver: resolver,
+			})
+			_, errors := rec.reconcileBuffers(t.Context(), test.buffers)
 			assert.Equal(t, test.expectedNumberOfErrors, len(errors))
 			for i, buffer := range test.buffers {
 				wantStatus := test.expectedStatus[i]

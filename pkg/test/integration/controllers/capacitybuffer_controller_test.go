@@ -58,7 +58,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 	createReconcileTrigger := func() *v1beta1.CapacityBuffer {
 		GinkgoHelper()
 		// An unmatched provisioning strategy still enqueues the namespace via informer
-		// Add/Delete handlers while keeping the dummy buffer out of Translate/Update.
+		// Add/Delete handlers while keeping the dummy buffer out of Reconciler.Reconcile.
 		trigger := &v1beta1.CapacityBuffer{
 			ObjectMeta: metav1.ObjectMeta{
 				GenerateName: "reconcile-trigger-",

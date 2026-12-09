@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package controller
+package reconciler
 
 import (
 	"fmt"
@@ -44,7 +44,7 @@ func newResourceQuotaAllocator(client *cbclient.CapacityBufferClient) *resourceQ
 	}
 }
 
-// Allocate limits the buffers' replicas if they exceed ResourceQuotas.
+// allocate limits the buffers' replicas if they exceed ResourceQuotas.
 //
 // The algorithm for allocating the quotas to the buffers is as follows:
 // - get resource quotas and buffers in the namespace
@@ -58,7 +58,7 @@ func newResourceQuotaAllocator(client *cbclient.CapacityBufferClient) *resourceQ
 //   - if number of allowed replicas < the current buffer's .Status.Replicas, add LimitedByQuota condition
 //     to the buffer and limit the buffer's .Status.Replicas
 //   - update usages by the buffers for matching quotas (which will be used when handling next buffers)
-func (r *resourceQuotaAllocator) Allocate(namespace string, buffers []*v1.CapacityBuffer) []error {
+func (r *resourceQuotaAllocator) allocate(namespace string, buffers []*v1.CapacityBuffer, templates map[string]*corev1.PodTemplate) []error {
 	quotas, err := r.client.ListResourceQuotas(namespace)
 	if err != nil {
 		return []error{fmt.Errorf("resourceQuotaAllocator: Failed to list resource quotas, error: %v", err)}
@@ -79,10 +79,14 @@ func (r *resourceQuotaAllocator) Allocate(namespace string, buffers []*v1.Capaci
 			continue
 		}
 
-		podTemplate, err := r.client.GetPodTemplate(buffer.Namespace, buffer.Status.PodTemplateRef.Name)
-		if err != nil {
-			klog.V(4).InfoS("resourceQuotaAllocator: Skipping buffer, pod template not found", "buffer", klog.KObj(buffer))
-			continue
+		podTemplate := templates[buffer.Name]
+		if podTemplate == nil {
+			var err error
+			podTemplate, err = r.client.GetPodTemplate(buffer.Namespace, buffer.Status.PodTemplateRef.Name)
+			if err != nil {
+				klog.V(4).InfoS("resourceQuotaAllocator: Skipping buffer, pod template not found", "buffer", klog.KObj(buffer))
+				continue
+			}
 		}
 		pod := podutils.GetPodFromTemplate(&podTemplate.Template)
 		pod.Namespace = buffer.Namespace

@@ -34,8 +34,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllertest"
 
 	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	scalableobject "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/reconciler/scalable_objects"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/testutil"
-	scalableobject "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/translators/scalable_objects"
 )
 
 // testVersion is the version every kind the rest mapper knows about is served under.
