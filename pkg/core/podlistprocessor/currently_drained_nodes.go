@@ -50,7 +50,7 @@ func currentlyDrainedPods(ctx context.Context, autoscalingCtx *ca_context.Autosc
 	for _, nodeName := range nodeNames {
 		nodeInfo, err := autoscalingCtx.ClusterSnapshot.GetNodeInfo(nodeName)
 		if err != nil {
-			logger.Info("Couldn't get node info, assuming the node got deleted already", "node", klog.KObj(nodeInfo.Node()), "err", err)
+			logger.Info("Couldn't get node info, assuming the node got deleted already", "node", nodeName, "err", err)
 			continue
 		}
 		for _, podInfo := range nodeInfo.Pods() {
