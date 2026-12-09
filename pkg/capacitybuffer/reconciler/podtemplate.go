@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package translators
+package reconciler
 
 import (
 	"context"
@@ -115,7 +115,7 @@ func podTemplateFromSpec(pts *corev1.PodTemplateSpec, buffer *apiv1.CapacityBuff
 	}
 }
 
-func getPodTemplateSpecFromPod(pod *corev1.Pod) *corev1.PodTemplateSpec {
+func podTemplateSpecFromPod(pod *corev1.Pod) *corev1.PodTemplateSpec {
 	p := pod.DeepCopy()
 	cleanUpServiceAccountVolume(p)
 	return &corev1.PodTemplateSpec{

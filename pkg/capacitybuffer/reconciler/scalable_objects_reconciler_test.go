@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package translators
+package reconciler
 
 import (
 	"testing"
@@ -41,7 +41,7 @@ import (
 
 const defaultNamespace = "default"
 
-func TestScalableObjectsTranslator(t *testing.T) {
+func TestScalableObjectsReconciler(t *testing.T) {
 	podTemplate1 := &corev1.PodTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "podTemp1",
@@ -285,8 +285,10 @@ func TestScalableObjectsTranslator(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			resolver := fakepods.NewDefaultingResolver()
-			translator := NewDefaultScalableObjectsTranslator(fakeCapacityBuffersClient, resolver)
-			errors := translator.Translate(test.buffers)
+			rec := New(fakeCapacityBuffersClient, Options{
+				FakePodResolver: resolver,
+			})
+			_, errors := rec.reconcileBuffers(t.Context(), test.buffers)
 			assert.Equal(t, test.expectedNumberOfErrors, len(errors))
 			for i, buffer := range test.buffers {
 				wantStatus := test.expectedStatus[i]
@@ -298,7 +300,7 @@ func TestScalableObjectsTranslator(t *testing.T) {
 	}
 }
 
-func TestScalableObjectsTranslator_SkipsAdoptionWhenLiveBufferDeleting(t *testing.T) {
+func TestScalableObjectsReconciler_SkipsAdoptionWhenLiveBufferDeleting(t *testing.T) {
 	now := metav1.NewTime(time.Unix(1700000000, 0))
 	managedName := "capacitybuffer-b1-uid-managed-pod-template"
 	replicaSet := &appsv1.ReplicaSet{
@@ -316,10 +318,10 @@ func TestScalableObjectsTranslator_SkipsAdoptionWhenLiveBufferDeleting(t *testin
 	liveDeleting.DeletionTimestamp = &now
 
 	fakeBuffers := buffersfake.NewSimpleClientset(liveDeleting)
-	fakeK8s := fakeclient.NewSimpleClientset(replicaSet, unownedManaged)
-	cbClient, err := cbclient.NewCapacityBufferClientFromClients(fakeBuffers, fakeK8s, nil, nil)
+	fakeK8s := fakeclient.NewSimpleClientset(unownedManaged)
+	cbClient, err := cbclient.NewCapacityBufferClient(fakeBuffers, fakeK8s, nil, nil, newSyncReplicaSetLister(t, replicaSet), nil, nil, nil, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("NewCapacityBufferClientFromClients() unexpected error: %v", err)
+		t.Fatalf("NewCapacityBufferClient() unexpected error: %v", err)
 	}
 	fakeK8s.ClearActions()
 
@@ -332,19 +334,21 @@ func TestScalableObjectsTranslator_SkipsAdoptionWhenLiveBufferDeleting(t *testin
 		testutil.GetConditionReady(),
 	)
 
-	translator := NewDefaultScalableObjectsTranslator(cbClient, fakepods.NewDefaultingResolver())
-	if errs := translator.Translate([]*v1.CapacityBuffer{staleCached}); len(errs) != 0 {
-		t.Fatalf("Translate() unexpected errors: %v", errs)
+	rec := New(cbClient, Options{
+		FakePodResolver: fakepods.NewDefaultingResolver(),
+	})
+	if _, errs := rec.reconcileBuffers(t.Context(), []*v1.CapacityBuffer{staleCached}); len(errs) != 0 {
+		t.Fatalf("reconcileBuffers() unexpected errors: %v", errs)
 	}
 	if !meta.IsStatusConditionPresentAndEqual(staleCached.Status.Conditions, capacitybuffer.ReadyForProvisioningCondition, metav1.ConditionTrue) {
-		t.Errorf("Translate() unexpectedly modified status conditions: %+v", staleCached.Status.Conditions)
+		t.Errorf("reconcileBuffers() unexpectedly modified status conditions: %+v", staleCached.Status.Conditions)
 	}
 	if diff := cmp.Diff(&v1.LocalObjectRef{Name: managedName}, staleCached.Status.PodTemplateRef); diff != "" {
-		t.Errorf("Translate() unexpectedly modified status.podTemplateRef (-want +got):\n%s", diff)
+		t.Errorf("reconcileBuffers() unexpectedly modified status.podTemplateRef (-want +got):\n%s", diff)
 	}
 	for _, action := range fakeK8s.Actions() {
 		if action.GetVerb() == "update" || action.GetVerb() == "create" {
-			t.Errorf("Translate() performed unexpected write action: %+v", action)
+			t.Errorf("reconcileBuffers() performed unexpected write action: %+v", action)
 		}
 	}
 }

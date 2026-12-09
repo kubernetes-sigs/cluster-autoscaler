@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package translators
+package reconciler
 
 import (
 	"fmt"
@@ -41,7 +41,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/testutil"
 )
 
-func TestPodTemplateBufferTranslator(t *testing.T) {
+func TestPodTemplateReconciler(t *testing.T) {
 	registeredPodTemplate := &corev1.PodTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       testutil.SomePodTemplateRefName,
@@ -256,8 +256,10 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			resolver := fakepods.NewDefaultingResolver()
-			podTemplateBufferTranslator := NewPodTemplateBufferTranslator(fakeCapacityBuffersClient, resolver)
-			errors := podTemplateBufferTranslator.Translate(test.buffers)
+			rec := New(fakeCapacityBuffersClient, Options{
+				FakePodResolver: resolver,
+			})
+			_, errors := rec.reconcileBuffers(t.Context(), test.buffers)
 			assert.Equal(t, len(errors), test.expectedNumberOfErrors)
 			for i, buffer := range test.buffers {
 				wantStatus := test.expectedStatus[i]
@@ -268,11 +270,11 @@ func TestPodTemplateBufferTranslator(t *testing.T) {
 		})
 	}
 	if _, err := fakeClient.CoreV1().PodTemplates("default").Get(t.Context(), "capacitybuffer-terminating-uid-managed-pod-template", metav1.GetOptions{}); err == nil {
-		t.Errorf("Translate() unexpectedly created managed PodTemplate for terminating CapacityBuffer")
+		t.Errorf("reconcileBuffers() unexpectedly created managed PodTemplate for terminating CapacityBuffer")
 	}
 }
 
-func TestPodTemplateBufferTranslator_ManagedPodTemplate(t *testing.T) {
+func TestPodTemplateReconciler_ManagedPodTemplate(t *testing.T) {
 	bufferPodTemplate := testutil.NewPodTemplate(
 		testutil.WithPodTemplateName("test-pod-template"),
 		withResources(nil, corev1.ResourceList{
@@ -310,9 +312,11 @@ func TestPodTemplateBufferTranslator_ManagedPodTemplate(t *testing.T) {
 	fakeClient := fakeClient.NewSimpleClientset(bufferPodTemplate)
 	fakeCapacityBuffersClient, _ := cbclient.NewCapacityBufferClient(nil, fakeClient, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	resolver := fakepods.NewDefaultingResolver()
-	podTemplateBufferTranslator := NewPodTemplateBufferTranslator(fakeCapacityBuffersClient, resolver)
+	rec := New(fakeCapacityBuffersClient, Options{
+		FakePodResolver: resolver,
+	})
 	buffers := []*v1.CapacityBuffer{buffer}
-	errors := podTemplateBufferTranslator.Translate(buffers)
+	_, errors := rec.reconcileBuffers(t.Context(), buffers)
 	assert.Equal(t, 0, len(errors))
 
 	gotManagedPodTemplate, err := fakeClient.CoreV1().PodTemplates("default").Get(t.Context(), "capacitybuffer-test-buffer-uid-managed-pod-template", metav1.GetOptions{})
@@ -322,7 +326,7 @@ func TestPodTemplateBufferTranslator_ManagedPodTemplate(t *testing.T) {
 	}
 }
 
-func TestPodTemplateBufferTranslator_PodTemplateRefValidation(t *testing.T) {
+func TestPodTemplateReconciler_PodTemplateRefValidation(t *testing.T) {
 	siblingManaged := testutil.NewPodTemplate(
 		testutil.WithPodTemplateName("capacitybuffer-other-uid-managed-pod-template"),
 		func(pt *corev1.PodTemplate) {
@@ -398,21 +402,23 @@ func TestPodTemplateBufferTranslator_PodTemplateRefValidation(t *testing.T) {
 				testutil.WithReplicas(2),
 				testutil.WithActiveProvisioningStrategy(),
 			)
-			translator := NewPodTemplateBufferTranslator(cbClient, fakepods.NewDefaultingResolver())
-			if errs := translator.Translate([]*v1.CapacityBuffer{buffer}); len(errs) != 0 {
-				t.Fatalf("Translate(%q) unexpected errors: %v", tc.podTemplateRef, errs)
+			rec := New(cbClient, Options{
+				FakePodResolver: fakepods.NewDefaultingResolver(),
+			})
+			if _, errs := rec.reconcileBuffers(t.Context(), []*v1.CapacityBuffer{buffer}); len(errs) != 0 {
+				t.Fatalf("reconcileBuffers(%q) unexpected errors: %v", tc.podTemplateRef, errs)
 			}
 			if diff := cmp.Diff(tc.wantManagedRef, buffer.Status.PodTemplateRef); diff != "" {
-				t.Errorf("Translate(%q) status.podTemplateRef diff (-want +got):\n%s", tc.podTemplateRef, diff)
+				t.Errorf("reconcileBuffers(%q) status.podTemplateRef diff (-want +got):\n%s", tc.podTemplateRef, diff)
 			}
 			if !meta.IsStatusConditionPresentAndEqual(buffer.Status.Conditions, capacitybuffer.ReadyForProvisioningCondition, tc.wantReady) {
-				t.Errorf("Translate(%q) conditions = %+v, want %s=%s", tc.podTemplateRef, buffer.Status.Conditions, capacitybuffer.ReadyForProvisioningCondition, tc.wantReady)
+				t.Errorf("reconcileBuffers(%q) conditions = %+v, want %s=%s", tc.podTemplateRef, buffer.Status.Conditions, capacitybuffer.ReadyForProvisioningCondition, tc.wantReady)
 			}
 		})
 	}
 }
 
-func TestPodTemplateBufferTranslator_SkipsAdoptionWhenLiveBufferDeleting(t *testing.T) {
+func TestPodTemplateReconciler_SkipsAdoptionWhenLiveBufferDeleting(t *testing.T) {
 	now := metav1.NewTime(time.Unix(1700000000, 0))
 	managedName := "capacitybuffer-uid-1-managed-pod-template"
 	sourcePT := testutil.NewPodTemplate(testutil.WithPodTemplateName("source-pt"))
@@ -427,9 +433,9 @@ func TestPodTemplateBufferTranslator_SkipsAdoptionWhenLiveBufferDeleting(t *test
 	)
 	fakeBuffers := buffersfake.NewSimpleClientset(liveDeleting)
 	fakeK8s := fakeClient.NewSimpleClientset(sourcePT, unownedManaged)
-	cbClient, err := cbclient.NewCapacityBufferClientFromClients(fakeBuffers, fakeK8s, nil, nil)
+	cbClient, err := cbclient.NewCapacityBufferClient(fakeBuffers, fakeK8s, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("NewCapacityBufferClientFromClients() unexpected error: %v", err)
+		t.Fatalf("NewCapacityBufferClient() unexpected error: %v", err)
 	}
 	fakeK8s.ClearActions()
 
@@ -448,19 +454,21 @@ func TestPodTemplateBufferTranslator_SkipsAdoptionWhenLiveBufferDeleting(t *test
 		testutil.GetConditionReady(),
 	)
 
-	translator := NewPodTemplateBufferTranslator(cbClient, fakepods.NewDefaultingResolver())
-	if errs := translator.Translate([]*v1.CapacityBuffer{staleCached}); len(errs) != 0 {
-		t.Fatalf("Translate() unexpected errors: %v", errs)
+	rec := New(cbClient, Options{
+		FakePodResolver: fakepods.NewDefaultingResolver(),
+	})
+	if _, errs := rec.reconcileBuffers(t.Context(), []*v1.CapacityBuffer{staleCached}); len(errs) != 0 {
+		t.Fatalf("reconcileBuffers() unexpected errors: %v", errs)
 	}
 	if !meta.IsStatusConditionPresentAndEqual(staleCached.Status.Conditions, capacitybuffer.ReadyForProvisioningCondition, metav1.ConditionTrue) {
-		t.Errorf("Translate() unexpectedly modified status conditions: %+v", staleCached.Status.Conditions)
+		t.Errorf("reconcileBuffers() unexpectedly modified status conditions: %+v", staleCached.Status.Conditions)
 	}
 	if diff := cmp.Diff(&v1.LocalObjectRef{Name: managedName}, staleCached.Status.PodTemplateRef); diff != "" {
-		t.Errorf("Translate() unexpectedly modified status.podTemplateRef (-want +got):\n%s", diff)
+		t.Errorf("reconcileBuffers() unexpectedly modified status.podTemplateRef (-want +got):\n%s", diff)
 	}
 	for _, action := range fakeK8s.Actions() {
 		if action.GetVerb() == "update" || action.GetVerb() == "create" {
-			t.Errorf("Translate() performed unexpected write action: %+v", action)
+			t.Errorf("reconcileBuffers() performed unexpected write action: %+v", action)
 		}
 	}
 }
