@@ -17,6 +17,10 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -30,7 +34,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	cbapi "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
+	cbctrl "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/controller"
+	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/fakepods"
 	cbmetrics "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/metrics"
+	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/reconciler"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/testutil"
 )
 
@@ -961,5 +968,113 @@ var _ = Describe("CapacityBuffer Controller", func() {
 
 			expectStatusStableAfterReconcile(reconciliationCache, initialBuf)
 		})
+
+		It("should keep ReadyForProvisioning=False status stable when a validator rejects a buffer and recover when allowed", func() {
+			const (
+				customStrategy    = "test.autoscaling.x-k8s.io/validator-rejection"
+				managedPTName     = "capacitybuffer-cb-validator-pod-template"
+				validatorRejectOp = "policy rejected buffer"
+			)
+
+			rejector := &toggleValidator{err: errors.New(validatorRejectOp)}
+			rejector.rejectActive.Store(true)
+
+			localCache := cbmetrics.NewReconciliationCache()
+			localCtrl := cbctrl.NewDefaultBufferController(
+				capacityBufferClient,
+				reconciler.Options{
+					FakePodResolver:     fakepods.NewDryRunResolver(k8sClient),
+					Strategies:          []string{customStrategy},
+					Validators:          []reconciler.Validator{rejector},
+					ReconciliationCache: localCache,
+					Clock:               clock,
+				},
+			)
+			ctrlCtx, ctrlCancel := context.WithCancel(ctx)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				defer GinkgoRecover()
+				Expect(localCtrl.Start(ctrlCtx)).To(Succeed())
+			})
+			DeferCleanup(func() {
+				ctrlCancel()
+				wg.Wait()
+			})
+
+			pt := testutil.NewPodTemplate(
+				testutil.WithPodTemplateName("pt-validator"),
+				testutil.WithNamespace[*corev1.PodTemplate](namespace),
+				testutil.WithPodTemplateResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}, nil),
+			)
+			_, err := k8sClient.CoreV1().PodTemplates(namespace).Create(ctx, pt, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			buf := testutil.NewBuffer(
+				testutil.WithName("cb-validator"),
+				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithPodTemplateRef("pt-validator"),
+				testutil.WithReplicas(1),
+			)
+			buf.Spec.ProvisioningStrategy = new(customStrategy)
+			_, err = buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, buf, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			var initialBuf *v1beta1.CapacityBuffer
+			By("waiting for ReadyForProvisioning=False without creating a managed PodTemplate")
+			Eventually(func(g Gomega) {
+				b, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, "cb-validator", metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				cond := meta.FindStatusCondition(b.Status.Conditions, cbapi.ReadyForProvisioningCondition)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Message).To(ContainSubstring(validatorRejectOp))
+				g.Expect(b.Status.PodTemplateRef).To(BeNil())
+				g.Expect(b.Status.ProvisioningStrategy).To(Equal(new(customStrategy)))
+				initialBuf = b
+			}).Should(Succeed())
+
+			_, err = k8sClient.CoreV1().PodTemplates(namespace).Get(ctx, managedPTName, metav1.GetOptions{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected no managed PodTemplate while rejected, got err: %v", err)
+
+			By("forcing re-reconciliation after the wall-clock second advances and verifying status stays unchanged")
+			expectStatusStableAfterReconcile(localCache, initialBuf)
+			initialCond := meta.FindStatusCondition(initialBuf.Status.Conditions, cbapi.ReadyForProvisioningCondition)
+
+			_, err = k8sClient.CoreV1().PodTemplates(namespace).Get(ctx, managedPTName, metav1.GetOptions{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected no managed PodTemplate after retry, got err: %v", err)
+
+			By("allowing the validator and verifying ReadyForProvisioning transitions to True and creates the managed PodTemplate")
+			rejector.rejectActive.Store(false)
+			triggerNamespaceReconcile()
+
+			Eventually(func(g Gomega) {
+				b, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, "cb-validator", metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				cond := meta.FindStatusCondition(b.Status.Conditions, cbapi.ReadyForProvisioningCondition)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(cond.LastTransitionTime.Time).To(BeTemporally(">", initialCond.LastTransitionTime.Time))
+				g.Expect(b.Status.PodTemplateRef).NotTo(BeNil())
+				g.Expect(b.Status.PodTemplateRef.Name).To(Equal(managedPTName))
+			}).Should(Succeed())
+
+			_, err = k8sClient.CoreV1().PodTemplates(namespace).Get(ctx, managedPTName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+		})
 	})
 })
+
+type toggleValidator struct {
+	rejectActive atomic.Bool
+	err          error
+}
+
+func (v *toggleValidator) Validate(_ *v1beta1.CapacityBuffer, podSpec *corev1.PodTemplateSpec) error {
+	if podSpec == nil {
+		return errors.New("expected resolved podSpec")
+	}
+	if v.rejectActive.Load() {
+		return v.err
+	}
+	return nil
+}
