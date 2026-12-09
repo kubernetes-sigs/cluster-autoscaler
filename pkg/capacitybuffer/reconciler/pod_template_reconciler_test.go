@@ -32,7 +32,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/fakepods"
 
 	"github.com/stretchr/testify/assert"
-	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	cbclient "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/client"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/testutil"
 )
@@ -73,161 +73,161 @@ func TestPodTemplateReconciler(t *testing.T) {
 	resourcesNotFoundMsg := "Buffer not ready for provisioning: couldn't get number of replicas for buffer: resources in configured limits not found in the pod template"
 	tests := []struct {
 		name                   string
-		buffers                []*v1.CapacityBuffer
-		expectedStatus         []*v1.CapacityBufferStatus
+		buffers                []*v1beta1.CapacityBuffer
+		expectedStatus         []*v1beta1.CapacityBufferStatus
 		expectedNumberOfErrors int
 	}{
 		{
 			name: "Test 1 buffer with pod template ref",
-			buffers: []*v1.CapacityBuffer{
-				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
+			buffers: []*v1beta1.CapacityBuffer{
+				testutil.GetPodTemplateRefBuffer(&v1beta1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Test 2 buffers with pod template ref",
-			buffers: []*v1.CapacityBuffer{
-				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
-				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: anotherRegisteredPodTemplate.Name}, &testutil.AnotherNumberOfReplicas),
+			buffers: []*v1beta1.CapacityBuffer{
+				testutil.GetPodTemplateRefBuffer(&v1beta1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
+				testutil.GetPodTemplateRefBuffer(&v1beta1.LocalObjectRef{Name: anotherRegisteredPodTemplate.Name}, &testutil.AnotherNumberOfReplicas),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.AnotherNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.AnotherNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Test 2 buffers one with not existing podTemplateRef",
-			buffers: []*v1.CapacityBuffer{
-				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
-				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: "randomRef"}, &testutil.AnotherNumberOfReplicas),
+			buffers: []*v1beta1.CapacityBuffer{
+				testutil.GetPodTemplateRefBuffer(&v1beta1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
+				testutil.GetPodTemplateRefBuffer(&v1beta1.LocalObjectRef{Name: "randomRef"}, &testutil.AnotherNumberOfReplicas),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
 				testutil.GetBufferStatus(nil, nil, nil, &testutil.ProvisioningStrategy, testutil.GetConditionNotReadyWithMessage(fmt.Sprintf(podTemplateNotFoundMsg, "randomRef"))),
 			},
 			expectedNumberOfErrors: 1,
 		},
 		{
 			name: "Test 2 buffers, one with no replicas",
-			buffers: []*v1.CapacityBuffer{
-				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
-				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: anotherRegisteredPodTemplate.Name}, nil),
+			buffers: []*v1beta1.CapacityBuffer{
+				testutil.GetPodTemplateRefBuffer(&v1beta1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
+				testutil.GetPodTemplateRefBuffer(&v1beta1.LocalObjectRef{Name: anotherRegisteredPodTemplate.Name}, nil),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, nil, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionNotReadyWithMessage(noReplicasMsg)),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, nil, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionNotReadyWithMessage(noReplicasMsg)),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Test 2 buffers, one with nil podTemplateRef",
-			buffers: []*v1.CapacityBuffer{
-				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
+			buffers: []*v1beta1.CapacityBuffer{
+				testutil.GetPodTemplateRefBuffer(&v1beta1.LocalObjectRef{Name: registeredPodTemplate.Name}, &testutil.SomeNumberOfReplicas),
 				testutil.GetPodTemplateRefBuffer(nil, &testutil.AnotherNumberOfReplicas),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, &testutil.SomeNumberOfReplicas, &zero, &testutil.ProvisioningStrategy, testutil.GetConditionReady()),
 				testutil.GetBufferStatus(nil, nil, nil, nil, nil),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Limits exist and no replicas, buffer filtered",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithLimits(&v1.LocalObjectRef{Name: podTemp4mem100cpu.Name}, nil, &v1.ResourceList{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithLimits(&v1beta1.LocalObjectRef{Name: podTemp4mem100cpu.Name}, nil, &v1beta1.ResourceList{
 					"memory": resource.MustParse("5Gi"),
 					"cpu":    resource.MustParse("200m"),
 				}),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
 
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 1),
+				getTestBufferStatusWithReplicas(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 1),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Limits exist and with higher replicas",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithLimits(&v1.LocalObjectRef{Name: podTemp4mem100cpu.Name}, ptr.To[int32](3), &v1.ResourceList{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithLimits(&v1beta1.LocalObjectRef{Name: podTemp4mem100cpu.Name}, ptr.To[int32](3), &v1beta1.ResourceList{
 					"memory": resource.MustParse("9Gi"),
 					"cpu":    resource.MustParse("200m"),
 				}),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 2),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				getTestBufferStatusWithReplicas(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 2),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Limits exist and with lower replicas",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithLimits(&v1.LocalObjectRef{Name: podTemp4mem100cpu.Name}, ptr.To[int32](1), &v1.ResourceList{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithLimits(&v1beta1.LocalObjectRef{Name: podTemp4mem100cpu.Name}, ptr.To[int32](1), &v1beta1.ResourceList{
 					"memory": resource.MustParse("9Gi"),
 					"cpu":    resource.MustParse("200m"),
 				}),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 1),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				getTestBufferStatusWithReplicas(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 1),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Limits with gpu resource",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithLimits(&v1.LocalObjectRef{Name: podTemp4gpu.Name}, ptr.To[int32](5), &v1.ResourceList{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithLimits(&v1beta1.LocalObjectRef{Name: podTemp4gpu.Name}, ptr.To[int32](5), &v1beta1.ResourceList{
 					"memory":         resource.MustParse("100Gi"),
 					"cpu":            resource.MustParse("5000m"),
 					"nvidia.com/gpu": resource.MustParse("10"),
 				}),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 2),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				getTestBufferStatusWithReplicas(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 2),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Limits less than pod template requested resources",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithLimits(&v1.LocalObjectRef{Name: podTemp4gpu.Name}, ptr.To[int32](5), &v1.ResourceList{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithLimits(&v1beta1.LocalObjectRef{Name: podTemp4gpu.Name}, ptr.To[int32](5), &v1beta1.ResourceList{
 					"memory":         resource.MustParse("100Gi"),
 					"cpu":            resource.MustParse("5000m"),
 					"nvidia.com/gpu": resource.MustParse("2"),
 				}),
-				getTestBufferWithLimits(&v1.LocalObjectRef{Name: podTemp8mem200cpu.Name}, ptr.To[int32](3), &v1.ResourceList{
+				getTestBufferWithLimits(&v1beta1.LocalObjectRef{Name: podTemp8mem200cpu.Name}, ptr.To[int32](3), &v1beta1.ResourceList{
 					"cpu": resource.MustParse("100m"),
 				}),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 0),
-				getTestBufferStatusWithReplicas(&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 0),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				getTestBufferStatusWithReplicas(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 0),
+				getTestBufferStatusWithReplicas(&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, 0),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Defined limits doesn't have any of the resources in pod template",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithLimits(&v1.LocalObjectRef{Name: podTemp4mem100cpu.Name}, ptr.To[int32](3), &v1.ResourceList{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithLimits(&v1beta1.LocalObjectRef{Name: podTemp4mem100cpu.Name}, ptr.To[int32](3), &v1beta1.ResourceList{
 					"nvidia.com/gpu": resource.MustParse("100m"),
 				}),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
 				testutil.GetBufferStatus(
-					&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, nil, ptr.To[int64](0), &testutil.ProvisioningStrategy, testutil.GetConditionNotReadyWithMessage(resourcesNotFoundMsg)),
+					&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, nil, ptr.To[int64](0), &testutil.ProvisioningStrategy, testutil.GetConditionNotReadyWithMessage(resourcesNotFoundMsg)),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Replicas set to MaxInt32",
-			buffers: []*v1.CapacityBuffer{
-				testutil.GetPodTemplateRefBuffer(&v1.LocalObjectRef{Name: registeredPodTemplate.Name}, ptr.To[int32](math.MaxInt32)),
+			buffers: []*v1beta1.CapacityBuffer{
+				testutil.GetPodTemplateRefBuffer(&v1beta1.LocalObjectRef{Name: registeredPodTemplate.Name}, ptr.To[int32](math.MaxInt32)),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
 				testutil.GetBufferStatus(
-					&v1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, ptr.To[int32](math.MaxInt32), ptr.To[int64](0), &testutil.ProvisioningStrategy, testutil.GetConditionReady(),
+					&v1beta1.LocalObjectRef{Name: "capacitybuffer--pod-template"}, ptr.To[int32](math.MaxInt32), ptr.To[int64](0), &testutil.ProvisioningStrategy, testutil.GetConditionReady(),
 				),
 			},
 			expectedNumberOfErrors: 0,
@@ -291,7 +291,7 @@ func TestPodTemplateReconciler_ManagedPodTemplate(t *testing.T) {
 	rec := New(fakeCapacityBuffersClient, Options{
 		FakePodResolver: resolver,
 	})
-	buffers := []*v1.CapacityBuffer{buffer}
+	buffers := []*v1beta1.CapacityBuffer{buffer}
 	_, errors := rec.reconcileBuffers(t.Context(), buffers)
 	assert.Equal(t, 0, len(errors))
 
@@ -317,7 +317,7 @@ func withResources(requests, limits corev1.ResourceList) func(*corev1.PodTemplat
 	}
 }
 
-func getTestBufferWithLimits(podTemplateRef *v1.LocalObjectRef, replicas *int32, limits *v1.ResourceList) *v1.CapacityBuffer {
+func getTestBufferWithLimits(podTemplateRef *v1beta1.LocalObjectRef, replicas *int32, limits *v1beta1.ResourceList) *v1beta1.CapacityBuffer {
 	opts := []testutil.BufferOption{testutil.WithActiveProvisioningStrategy()}
 	if podTemplateRef != nil {
 		opts = append(opts, testutil.WithPodTemplateRef(podTemplateRef.Name))
@@ -332,7 +332,7 @@ func getTestBufferWithLimits(podTemplateRef *v1.LocalObjectRef, replicas *int32,
 	return buffer
 }
 
-func getTestBufferStatusWithReplicas(podTemplateRef *v1.LocalObjectRef, replicas int32) *v1.CapacityBufferStatus {
+func getTestBufferStatusWithReplicas(podTemplateRef *v1beta1.LocalObjectRef, replicas int32) *v1beta1.CapacityBufferStatus {
 	return testutil.GetBufferStatus(podTemplateRef, &replicas, ptr.To[int64](0), &testutil.ProvisioningStrategy, testutil.GetConditionReady())
 }
 

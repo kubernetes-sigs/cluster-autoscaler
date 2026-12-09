@@ -19,10 +19,10 @@ package reconciler
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	apiv1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
 )
@@ -31,7 +31,7 @@ func TestPodTemplateForBuffer(t *testing.T) {
 	testCases := []struct {
 		name   string
 		pts    *corev1.PodTemplateSpec
-		buffer *apiv1.CapacityBuffer
+		buffer *v1beta1.CapacityBuffer
 		want   *corev1.PodTemplate
 	}{
 		{
@@ -45,7 +45,7 @@ func TestPodTemplateForBuffer(t *testing.T) {
 					Containers: []corev1.Container{{Name: "c1"}},
 				},
 			},
-			buffer: &apiv1.CapacityBuffer{
+			buffer: &v1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-buffer",
 					Namespace: "test-ns",
@@ -87,7 +87,7 @@ func TestPodTemplateForBuffer(t *testing.T) {
 					Containers: []corev1.Container{{Name: "c1"}},
 				},
 			},
-			buffer: &apiv1.CapacityBuffer{
+			buffer: &v1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "this-is-a-very-long-buffer-name-that-will-exceed-the-maximum-allowed-length-for-a-pod-template-name-which-is-two-hundred-and-fifty-three-characters-in-total-so-it-will-be-truncated-to-fit-the-limit-and-we-need-to-make-sure-it-does-not-exceed-the-limit-whatsoever",
 					Namespace: "test-ns",
@@ -123,7 +123,9 @@ func TestPodTemplateForBuffer(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := podTemplateForBuffer(tc.pts, tc.buffer)
-			assert.Equal(t, tc.want, got)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("podTemplateForBuffer() diff (-want +got):\n%s", diff)
+			}
 		})
 	}
 }
@@ -220,7 +222,9 @@ func TestPodTemplateSpecFromPod(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := podTemplateSpecFromPod(tc.pod)
-			assert.Equal(t, tc.want, got)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("podTemplateSpecFromPod() diff (-want +got):\n%s", diff)
+			}
 		})
 	}
 }

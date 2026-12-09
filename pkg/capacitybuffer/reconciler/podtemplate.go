@@ -21,7 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	apiv1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
 )
@@ -34,7 +34,7 @@ const (
 	maxBufferNameLen               = maxPodTemplateNameLength - len(podTemplateNamePrefix) - len(podTemplateNameSuffix)
 )
 
-func podTemplateName(buffer *apiv1.CapacityBuffer) string {
+func podTemplateName(buffer *v1beta1.CapacityBuffer) string {
 	bufferName := buffer.Name
 	// trim buffer name if the pod template name would exceed 253 chars, which is the max length for a k8s resource name
 	if len(bufferName) > maxBufferNameLen {
@@ -44,7 +44,7 @@ func podTemplateName(buffer *apiv1.CapacityBuffer) string {
 	return podTemplateNamePrefix + bufferName + podTemplateNameSuffix
 }
 
-func podTemplateForBuffer(pts *corev1.PodTemplateSpec, buffer *apiv1.CapacityBuffer) *corev1.PodTemplate {
+func podTemplateForBuffer(pts *corev1.PodTemplateSpec, buffer *v1beta1.CapacityBuffer) *corev1.PodTemplate {
 	return &corev1.PodTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podTemplateName(buffer),

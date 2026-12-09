@@ -22,7 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/utils/ptr"
 )
 
@@ -45,7 +45,7 @@ func TestGetBufferNumberOfPods(t *testing.T) {
 		name             string
 		replicas         *int32
 		percentage       *int32
-		limits           *v1.ResourceList
+		limits           *v1beta1.ResourceList
 		scalableReplicas *int32
 		expectedReplicas int32
 		expectError      bool
@@ -84,25 +84,25 @@ func TestGetBufferNumberOfPods(t *testing.T) {
 		{
 			name:             "Replicas and Limits (Limits smaller)",
 			replicas:         ptr.To[int32](25),
-			limits:           &v1.ResourceList{v1.ResourceName(corev1.ResourceCPU): resource.MustParse("20")},
+			limits:           &v1beta1.ResourceList{v1beta1.ResourceName(corev1.ResourceCPU): resource.MustParse("20")},
 			expectedReplicas: 20,
 		},
 		{
 			name:             "Replicas and Limits (Replicas smaller)",
 			replicas:         ptr.To[int32](15),
-			limits:           &v1.ResourceList{v1.ResourceName(corev1.ResourceCPU): resource.MustParse("20")},
+			limits:           &v1beta1.ResourceList{v1beta1.ResourceName(corev1.ResourceCPU): resource.MustParse("20")},
 			expectedReplicas: 15,
 		},
 		{
 			name:             "Percentage and Limits (Limits smaller)",
 			percentage:       ptr.To[int32](250), // 250% * 10 = 25
 			scalableReplicas: ptr.To[int32](10),
-			limits:           &v1.ResourceList{v1.ResourceName(corev1.ResourceCPU): resource.MustParse("20")},
+			limits:           &v1beta1.ResourceList{v1beta1.ResourceName(corev1.ResourceCPU): resource.MustParse("20")},
 			expectedReplicas: 20,
 		},
 		{
 			name:             "Only Limits",
-			limits:           &v1.ResourceList{v1.ResourceName(corev1.ResourceCPU): resource.MustParse("20")},
+			limits:           &v1beta1.ResourceList{v1beta1.ResourceName(corev1.ResourceCPU): resource.MustParse("20")},
 			expectedReplicas: 20,
 		},
 		{
@@ -118,8 +118,8 @@ func TestGetBufferNumberOfPods(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			buffer := &v1.CapacityBuffer{
-				Spec: v1.CapacityBufferSpec{
+			buffer := &v1beta1.CapacityBuffer{
+				Spec: v1beta1.CapacityBufferSpec{
 					Replicas:   tc.replicas,
 					Percentage: tc.percentage,
 					Limits:     tc.limits,
@@ -189,9 +189,9 @@ func TestCalculateMaxPodsFromLimits(t *testing.T) {
 		corev1.ResourceMemory: resource.MustParse("200Mi"),
 	}
 
-	limits := v1.ResourceList{
-		v1.ResourceName(corev1.ResourceCPU):    resource.MustParse("2"),
-		v1.ResourceName(corev1.ResourceMemory): resource.MustParse("2000Mi"),
+	limits := v1beta1.ResourceList{
+		v1beta1.ResourceName(corev1.ResourceCPU):    resource.MustParse("2"),
+		v1beta1.ResourceName(corev1.ResourceMemory): resource.MustParse("2000Mi"),
 	}
 
 	maxPods, err := calculateMaxPodsFromLimits(podRequests, limits)
