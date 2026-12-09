@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package reconciler resolves CapacityBuffer specs, materializes managed
-// PodTemplates, allocates namespace ResourceQuotas, and persists buffer status
-// updates.
+// Package reconciler resolves CapacityBuffer specs, runs policy validators,
+// materializes managed PodTemplates, allocates namespace ResourceQuotas, and
+// persists buffer status updates.
 package reconciler
 
 import (
@@ -38,6 +38,17 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/updater"
 )
 
+// Validator checks whether a resolved CapacityBuffer is allowed to be provisioned.
+// Returning a non-nil error marks the buffer ReadyForProvisioning=False and
+// requeues the namespace with backoff so validators reading unwatched external
+// caches can recover without waiting for the periodic resync.
+// Returned errors are written to ReadyForProvisioning.Message (user-facing) and
+// must be deterministic across retries to avoid redundant status updates.
+// Implementations must not mutate buffer or podSpec.
+type Validator interface {
+	Validate(ctx context.Context, buffer *v1beta1.CapacityBuffer, podSpec *corev1.PodTemplateSpec) error
+}
+
 // Options configures a CapacityBuffer Reconciler.
 type Options struct {
 	// FakePodResolver resolves defaulted fake Pods from pod templates (for example
@@ -47,6 +58,10 @@ type Options struct {
 	// Strategies lists the ProvisioningStrategy values this reconciler manages.
 	// An empty string matches buffers with an unset or empty spec.provisioningStrategy.
 	Strategies []string
+
+	// Validators run read-only policy checks against each resolved PodTemplateSpec
+	// before the managed PodTemplate is created or updated.
+	Validators []Validator
 
 	// Clock provides timestamps for ReconciliationCache updates. Defaults to clock.RealClock{}.
 	Clock clock.Clock
@@ -63,6 +78,7 @@ type Reconciler struct {
 	client                  *cbclient.CapacityBufferClient
 	strategyFilter          filter.Filter
 	resolvers               []resolver
+	validators              []Validator
 	quotaAllocator          *resourceQuotaAllocator
 	statusUpdater           updater.StatusUpdater
 	clock                   clock.Clock
@@ -79,6 +95,7 @@ func New(client *cbclient.CapacityBufferClient, opts Options) *Reconciler {
 		client:                  client,
 		strategyFilter:          filter.NewStrategyFilter(opts.Strategies),
 		resolvers:               defaultResolvers(client, opts.FakePodResolver),
+		validators:              opts.Validators,
 		quotaAllocator:          newResourceQuotaAllocator(client),
 		statusUpdater:           *updater.NewStatusUpdater(client),
 		clock:                   clk,
@@ -115,7 +132,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace string) error {
 		return filteredBuffers[i].CreationTimestamp.Before(&filteredBuffers[j].CreationTimestamp)
 	})
 
-	// Resolve, materialize managed PodTemplates, and compute replicas.
+	// Resolve, validate, materialize managed PodTemplates, and compute replicas.
 	managedTemplates, reconcileErrors := r.reconcileBuffers(ctx, filteredBuffers)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -214,6 +231,9 @@ func (r *Reconciler) preparePodTemplate(ctx context.Context, buffer *v1beta1.Cap
 	if resolved.PodTemplateSpec == nil {
 		return nil, nil, fmt.Errorf("resolver returned empty pod template spec for buffer %s/%s", buffer.Namespace, buffer.Name)
 	}
+	if err := r.validate(ctx, buffer, resolved.PodTemplateSpec); err != nil {
+		return nil, nil, err
+	}
 	managedPT, err := ensureManagedPodTemplate(ctx, r.client, buffer, resolved.PodTemplateSpec)
 	if err != nil {
 		if errors.Is(err, errBufferNotActive) {
@@ -232,6 +252,15 @@ func (r *Reconciler) resolve(ctx context.Context, buffer *v1beta1.CapacityBuffer
 		}
 	}
 	return nil, nil
+}
+
+func (r *Reconciler) validate(ctx context.Context, buffer *v1beta1.CapacityBuffer, podSpec *corev1.PodTemplateSpec) error {
+	for _, validator := range r.validators {
+		if err := validator.Validate(ctx, buffer, podSpec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *Reconciler) updateReconciliationTimeCache(buffers []*v1beta1.CapacityBuffer) {
