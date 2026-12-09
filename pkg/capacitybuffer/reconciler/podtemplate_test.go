@@ -24,11 +24,10 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	apiv1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	buffersfake "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned/fake"
 	fakeclient "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -43,7 +42,7 @@ func TestPodTemplateFromSpec(t *testing.T) {
 	testCases := []struct {
 		name   string
 		pts    *corev1.PodTemplateSpec
-		buffer *apiv1.CapacityBuffer
+		buffer *v1beta1.CapacityBuffer
 		want   *corev1.PodTemplate
 	}{
 		{
@@ -57,7 +56,7 @@ func TestPodTemplateFromSpec(t *testing.T) {
 					Containers: []corev1.Container{{Name: "c1"}},
 				},
 			},
-			buffer: &apiv1.CapacityBuffer{
+			buffer: &v1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-buffer",
 					Namespace: "test-ns",
@@ -99,7 +98,7 @@ func TestPodTemplateFromSpec(t *testing.T) {
 					Containers: []corev1.Container{{Name: "c1"}},
 				},
 			},
-			buffer: &apiv1.CapacityBuffer{
+			buffer: &v1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      longBufferName,
 					Namespace: "test-ns",
@@ -234,16 +233,18 @@ func TestPodTemplateSpecFromPod(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := podTemplateSpecFromPod(tc.pod)
-			assert.Equal(t, tc.want, got)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("podTemplateSpecFromPod() diff (-want +got):\n%s", diff)
+			}
 		})
 	}
 }
 
-func newManagedPodTemplateFixture(t *testing.T) (*apiv1.CapacityBuffer, *corev1.PodTemplateSpec, *corev1.PodTemplate, *corev1.PodTemplate) {
+func newManagedPodTemplateFixture(t *testing.T) (*v1beta1.CapacityBuffer, *corev1.PodTemplateSpec, *corev1.PodTemplate, *corev1.PodTemplate) {
 	t.Helper()
 	buffer := testutil.NewBuffer(
 		testutil.WithName("b1"),
-		testutil.WithUID[*apiv1.CapacityBuffer]("uid-1"),
+		testutil.WithUID[*v1beta1.CapacityBuffer]("uid-1"),
 	)
 	spec := &corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
@@ -379,8 +380,8 @@ func TestEnsureManagedPodTemplate_SkipsWhenLiveBufferInactive(t *testing.T) {
 			bufObjs: []runtime.Object{
 				testutil.NewBuffer(
 					testutil.WithName("b1"),
-					testutil.WithUID[*apiv1.CapacityBuffer]("uid-1"),
-					func(b *apiv1.CapacityBuffer) { b.DeletionTimestamp = &now },
+					testutil.WithUID[*v1beta1.CapacityBuffer]("uid-1"),
+					func(b *v1beta1.CapacityBuffer) { b.DeletionTimestamp = &now },
 				),
 			},
 		},
@@ -393,7 +394,7 @@ func TestEnsureManagedPodTemplate_SkipsWhenLiveBufferInactive(t *testing.T) {
 			bufObjs: []runtime.Object{
 				testutil.NewBuffer(
 					testutil.WithName("b1"),
-					testutil.WithUID[*apiv1.CapacityBuffer]("uid-2"),
+					testutil.WithUID[*v1beta1.CapacityBuffer]("uid-2"),
 				),
 			},
 		},

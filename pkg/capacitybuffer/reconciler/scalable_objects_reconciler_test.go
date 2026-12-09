@@ -29,7 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	buffersfake "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned/fake"
 	fakeclient "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
@@ -94,180 +94,180 @@ func TestScalableObjectsReconciler(t *testing.T) {
 	notReadyMsg := "Buffer not ready for provisioning: couldn't get number of replicas for buffer: replicas, percentage and limits are not defined"
 	tests := []struct {
 		name                   string
-		buffers                []*v1.CapacityBuffer
-		expectedStatus         []*v1.CapacityBufferStatus
+		buffers                []*v1beta1.CapacityBuffer
+		expectedStatus         []*v1beta1.CapacityBufferStatus
 		expectedNumberOfErrors int
 	}{
 		{
 			name: "no scalable ref",
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				getTestBufferWithScalableAttributes("", nil, nil, nil),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
 				testutil.GetBufferStatus(nil, nil, nil, nil, nil),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "A buffer referencing replica set with fixed number of replicas",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithScalableAttributes("buffer1", &v1.ScalableRef{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithScalableAttributes("buffer1", &v1beta1.ScalableRef{
 					Name:     "replicaSet1",
 					Kind:     "ReplicaSet",
 					APIGroup: "apps",
 				}, nil, ptr.To[int32](2)),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "A buffer referencing replica set with percentage 50%",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithScalableAttributes("buffer1", &v1.ScalableRef{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithScalableAttributes("buffer1", &v1beta1.ScalableRef{
 					Name:     "replicaSet1",
 					Kind:     "ReplicaSet",
 					APIGroup: "apps",
 				}, ptr.To[int32](50), nil),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](5), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](5), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "A buffer referencing replica set with percentage 200%",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithScalableAttributes("buffer1", &v1.ScalableRef{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithScalableAttributes("buffer1", &v1beta1.ScalableRef{
 					Name:     "replicaSet1",
 					Kind:     "ReplicaSet",
 					APIGroup: "apps",
 				}, ptr.To[int32](200), nil),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](20), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](20), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "A buffer referencing replica set with percentage 200% and replicas 15",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithScalableAttributes("buffer1", &v1.ScalableRef{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithScalableAttributes("buffer1", &v1beta1.ScalableRef{
 					Name:     "replicaSet1",
 					Kind:     "ReplicaSet",
 					APIGroup: "apps",
 				}, ptr.To[int32](200), ptr.To[int32](15)),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](20), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](20), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "A buffer referencing replica set with percentage 50% and replicas 15",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithScalableAttributes("buffer1", &v1.ScalableRef{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithScalableAttributes("buffer1", &v1beta1.ScalableRef{
 					Name:     "replicaSet1",
 					Kind:     "ReplicaSet",
 					APIGroup: "apps",
 				}, ptr.To[int32](50), ptr.To[int32](15)),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](15), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](15), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "A buffer referencing valid replica set with nil percentage and replicas",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithScalableAttributes("buffer1", &v1.ScalableRef{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithScalableAttributes("buffer1", &v1beta1.ScalableRef{
 					Name:     "replicaSet1",
 					Kind:     "ReplicaSet",
 					APIGroup: "apps",
 				}, nil, nil),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
 				testutil.GetBufferStatus(
-					&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, nil, ptr.To[int64](0), nil, testutil.GetConditionNotReadyWithMessage(notReadyMsg),
+					&v1beta1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, nil, ptr.To[int64](0), nil, testutil.GetConditionNotReadyWithMessage(notReadyMsg),
 				),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "A buffer referencing replica set with percentage 50% and limits",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithScalableAttributesAndLimits("buffer1", &v1.ScalableRef{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithScalableAttributesAndLimits("buffer1", &v1beta1.ScalableRef{
 					Name:     "replicaSetWithResources",
 					Kind:     "ReplicaSet",
 					APIGroup: "apps",
-				}, ptr.To[int32](50), nil, &v1.ResourceList{
+				}, ptr.To[int32](50), nil, &v1beta1.ResourceList{
 					"memory": resource.MustParse("9Gi"),
 					"cpu":    resource.MustParse("200m"),
 				}),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Limits exist and no replicas",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithScalableAttributesAndLimits("buffer1", &v1.ScalableRef{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithScalableAttributesAndLimits("buffer1", &v1beta1.ScalableRef{
 					Name:     "replicaSetWithResources",
 					Kind:     "ReplicaSet",
 					APIGroup: "apps",
-				}, nil, nil, &v1.ResourceList{
+				}, nil, nil, &v1beta1.ResourceList{
 					"memory": resource.MustParse("9Gi"),
 					"cpu":    resource.MustParse("200m"),
 				}),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Limits exist with smaller replicas",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithScalableAttributesAndLimits("buffer1", &v1.ScalableRef{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithScalableAttributesAndLimits("buffer1", &v1beta1.ScalableRef{
 					Name:     "replicaSetWithResources",
 					Kind:     "ReplicaSet",
 					APIGroup: "apps",
-				}, nil, ptr.To[int32](1), &v1.ResourceList{
+				}, nil, ptr.To[int32](1), &v1beta1.ResourceList{
 					"memory": resource.MustParse("9Gi"),
 					"cpu":    resource.MustParse("200m"),
 				}),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](1), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](1), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Limits exist with bigger replicas",
-			buffers: []*v1.CapacityBuffer{
-				getTestBufferWithScalableAttributesAndLimits("buffer1", &v1.ScalableRef{
+			buffers: []*v1beta1.CapacityBuffer{
+				getTestBufferWithScalableAttributesAndLimits("buffer1", &v1beta1.ScalableRef{
 					Name:     "replicaSetWithResources",
 					Kind:     "ReplicaSet",
 					APIGroup: "apps",
-				}, nil, ptr.To[int32](5), &v1.ResourceList{
+				}, nil, ptr.To[int32](5), &v1beta1.ResourceList{
 					"memory": resource.MustParse("9Gi"),
 					"cpu":    resource.MustParse("200m"),
 				}),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
+				testutil.GetBufferStatus(&v1beta1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
 		{
 			name: "Skips terminating scalableRef buffer",
-			buffers: []*v1.CapacityBuffer{
-				func() *v1.CapacityBuffer {
+			buffers: []*v1beta1.CapacityBuffer{
+				func() *v1beta1.CapacityBuffer {
 					now := metav1.NewTime(time.Unix(1700000000, 0))
-					b := getTestBufferWithScalableAttributes("terminating-scalable", &v1.ScalableRef{
+					b := getTestBufferWithScalableAttributes("terminating-scalable", &v1beta1.ScalableRef{
 						Name:     "replicaSet1",
 						Kind:     "ReplicaSet",
 						APIGroup: "apps",
@@ -276,7 +276,7 @@ func TestScalableObjectsReconciler(t *testing.T) {
 					return b
 				}(),
 			},
-			expectedStatus: []*v1.CapacityBufferStatus{
+			expectedStatus: []*v1beta1.CapacityBufferStatus{
 				testutil.GetBufferStatus(nil, nil, nil, nil, nil),
 			},
 			expectedNumberOfErrors: 0,
@@ -313,7 +313,7 @@ func TestScalableObjectsReconciler_SkipsAdoptionWhenLiveBufferDeleting(t *testin
 		},
 	}
 	unownedManaged := testutil.NewPodTemplate(testutil.WithPodTemplateName(managedName))
-	scalableRef := &v1.ScalableRef{Name: "replicaSet1", Kind: "ReplicaSet", APIGroup: "apps"}
+	scalableRef := &v1beta1.ScalableRef{Name: "replicaSet1", Kind: "ReplicaSet", APIGroup: "apps"}
 	liveDeleting := getTestBufferWithScalableAttributes("b1", scalableRef, nil, new(int32(2)))
 	liveDeleting.DeletionTimestamp = &now
 
@@ -327,7 +327,7 @@ func TestScalableObjectsReconciler_SkipsAdoptionWhenLiveBufferDeleting(t *testin
 
 	staleCached := getTestBufferWithScalableAttributes("b1", scalableRef, nil, new(int32(2)))
 	staleCached.Status = *testutil.GetBufferStatus(
-		&v1.LocalObjectRef{Name: managedName},
+		&v1beta1.LocalObjectRef{Name: managedName},
 		new(int32(2)),
 		new(int64(1)),
 		new(capacitybuffer.ActiveProvisioningStrategy),
@@ -337,13 +337,13 @@ func TestScalableObjectsReconciler_SkipsAdoptionWhenLiveBufferDeleting(t *testin
 	rec := New(cbClient, Options{
 		FakePodResolver: fakepods.NewDefaultingResolver(),
 	})
-	if _, errs := rec.reconcileBuffers(t.Context(), []*v1.CapacityBuffer{staleCached}); len(errs) != 0 {
+	if _, errs := rec.reconcileBuffers(t.Context(), []*v1beta1.CapacityBuffer{staleCached}); len(errs) != 0 {
 		t.Fatalf("reconcileBuffers() unexpected errors: %v", errs)
 	}
 	if !meta.IsStatusConditionPresentAndEqual(staleCached.Status.Conditions, capacitybuffer.ReadyForProvisioningCondition, metav1.ConditionTrue) {
 		t.Errorf("reconcileBuffers() unexpectedly modified status conditions: %+v", staleCached.Status.Conditions)
 	}
-	if diff := cmp.Diff(&v1.LocalObjectRef{Name: managedName}, staleCached.Status.PodTemplateRef); diff != "" {
+	if diff := cmp.Diff(&v1beta1.LocalObjectRef{Name: managedName}, staleCached.Status.PodTemplateRef); diff != "" {
 		t.Errorf("reconcileBuffers() unexpectedly modified status.podTemplateRef (-want +got):\n%s", diff)
 	}
 	for _, action := range fakeK8s.Actions() {
@@ -353,14 +353,14 @@ func TestScalableObjectsReconciler_SkipsAdoptionWhenLiveBufferDeleting(t *testin
 	}
 }
 
-func getTestBufferWithScalableAttributesAndLimits(bufferName string, scalableRef *v1.ScalableRef, percentage *int32, replicas *int32, limits *v1.ResourceList) *v1.CapacityBuffer {
+func getTestBufferWithScalableAttributesAndLimits(bufferName string, scalableRef *v1beta1.ScalableRef, percentage *int32, replicas *int32, limits *v1beta1.ResourceList) *v1beta1.CapacityBuffer {
 	buffer := getTestBufferWithScalableAttributes(bufferName, scalableRef, percentage, replicas)
 	buffer.Spec.Limits = limits
 	return buffer
 }
 
-func getTestBufferWithScalableAttributes(bufferName string, scalableRef *v1.ScalableRef, percentage *int32, replicas *int32) *v1.CapacityBuffer {
-	buffer := &v1.CapacityBuffer{}
+func getTestBufferWithScalableAttributes(bufferName string, scalableRef *v1beta1.ScalableRef, percentage *int32, replicas *int32) *v1beta1.CapacityBuffer {
+	buffer := &v1beta1.CapacityBuffer{}
 	buffer.Name = bufferName
 	buffer.Namespace = defaultNamespace
 	buffer.UID = types.UID(bufferName + "-uid")

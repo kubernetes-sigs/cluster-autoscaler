@@ -26,7 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
-	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/klog/v2"
 	cbclient "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/client"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/common"
@@ -58,7 +58,7 @@ func newResourceQuotaAllocator(client *cbclient.CapacityBufferClient) *resourceQ
 //   - if number of allowed replicas < the current buffer's .Status.Replicas, add LimitedByQuota condition
 //     to the buffer and limit the buffer's .Status.Replicas
 //   - update usages by the buffers for matching quotas (which will be used when handling next buffers)
-func (r *resourceQuotaAllocator) allocate(namespace string, buffers []*v1.CapacityBuffer, templates map[string]*corev1.PodTemplate) []error {
+func (r *resourceQuotaAllocator) allocate(namespace string, buffers []*v1beta1.CapacityBuffer, templates map[string]*corev1.PodTemplate) []error {
 	quotas, err := r.client.ListResourceQuotas(namespace)
 	if err != nil {
 		return []error{fmt.Errorf("resourceQuotaAllocator: Failed to list resource quotas, error: %v", err)}
