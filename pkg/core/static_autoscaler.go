@@ -1152,6 +1152,8 @@ func fixNodeGroupSize(ctx context.Context, autoscalingCtx *ca_context.Autoscalin
 				logger.Info("Decreasing size", "nodeGroupId", nodeGroup.Id(), "targetSize", incorrectSize.ExpectedSize, "size", incorrectSize.CurrentSize, "delta", delta)
 				if err := nodeGroup.DecreaseTargetSize(ctx, delta); err != nil {
 					logger.Error(err, "Failed to decrease size of node group, skipping it", "nodeGroupId", nodeGroup.Id())
+					// The iteration is no longer aborted, so keep counting the failure in errors_total.
+					metrics.RegisterError(caerrors.ToAutoscalerError(caerrors.CloudProviderError, err))
 					continue
 				}
 				fixed = true
