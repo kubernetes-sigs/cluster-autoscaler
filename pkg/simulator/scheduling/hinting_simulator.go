@@ -19,7 +19,9 @@ package scheduling
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
@@ -33,6 +35,10 @@ import (
 const (
 	// SimulationRequestorName is the key for simulation requestor.
 	SimulationRequestorName = "requestor"
+
+	// maxPlacementVerifyPasses caps multi-pass verification of co-dependent Placed proposals
+	// so reverse-ordered dependencies succeed without risking O(N^2) work.
+	maxPlacementVerifyPasses = 3
 )
 
 // Status contains information about pods scheduled by the HintingSimulator
@@ -41,16 +47,75 @@ type Status struct {
 	NodeName string
 }
 
+// HintProvider proposes node placements for pods that have no valid cached hint.
+//
+// Implementations must only read clusterSnapshot and must not modify it or mutate
+// the input pods slice. ProposeHints is invoked at most once per distinct pod
+// priority group (in descending priority order) for pods without a valid cached
+// hint. Nodes with node.Spec.Unschedulable == true are always unacceptable
+// (matching SchedulePodOnAnyNodeMatching); opts.IsNodeAcceptable may be nil, in
+// which case all remaining nodes are acceptable. Providers may ignore
+// opts.NodeOrdering and must not mutate it unsafely.
+//
+// If ProposeHints returns a non-nil error while ctx.Err() == nil, HintingSimulator
+// falls back to regular search for the group. If ctx expires or is canceled before
+// or during placement verification, HintingSimulator stops immediately and returns
+// ctx.Err() (leaving remaining pods unprocessed, matching regular search). Providers
+// wishing to salvage partial placements before a deadline should stop with headroom
+// before ctx.Deadline() so ctx remains active during placement verification.
+type HintProvider interface {
+	ProposeHints(ctx context.Context, clusterSnapshot clustersnapshot.ClusterSnapshot, pods []*apiv1.Pod, opts clustersnapshot.SchedulingOptions) (HintProposals, error)
+}
+
+// HintProposals partitions the input pods of ProposeHints into three disjoint sets.
+// Any pod key present in Skipped, present in both Placed and Unschedulable, present
+// in Placed with an empty node name, or absent from all three sets fails safe to
+// Skipped (regular search).
+type HintProposals struct {
+	// Placed maps a pod's HintKey to the proposed node name in the snapshot.
+	Placed map[HintKey]string
+	// Unschedulable contains pods that fit on no acceptable node. HintingSimulator
+	// trusts this set and skips regular search for these pods when all Placed
+	// proposals succeed verification (and for pods with required PodAffinity or
+	// DoNotSchedule TopologySpreadConstraints, when no Skipped pod is scheduled
+	// in the same priority group). If a custom KubeSchedulerConfiguration defines
+	// cluster-default DoNotSchedule PodTopologySpread constraints or custom Filter
+	// plugins that can become newly satisfied when other pods schedule, providers
+	// should place affected pods in Skipped rather than Unschedulable whenever any
+	// other pod in the group is Skipped.
+	Unschedulable map[HintKey]struct{}
+	// Skipped contains pods that the provider did not decide. HintingSimulator falls
+	// back to regular search for these pods.
+	Skipped map[HintKey]struct{}
+}
+
+// HintingSimulatorOption configures a HintingSimulator.
+type HintingSimulatorOption func(*HintingSimulator)
+
+// WithHintProvider sets the hint provider used for pods without a valid cached hint.
+func WithHintProvider(p HintProvider) HintingSimulatorOption {
+	return func(s *HintingSimulator) {
+		s.hintProvider = p
+	}
+}
+
 // HintingSimulator is a helper object for simulating scheduler behavior.
 type HintingSimulator struct {
-	hints *Hints
+	hints        *Hints
+	hintProvider HintProvider
 }
 
 // NewHintingSimulator returns a new HintingSimulator.
-func NewHintingSimulator() *HintingSimulator {
-	return &HintingSimulator{
+func NewHintingSimulator(opts ...HintingSimulatorOption) *HintingSimulator {
+	s := &HintingSimulator{
 		hints: NewHints(),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
 }
 
 // Result contains the results after scheduling simulations.
@@ -84,10 +149,21 @@ func (s *HintingSimulator) TrySchedulePods(ctx context.Context, clusterSnapshot 
 			return handleContextError(ctx, pods, unschedulablePods, statuses, similarPods, loggingQuota, err)
 		}
 
-		unschedulablePods, groupStatuses, err = s.tryScheduleWithoutHints(ctx, clusterSnapshot, podsWithoutHints, unschedulablePods, similarPods, breakOnFailure, opts, loggingQuota)
+		if len(podsWithoutHints) == 0 {
+			continue
+		}
+
+		if s.hintProvider != nil {
+			unschedulablePods, groupStatuses, err = s.tryScheduleWithProvider(ctx, clusterSnapshot, podsWithoutHints, unschedulablePods, similarPods, breakOnFailure, opts, loggingQuota)
+		} else {
+			unschedulablePods, groupStatuses, err = s.tryScheduleWithoutHints(ctx, clusterSnapshot, podsWithoutHints, unschedulablePods, similarPods, breakOnFailure, opts, loggingQuota)
+		}
 		statuses = append(statuses, groupStatuses...)
 		if err != nil {
 			return handleContextError(ctx, pods, unschedulablePods, statuses, similarPods, loggingQuota, err)
+		}
+		if breakOnFailure && len(unschedulablePods) > 0 {
+			break
 		}
 	}
 
@@ -120,6 +196,248 @@ func (s *HintingSimulator) tryScheduleWithHints(ctx context.Context, clusterSnap
 	return podsWithoutHints, statuses, nil
 }
 
+type proposedPlacement struct {
+	pod      *apiv1.Pod
+	nodeName string
+}
+
+type nodePlacementOutcome int
+
+const (
+	placementSucceeded nodePlacementOutcome = iota
+	placementNodeUnavailable
+	placementPredicateFailed
+)
+
+func (s *HintingSimulator) tryScheduleWithProvider(ctx context.Context, clusterSnapshot clustersnapshot.ClusterSnapshot, pods []*apiv1.Pod, unschedulablePods map[types.UID]bool, similarPods *SimilarPodsScheduling, breakOnFailure bool, opts clustersnapshot.SchedulingOptions, loggingQuota *klogx.Quota) (map[types.UID]bool, []Status, error) {
+	if err := ctx.Err(); err != nil {
+		return unschedulablePods, nil, err
+	}
+
+	proposeStart := time.Now()
+	proposals, err := s.hintProvider.ProposeHints(ctx, clusterSnapshot, slices.Clone(pods), opts)
+	proposeDuration := time.Since(proposeStart)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return unschedulablePods, nil, ctxErr
+		}
+		klogx.V(4).Infof("HintProvider.ProposeHints failed after %v, falling back to regular search for %d pods: %v", proposeDuration, len(pods), err)
+		return s.tryScheduleWithoutHints(ctx, clusterSnapshot, pods, unschedulablePods, similarPods, breakOnFailure, opts, loggingQuota)
+	}
+	if err := ctx.Err(); err != nil {
+		return unschedulablePods, nil, err
+	}
+
+	var placedPods []proposedPlacement
+	var providerUnschedulable []*apiv1.Pod
+	var skippedPods []*apiv1.Pod
+	for _, pod := range pods {
+		hk := HintKeyFromPod(pod)
+		_, inSkipped := proposals.Skipped[hk]
+		nodeName, inPlaced := proposals.Placed[hk]
+		_, inUnsched := proposals.Unschedulable[hk]
+		switch {
+		case inSkipped || (inPlaced && inUnsched) || (inPlaced && nodeName == ""):
+			skippedPods = append(skippedPods, pod)
+		case inPlaced:
+			placedPods = append(placedPods, proposedPlacement{pod: pod, nodeName: nodeName})
+		case inUnsched:
+			providerUnschedulable = append(providerUnschedulable, pod)
+		default:
+			skippedPods = append(skippedPods, pod)
+		}
+	}
+
+	// Test proposed placements in up to maxPlacementVerifyPasses passes while progress is
+	// made so co-dependent pending pods (e.g., required pod affinity between two pods placed
+	// by the provider) can succeed regardless of input order, without O(N^2) retries or
+	// re-testing placements that cannot become newly schedulable when other pods are placed.
+	var statuses []Status
+	var failedPlaced []proposedPlacement
+	pendingPlaced := placedPods
+	for pass := 0; len(pendingPlaced) > 0 && pass < maxPlacementVerifyPasses; pass++ {
+		var retryPlaced []proposedPlacement
+		placedInPass := 0
+		for _, p := range pendingPlaced {
+			if err := ctx.Err(); err != nil {
+				return unschedulablePods, statuses, err
+			}
+			outcome, err := s.tryScheduleOnNode(clusterSnapshot, p.pod, p.nodeName, opts.IsNodeAcceptable)
+			if err != nil {
+				return unschedulablePods, statuses, err
+			}
+			if outcome == placementSucceeded {
+				klogx.V(4).UpTo(loggingQuota).Infof("Pod %s/%s can be moved to %s", p.pod.Namespace, p.pod.Name, p.nodeName)
+				statuses = append(statuses, Status{Pod: p.pod, NodeName: p.nodeName})
+				placedInPass++
+			} else if outcome == placementPredicateFailed && hasPositiveInterPodConstraint(p.pod) {
+				retryPlaced = append(retryPlaced, p)
+			} else {
+				failedPlaced = append(failedPlaced, p)
+			}
+		}
+		pendingPlaced = retryPlaced
+		if placedInPass == 0 {
+			break
+		}
+	}
+	failedPlaced = append(failedPlaced, pendingPlaced...)
+
+	failedPlacementTests := len(failedPlaced)
+	klogx.V(4).Infof("HintProvider.ProposeHints completed in %v: input=%d placed=%d unschedulable=%d skipped=%d failedPlacementTests=%d",
+		proposeDuration, len(pods), len(placedPods), len(providerUnschedulable), len(skippedPods), failedPlacementTests)
+
+	if failedPlacementTests > 0 {
+		fallbackSet := make(map[*apiv1.Pod]struct{}, len(failedPlaced)+len(skippedPods))
+		for _, p := range failedPlaced {
+			klogx.V(5).UpTo(loggingQuota).Infof("Proposed node %s failed placement test for %s/%s, falling back to regular search", p.nodeName, p.pod.Namespace, p.pod.Name)
+			fallbackSet[p.pod] = struct{}{}
+		}
+		for _, pod := range skippedPods {
+			klogx.V(5).UpTo(loggingQuota).Infof("HintProvider skipped %s/%s, falling back to regular search", pod.Namespace, pod.Name)
+			fallbackSet[pod] = struct{}{}
+		}
+		regularSearchPods := make([]*apiv1.Pod, 0, len(fallbackSet))
+		for _, pod := range pods {
+			if _, ok := fallbackSet[pod]; ok {
+				regularSearchPods = append(regularSearchPods, pod)
+			}
+		}
+		var fallbackStatuses []Status
+		unschedulablePods, fallbackStatuses, err = s.tryScheduleWithoutHints(ctx, clusterSnapshot, regularSearchPods, unschedulablePods, similarPods, breakOnFailure, opts, loggingQuota)
+		statuses = append(statuses, fallbackStatuses...)
+		if err != nil {
+			return unschedulablePods, statuses, err
+		}
+		if breakOnFailure && len(fallbackStatuses) < len(regularSearchPods) {
+			return unschedulablePods, statuses, nil
+		}
+		// Because one or more Placed proposals failed verification, resources or constraints
+		// assumed by the provider were not consumed in clusterSnapshot; re-verify
+		// providerUnschedulable via regular search instead of trusting it blindly.
+		if len(providerUnschedulable) > 0 {
+			recheckSimilar := similarPods
+			if len(fallbackStatuses) > 0 {
+				recheckSimilar = NewSimilarPodsScheduling()
+			}
+			var recheckStatuses []Status
+			unschedulablePods, recheckStatuses, err = s.tryScheduleWithoutHints(ctx, clusterSnapshot, providerUnschedulable, unschedulablePods, recheckSimilar, breakOnFailure, opts, loggingQuota)
+			if recheckSimilar != similarPods {
+				for uid := range recheckSimilar.overflowingControllers {
+					similarPods.overflowingControllers[uid] = true
+				}
+			}
+			statuses = append(statuses, recheckStatuses...)
+			if err != nil {
+				return unschedulablePods, statuses, err
+			}
+		}
+		return unschedulablePods, statuses, nil
+	}
+
+	// All Placed proposals succeeded. Pods without positive inter-pod constraints (required
+	// PodAffinity or DoNotSchedule TopologySpreadConstraints) cannot become schedulable by
+	// placing Skipped pods, so they can be trusted immediately.
+	var immediateUnschedulable []*apiv1.Pod
+	var deferredUnschedulable []*apiv1.Pod
+	for _, pod := range providerUnschedulable {
+		if len(skippedPods) > 0 && hasPositiveInterPodConstraint(pod) {
+			deferredUnschedulable = append(deferredUnschedulable, pod)
+		} else {
+			immediateUnschedulable = append(immediateUnschedulable, pod)
+		}
+	}
+
+	if breakOnFailure && len(immediateUnschedulable) > 0 {
+		if err := ctx.Err(); err != nil {
+			return unschedulablePods, statuses, err
+		}
+		pod := immediateUnschedulable[0]
+		klogx.V(5).UpTo(loggingQuota).Infof("HintProvider marked %s/%s unschedulable", pod.Namespace, pod.Name)
+		if !similarPods.IsSimilarUnschedulable(pod) {
+			similarPods.SetUnschedulable(pod)
+		}
+		unschedulablePods[pod.UID] = true
+		return unschedulablePods, statuses, nil
+	}
+
+	// Run regular search for Skipped pods before recording immediateUnschedulable pods in
+	// similarPods so unverified provider claims never short-circuit a Skipped replica.
+	var skippedStatuses []Status
+	if len(skippedPods) > 0 {
+		for _, pod := range skippedPods {
+			klogx.V(5).UpTo(loggingQuota).Infof("HintProvider skipped %s/%s, falling back to regular search", pod.Namespace, pod.Name)
+		}
+		unschedulablePods, skippedStatuses, err = s.tryScheduleWithoutHints(ctx, clusterSnapshot, skippedPods, unschedulablePods, similarPods, breakOnFailure, opts, loggingQuota)
+		statuses = append(statuses, skippedStatuses...)
+		if err != nil {
+			return unschedulablePods, statuses, err
+		}
+		if breakOnFailure && len(skippedStatuses) < len(skippedPods) {
+			return unschedulablePods, statuses, nil
+		}
+	}
+
+	for _, pod := range immediateUnschedulable {
+		if err := ctx.Err(); err != nil {
+			return unschedulablePods, statuses, err
+		}
+		klogx.V(5).UpTo(loggingQuota).Infof("HintProvider marked %s/%s unschedulable", pod.Namespace, pod.Name)
+		if !similarPods.IsSimilarUnschedulable(pod) {
+			similarPods.SetUnschedulable(pod)
+		}
+		unschedulablePods[pod.UID] = true
+	}
+
+	if len(deferredUnschedulable) > 0 {
+		if len(skippedStatuses) > 0 {
+			recheckSimilar := NewSimilarPodsScheduling()
+			var recheckStatuses []Status
+			unschedulablePods, recheckStatuses, err = s.tryScheduleWithoutHints(ctx, clusterSnapshot, deferredUnschedulable, unschedulablePods, recheckSimilar, breakOnFailure, opts, loggingQuota)
+			for uid := range recheckSimilar.overflowingControllers {
+				similarPods.overflowingControllers[uid] = true
+			}
+			statuses = append(statuses, recheckStatuses...)
+			if err != nil {
+				return unschedulablePods, statuses, err
+			}
+		} else {
+			for _, pod := range deferredUnschedulable {
+				if err := ctx.Err(); err != nil {
+					return unschedulablePods, statuses, err
+				}
+				klogx.V(5).UpTo(loggingQuota).Infof("HintProvider marked %s/%s unschedulable", pod.Namespace, pod.Name)
+				if !similarPods.IsSimilarUnschedulable(pod) {
+					similarPods.SetUnschedulable(pod)
+				}
+				unschedulablePods[pod.UID] = true
+				if breakOnFailure {
+					return unschedulablePods, statuses, nil
+				}
+			}
+		}
+	}
+
+	return unschedulablePods, statuses, nil
+}
+
+// hasPositiveInterPodConstraint reports whether placing another pod in clusterSnapshot
+// could make pod newly schedulable (via required PodAffinity or DoNotSchedule
+// TopologySpreadConstraints).
+func hasPositiveInterPodConstraint(pod *apiv1.Pod) bool {
+	if affinity := pod.Spec.Affinity; affinity != nil && affinity.PodAffinity != nil {
+		if len(affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution) > 0 {
+			return true
+		}
+	}
+	for i := range pod.Spec.TopologySpreadConstraints {
+		if pod.Spec.TopologySpreadConstraints[i].WhenUnsatisfiable == apiv1.DoNotSchedule {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *HintingSimulator) tryScheduleWithoutHints(ctx context.Context, clusterSnapshot clustersnapshot.ClusterSnapshot, pods []*apiv1.Pod, unschedulablePods map[types.UID]bool, similarPods *SimilarPodsScheduling, breakOnFailure bool, opts clustersnapshot.SchedulingOptions, loggingQuota *klogx.Quota) (map[types.UID]bool, []Status, error) {
 	var statuses []Status
 	for _, pod := range pods {
@@ -140,7 +458,6 @@ func (s *HintingSimulator) tryScheduleWithoutHints(ctx context.Context, clusterS
 
 		if breakOnFailure {
 			unschedulablePods[pod.UID] = true
-			klogx.V(4).Over(loggingQuota).Infof("There were also %v other logs from HintingSimulator.TrySchedulePods func that were capped.", -loggingQuota.Left())
 			return unschedulablePods, statuses, nil
 		}
 
@@ -175,25 +492,41 @@ func (s *HintingSimulator) tryScheduleUsingHints(clusterSnapshot clustersnapshot
 		return "", nil
 	}
 
-	nodeInfo, err := clusterSnapshot.GetNodeInfo(hintedNode)
+	outcome, err := s.tryScheduleOnNode(clusterSnapshot, pod, hintedNode, isNodeAcceptable)
+	if err != nil || outcome != placementSucceeded {
+		return "", err
+	}
+	return hintedNode, nil
+}
+
+// tryScheduleOnNode runs a placement test for pod on nodeName, storing a hint if it succeeds.
+// Returns placementNodeUnavailable if nodeName is missing, cordoned (Spec.Unschedulable),
+// or rejected by isNodeAcceptable, and placementPredicateFailed if scheduling predicates fail.
+// Error is returned only for unexpected internal scheduling errors.
+func (s *HintingSimulator) tryScheduleOnNode(clusterSnapshot clustersnapshot.ClusterSnapshot, pod *apiv1.Pod, nodeName string, isNodeAcceptable func(*framework.NodeInfo) bool) (nodePlacementOutcome, error) {
+	nodeInfo, err := clusterSnapshot.GetNodeInfo(nodeName)
 	if err != nil {
-		// The hinted Node is no longer in the cluster. No need to error out, we can just look for another one.
-		return "", nil
+		// The node is no longer in the cluster.
+		return placementNodeUnavailable, nil
+	}
+	if nodeInfo.Node() == nil || nodeInfo.Node().Spec.Unschedulable {
+		return placementNodeUnavailable, nil
 	}
 	if isNodeAcceptable != nil && !isNodeAcceptable(nodeInfo) {
-		return "", nil
+		return placementNodeUnavailable, nil
 	}
 
-	if err := clusterSnapshot.SchedulePod(pod, hintedNode); err != nil && err.Type() == clustersnapshot.SchedulingInternalError {
-		// Unexpected error.
-		return "", err
-	} else if err != nil {
-		// The pod can't be scheduled on the hintedNode because of scheduling predicates.
-		return "", nil
+	if err := clusterSnapshot.SchedulePod(pod, nodeName); err != nil {
+		if err.Type() == clustersnapshot.SchedulingInternalError {
+			// Unexpected error.
+			return placementPredicateFailed, err
+		}
+		// The pod can't be scheduled on nodeName because of scheduling predicates.
+		return placementPredicateFailed, nil
 	}
-	// The pod was scheduled on hintedNode.
-	s.hints.Set(hk, hintedNode)
-	return hintedNode, nil
+	// The pod was scheduled on nodeName.
+	s.hints.Set(HintKeyFromPod(pod), nodeName)
+	return placementSucceeded, nil
 }
 
 // trySchedule tries to schedule the provided Pod in the provided clusterSnapshot on any Node passing isNodeAcceptable. If the pod is scheduled, the name of its Node is returned. If no Node
