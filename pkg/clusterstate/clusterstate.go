@@ -120,6 +120,24 @@ type TemplateNodeInfoRegistry interface {
 	GetNodeInfo(id string) (*framework.NodeInfo, bool)
 }
 
+// NodeInstancesCache caches cloud provider node instances per node group.
+// Implementations must be safe for concurrent use.
+type NodeInstancesCache interface {
+	// GetCloudProviderNodeInstances returns cached cloud provider node instances
+	// keyed by node group ID (nodeGroup.Id()).
+	GetCloudProviderNodeInstances(ctx context.Context) (map[string][]cloudprovider.Instance, error)
+	// InvalidateCacheEntry invalidates the cached instances for the given node group.
+	InvalidateCacheEntry(ctx context.Context, nodeGroup cloudprovider.NodeGroup)
+	// Refresh refreshes cached node instances for all node groups.
+	Refresh(ctx context.Context)
+	// Start begins background cache refreshes without blocking and stops when
+	// interrupt is closed. Implementations must not close interrupt; it is owned
+	// by ClusterStateRegistry.Stop.
+	Start(interrupt chan struct{})
+}
+
+var _ NodeInstancesCache = (*utils.CloudProviderNodeInstancesCache)(nil)
+
 // ClusterStateRegistry is a structure to keep track the current state of the cluster.
 type ClusterStateRegistry struct {
 	sync.Mutex
@@ -140,8 +158,9 @@ type ClusterStateRegistry struct {
 	logRecorder                        *utils.LogEventRecorder
 	cloudProviderNodeInstances         map[string][]cloudprovider.Instance
 	previousCloudProviderNodeInstances map[string][]cloudprovider.Instance
-	cloudProviderNodeInstancesCache    *utils.CloudProviderNodeInstancesCache
+	cloudProviderNodeInstancesCache    NodeInstancesCache
 	interrupt                          chan struct{}
+	stopOnce                           sync.Once
 	nodeGroupConfigProcessor           nodegroupconfig.NodeGroupConfigProcessor
 	asyncNodeGroupStateChecker         asyncnodegroups.AsyncNodeGroupStateChecker
 
@@ -169,6 +188,7 @@ type options struct {
 	asyncNodeGroupStateChecker asyncnodegroups.AsyncNodeGroupStateChecker
 	scaleUpFailures            *scaleupfailures.Registry
 	scaleStateNotifier         *nodegroupchange.NodeGroupChangeObserversList
+	nodeInstancesCache         NodeInstancesCache
 }
 
 // Option is a function that configures the options struct.
@@ -202,6 +222,14 @@ func WithScaleUpFailuresRegistry(r *scaleupfailures.Registry) Option {
 	}
 }
 
+// WithNodeInstancesCache sets the node instances cache for the ClusterStateRegistry.
+// Passing a nil cache falls back to the default CloudProviderNodeInstancesCache.
+func WithNodeInstancesCache(cache NodeInstancesCache) Option {
+	return func(o *options) {
+		o.nodeInstancesCache = cache
+	}
+}
+
 // NewClusterStateRegistry creates new ClusterStateRegistry.
 func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecorder *utils.LogEventRecorder, backoff backoff.Backoff, nodeGroupConfigProcessor nodegroupconfig.NodeGroupConfigProcessor, templateNodeInfoRegistry TemplateNodeInfoRegistry, opts ...Option) *ClusterStateRegistry {
 	registryOpts := options{
@@ -214,6 +242,11 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 	// Apply the provided options.
 	for _, opt := range opts {
 		opt(&registryOpts)
+	}
+
+	nodeInstancesCache := registryOpts.nodeInstancesCache
+	if nodeInstancesCache == nil {
+		nodeInstancesCache = utils.NewCloudProviderNodeInstancesCache(cloudProvider)
 	}
 
 	return &ClusterStateRegistry{
@@ -231,7 +264,7 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 		backoff:                         backoff,
 		lastStatus:                      utils.EmptyClusterAutoscalerStatus(),
 		logRecorder:                     logRecorder,
-		cloudProviderNodeInstancesCache: utils.NewCloudProviderNodeInstancesCache(cloudProvider),
+		cloudProviderNodeInstancesCache: nodeInstancesCache,
 		interrupt:                       make(chan struct{}),
 		scaleUpFailures:                 registryOpts.scaleUpFailures,
 		nodeGroupConfigProcessor:        nodeGroupConfigProcessor,
@@ -256,7 +289,9 @@ func (csr *ClusterStateRegistry) Start() {
 
 // Stop stops components running in background.
 func (csr *ClusterStateRegistry) Stop() {
-	close(csr.interrupt)
+	csr.stopOnce.Do(func() {
+		close(csr.interrupt)
+	})
 }
 
 // RegisterScaleUp registers scale-up for give node group
