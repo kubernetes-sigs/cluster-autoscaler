@@ -40,7 +40,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/fakepods"
 	filters "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/filters"
 	cbmetrics "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/metrics"
-	translators "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/translators"
+	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/translators"
 	scalableobject "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/translators/scalable_objects"
 	updater "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/updater"
 )
