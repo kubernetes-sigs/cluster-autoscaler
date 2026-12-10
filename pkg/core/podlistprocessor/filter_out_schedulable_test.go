@@ -19,9 +19,11 @@ package podlistprocessor
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
@@ -429,5 +431,107 @@ func TestFilterOutSchedulable_GracefulDegradation(t *testing.T) {
 
 			assert.Equal(t, tc.expectedLoopCount, autoscalingCtx.GracefulDegradationLoopCount, "Unexpected GracefulDegradationLoopCount")
 		})
+	}
+}
+
+type fakeHintProvider struct {
+	calls     int
+	proposeFn func(ctx context.Context, clusterSnapshot clustersnapshot.ClusterSnapshot, pods []*apiv1.Pod, opts clustersnapshot.SchedulingOptions) (scheduling.HintProposals, error)
+}
+
+func (f *fakeHintProvider) ProposeHints(ctx context.Context, clusterSnapshot clustersnapshot.ClusterSnapshot, pods []*apiv1.Pod, opts clustersnapshot.SchedulingOptions) (scheduling.HintProposals, error) {
+	f.calls++
+	return f.proposeFn(ctx, clusterSnapshot, pods, opts)
+}
+
+func TestFilterOutSchedulable_WithHintProvider(t *testing.T) {
+	pPlaced := BuildTestPod("pod-placed", 500, 10)
+	pUnsched := BuildTestPod("pod-unsched", 500, 10)
+	pSkipped := BuildTestPod("pod-skipped", 500, 10)
+
+	var seenOpts clustersnapshot.SchedulingOptions
+	provider := &fakeHintProvider{
+		proposeFn: func(_ context.Context, _ clustersnapshot.ClusterSnapshot, _ []*apiv1.Pod, opts clustersnapshot.SchedulingOptions) (scheduling.HintProposals, error) {
+			seenOpts = opts
+			return scheduling.HintProposals{
+				Placed:        map[scheduling.HintKey]string{scheduling.HintKeyFromPod(pPlaced): "n2"},
+				Unschedulable: map[scheduling.HintKey]struct{}{scheduling.HintKeyFromPod(pUnsched): {}},
+				Skipped:       map[scheduling.HintKey]struct{}{scheduling.HintKeyFromPod(pSkipped): {}},
+			}, nil
+		},
+	}
+
+	onlyN2 := func(ni *framework.NodeInfo) bool {
+		return ni.Node().Name == "n2"
+	}
+	processor := NewFilterOutSchedulablePodListProcessor(onlyN2, nil, WithHintProvider(provider))
+
+	// First call: provider is invoked with nodeFilter forwarded via opts.IsNodeAcceptable;
+	// Placed goes to n2, Unschedulable is trusted, Skipped falls back and schedules on n2.
+	snap1 := testsnapshot.NewTestSnapshotOrDie(t)
+	n1Info := framework.NewTestNodeInfo(buildReadyTestNode("n1", 2000, 100))
+	n2Info := framework.NewTestNodeInfo(buildReadyTestNode("n2", 2000, 100))
+	if err := snap1.AddNodeInfo(n1Info); err != nil {
+		t.Fatalf("snap1.AddNodeInfo(n1) returned error: %v", err)
+	}
+	if err := snap1.AddNodeInfo(n2Info); err != nil {
+		t.Fatalf("snap1.AddNodeInfo(n2) returned error: %v", err)
+	}
+	snap1.Fork()
+
+	unsched, err := processor.filterOutSchedulableByPacking(t.Context(), &ca_context.AutoscalingContext{}, []*apiv1.Pod{pPlaced, pUnsched, pSkipped}, snap1)
+	if err != nil {
+		t.Fatalf("first filterOutSchedulableByPacking() returned unexpected error: %v", err)
+	}
+	if diff := cmp.Diff([]*apiv1.Pod{pUnsched}, unsched); diff != "" {
+		t.Errorf("first filterOutSchedulableByPacking() unschedulable pods diff (-want +got):\n%s", diff)
+	}
+	if provider.calls != 1 {
+		t.Errorf("first filterOutSchedulableByPacking() provider calls = %d, want 1", provider.calls)
+	}
+	if seenOpts.IsNodeAcceptable == nil {
+		t.Fatalf("first filterOutSchedulableByPacking() passed nil opts.IsNodeAcceptable, want non-nil")
+	}
+	if got := seenOpts.IsNodeAcceptable(n1Info); got {
+		t.Errorf("opts.IsNodeAcceptable(%q) = %v, want false", n1Info.Node().Name, got)
+	}
+	if got := seenOpts.IsNodeAcceptable(n2Info); !got {
+		t.Errorf("opts.IsNodeAcceptable(%q) = %v, want true", n2Info.Node().Name, got)
+	}
+
+	n2SnapInfo, err := snap1.GetNodeInfo("n2")
+	if err != nil {
+		t.Fatalf("snap1.GetNodeInfo(n2) returned error: %v", err)
+	}
+	var n2PodNames []string
+	for _, pi := range n2SnapInfo.Pods() {
+		n2PodNames = append(n2PodNames, pi.Pod.Name)
+	}
+	slices.Sort(n2PodNames)
+	wantN2Pods := []string{pPlaced.Name, pSkipped.Name}
+	slices.Sort(wantN2Pods)
+	if diff := cmp.Diff(wantN2Pods, n2PodNames); diff != "" {
+		t.Errorf("first filterOutSchedulableByPacking() pods on n2 diff (-want +got):\n%s", diff)
+	}
+
+	// Second call: cached hint for pPlaced is reused without invoking the provider again.
+	snap2 := testsnapshot.NewTestSnapshotOrDie(t)
+	if err := snap2.AddNodeInfo(framework.NewTestNodeInfo(buildReadyTestNode("n1", 2000, 100))); err != nil {
+		t.Fatalf("snap2.AddNodeInfo(n1) returned error: %v", err)
+	}
+	if err := snap2.AddNodeInfo(framework.NewTestNodeInfo(buildReadyTestNode("n2", 2000, 100))); err != nil {
+		t.Fatalf("snap2.AddNodeInfo(n2) returned error: %v", err)
+	}
+	snap2.Fork()
+
+	unsched2, err := processor.filterOutSchedulableByPacking(t.Context(), &ca_context.AutoscalingContext{}, []*apiv1.Pod{pPlaced}, snap2)
+	if err != nil {
+		t.Fatalf("second filterOutSchedulableByPacking() returned unexpected error: %v", err)
+	}
+	if len(unsched2) != 0 {
+		t.Errorf("second filterOutSchedulableByPacking() returned %d unschedulable pods, want 0", len(unsched2))
+	}
+	if provider.calls != 1 {
+		t.Errorf("second filterOutSchedulableByPacking() provider calls = %d, want 1 (cached hint should bypass provider)", provider.calls)
 	}
 }
