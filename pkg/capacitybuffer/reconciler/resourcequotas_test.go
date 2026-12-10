@@ -14,19 +14,25 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package controller
+package reconciler
 
 import (
+	"slices"
 	"testing"
+	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	fakeClient "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
 	cbclient "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/client"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/testutil"
@@ -61,13 +67,13 @@ func TestResourceQuotaAllocator(t *testing.T) {
 		name               string
 		podTemplates       []*corev1.PodTemplate
 		quotas             []*corev1.ResourceQuota
-		buffers            []*v1.CapacityBuffer
+		buffers            []*v1beta1.CapacityBuffer
 		wantReplicas       []int32
 		wantExceededQuotas [][]string
 	}{
 		{
 			name: "no quotas",
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("podTemp"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -80,7 +86,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 		{
 			name:   "single buffer fits within quota",
 			quotas: []*corev1.ResourceQuota{rqBase},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("podTemp"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -93,7 +99,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 		{
 			name:   "multiple buffers, second limited by quota",
 			quotas: []*corev1.ResourceQuota{rqBase},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("podTemp"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -117,7 +123,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					testutil.WithResourceQuotaUsed(corev1.ResourceList{"cpu": resource.MustParse("8")}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("podTemp"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -141,7 +147,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					testutil.WithResourceQuotaUsed(corev1.ResourceList{"cpu": resource.MustParse("8")}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("podTemp"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -170,7 +176,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					},
 				},
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("podTemp"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -198,7 +204,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					testutil.WithResourceQuotaUsed(corev1.ResourceList{"requests.cpu": resource.MustParse("0")}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("pod-with-limits"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -223,7 +229,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					testutil.WithResourceQuotaScopes([]corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeTerminating}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("buffer-pod"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -248,7 +254,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					testutil.WithResourceQuotaScopes([]corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeNotTerminating}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("pod"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -274,7 +280,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					testutil.WithResourceQuotaScopes([]corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeBestEffort}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("best-effort-pod"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -299,7 +305,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					testutil.WithResourceQuotaScopes([]corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeBestEffort}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("burstable-pod"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -337,7 +343,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				// we want the regular to be processed first to ensure that we don't update usages
 				// of not matching quotas.
 				testutil.NewBuffer(
@@ -376,7 +382,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					testutil.WithResourceQuotaHard(corev1.ResourceList{"memory": resource.MustParse("2Gi")}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("pod-a"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -440,7 +446,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					testutil.WithResourceQuotaScopes([]corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeCrossNamespacePodAffinity}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("affinity-pod"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -477,7 +483,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 					}),
 				),
 			},
-			buffers: []*v1.CapacityBuffer{
+			buffers: []*v1beta1.CapacityBuffer{
 				testutil.NewBuffer(
 					testutil.WithStatusPodTemplateRef("podTemp"),
 					testutil.WithStatusPodTemplateGeneration(0),
@@ -533,7 +539,7 @@ func TestResourceQuotaAllocator(t *testing.T) {
 				}
 			}
 
-			errs := allocator.Allocate("default", tt.buffers)
+			errs := allocator.allocate("default", tt.buffers, nil)
 			assert.Empty(t, errs)
 
 			for i, buffer := range tt.buffers {
@@ -891,6 +897,106 @@ func TestPodMatchesQuotaScope(t *testing.T) {
 				assert.NoError(t, err)
 			}
 			assert.Equal(t, tt.wantMatch, gotMatch)
+		})
+	}
+}
+
+func TestResourceQuotaAllocatorDeterministicQuotaOrder(t *testing.T) {
+	const namespace = "default"
+	const wantMsg = "Buffer replicas limited from 5 to 1 due to quotas: quota-a, quota-b, quota-c"
+	t0 := metav1.NewTime(time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC))
+
+	podTemp := testutil.NewPodTemplate(
+		testutil.WithPodTemplateName("podTemp"),
+		testutil.WithNamespace[*corev1.PodTemplate](namespace),
+		testutil.WithPodTemplateResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, nil),
+	)
+	newQuota := func(name, hard, used string) corev1.ResourceQuota {
+		rq := testutil.NewResourceQuota(
+			testutil.WithResourceQuotaName(name),
+			testutil.WithNamespace[*corev1.ResourceQuota](namespace),
+			testutil.WithResourceQuotaHard(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(hard)}),
+			testutil.WithResourceQuotaUsed(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(used)}),
+		)
+		rq.UID = types.UID(name + "-uid")
+		return *rq
+	}
+	quotaA := newQuota("quota-a", "5", "4")
+	quotaB := newQuota("quota-b", "6", "4")
+	quotaC := newQuota("quota-c", "7", "4")
+	quotaNonBlocking := newQuota("quota-d", "100", "0")
+
+	tests := []struct {
+		name   string
+		quotas []corev1.ResourceQuota
+	}{
+		{name: "reverse_order", quotas: []corev1.ResourceQuota{quotaC, quotaNonBlocking, quotaB, quotaA}},
+		{name: "mixed_order", quotas: []corev1.ResourceQuota{quotaB, quotaA, quotaNonBlocking, quotaC}},
+		{name: "sorted_order", quotas: []corev1.ResourceQuota{quotaA, quotaB, quotaC, quotaNonBlocking}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeK8s := fakeClient.NewSimpleClientset(podTemp)
+			fakeK8s.PrependReactor("list", "resourcequotas", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, &corev1.ResourceQuotaList{Items: slices.Clone(tc.quotas)}, nil
+			})
+			client, err := cbclient.NewCapacityBufferClient(nil, fakeK8s, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatalf("NewCapacityBufferClient() failed: %v", err)
+			}
+			allocator := newResourceQuotaAllocator(client)
+
+			freshBuf := testutil.NewBuffer(
+				testutil.WithName("b-fresh"),
+				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithStatusPodTemplateRef("podTemp"),
+				testutil.WithStatusPodTemplateGeneration(0),
+				testutil.WithStatusReplicas(5),
+			)
+			if errs := allocator.allocate(namespace, []*v1beta1.CapacityBuffer{freshBuf}, nil); len(errs) != 0 {
+				t.Fatalf("allocate(%q, [b-fresh]) errors = %v, want none", namespace, errs)
+			}
+			if got := *freshBuf.Status.Replicas; got != 1 {
+				t.Errorf("allocate(%q, [b-fresh]) replicas = %d, want 1", namespace, got)
+			}
+			cond := meta.FindStatusCondition(freshBuf.Status.Conditions, capacitybuffer.LimitedByQuotasCondition)
+			if cond == nil {
+				t.Fatalf("allocate(%q, [b-fresh]) missing %q condition", namespace, capacitybuffer.LimitedByQuotasCondition)
+			}
+			if cond.Status != metav1.ConditionTrue {
+				t.Errorf("allocate(%q, [b-fresh]) %s status = %q, want %q", namespace, capacitybuffer.LimitedByQuotasCondition, cond.Status, metav1.ConditionTrue)
+			}
+			if cond.Message != wantMsg {
+				t.Errorf("allocate(%q, [b-fresh]) %s message = %q, want %q", namespace, capacitybuffer.LimitedByQuotasCondition, cond.Message, wantMsg)
+			}
+
+			steadyBuf := testutil.NewBuffer(
+				testutil.WithName("b-steady"),
+				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithStatusPodTemplateRef("podTemp"),
+				testutil.WithStatusPodTemplateGeneration(0),
+				testutil.WithStatusReplicas(1),
+			)
+			steadyBuf.Status.Conditions = []metav1.Condition{
+				{
+					Type:               capacitybuffer.LimitedByQuotasCondition,
+					Status:             metav1.ConditionTrue,
+					Reason:             capacitybuffer.LimitedByQuotasReason,
+					Message:            wantMsg,
+					LastTransitionTime: t0,
+				},
+			}
+			wantStatus := *steadyBuf.Status.DeepCopy()
+			// Mimic Reconciler restoring desired replicas before allocate runs on re-reconciliation.
+			steadyBuf.Status.Replicas = new(int32(5))
+
+			if errs := allocator.allocate(namespace, []*v1beta1.CapacityBuffer{steadyBuf}, nil); len(errs) != 0 {
+				t.Fatalf("allocate(%q, [b-steady]) errors = %v, want none", namespace, errs)
+			}
+			if !apiequality.Semantic.DeepEqual(wantStatus, steadyBuf.Status) {
+				t.Errorf("allocate(%q, [b-steady]) status diff (-want +got):\n%s", namespace, cmp.Diff(wantStatus, steadyBuf.Status))
+			}
 		})
 	}
 }

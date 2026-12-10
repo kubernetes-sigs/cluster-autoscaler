@@ -14,20 +14,20 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package translator
+package reconciler
 
 import (
 	"errors"
 	"math"
 
 	corev1 "k8s.io/api/core/v1"
-	apiv1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	podutils "sigs.k8s.io/cluster-autoscaler/pkg/utils/pod"
 )
 
 // getBufferNumberOfPods calculates the desired number of pods for a buffer.
 // scalableReplicas is only provided if the buffer uses a scalable object.
-func getBufferNumberOfPods(buffer *apiv1.CapacityBuffer, podTemplate corev1.PodTemplateSpec, scalableReplicas *int32) (int32, error) {
+func getBufferNumberOfPods(buffer *v1beta1.CapacityBuffer, podTemplate corev1.PodTemplateSpec, scalableReplicas *int32) (int32, error) {
 	replicas := int32(-1)
 
 	if buffer.Spec.Replicas != nil {
@@ -62,13 +62,13 @@ func replicasFromPercentage(percentage int32, scalableReplicas int32) int32 {
 	return (percentage*scalableReplicas + 99) / 100
 }
 
-func limitNumberOfPodsForResource(podTemplate corev1.PodTemplateSpec, limits apiv1.ResourceList) (int32, error) {
+func limitNumberOfPodsForResource(podTemplate corev1.PodTemplateSpec, limits v1beta1.ResourceList) (int32, error) {
 	pod := podutils.GetPodFromTemplate(&podTemplate)
 	podRequests := podutils.PodRequests(pod)
 	return calculateMaxPodsFromLimits(podRequests, limits)
 }
 
-func calculateMaxPodsFromLimits(podRequests corev1.ResourceList, limits apiv1.ResourceList) (int32, error) {
+func calculateMaxPodsFromLimits(podRequests corev1.ResourceList, limits v1beta1.ResourceList) (int32, error) {
 	maxPodsFromLimits := int32(math.MaxInt32)
 	var resourceFound bool
 	for resourceName, quantity := range podRequests {
@@ -76,7 +76,7 @@ func calculateMaxPodsFromLimits(podRequests corev1.ResourceList, limits apiv1.Re
 		if quantityMilliValue <= 0 {
 			continue
 		}
-		if limitQuantity, found := limits[apiv1.ResourceName(resourceName)]; found {
+		if limitQuantity, found := limits[v1beta1.ResourceName(resourceName)]; found {
 			maxPods := int32(limitQuantity.MilliValue() / quantityMilliValue)
 			if maxPods < 0 {
 				continue

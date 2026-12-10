@@ -17,10 +17,14 @@ limitations under the License.
 package fakepods
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -97,4 +101,147 @@ func TestDryRunResolver(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, podName, pod.Name)
 	assert.Equal(t, corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, pod.Spec.Containers[0].Resources.Requests)
+}
+
+func TestDryRunResolver_DeterministicNameAndError(t *testing.T) {
+	namespace := "test-ns"
+	template := &corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name:  "app",
+					Image: "nginx",
+				},
+			},
+		},
+	}
+
+	var observedCreates []core.CreateActionImpl
+	fakeClient := fake.NewClientset()
+	fakeClient.PrependReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+		createAction, ok := action.(core.CreateActionImpl)
+		if !ok {
+			return false, nil, nil
+		}
+		observedCreates = append(observedCreates, createAction)
+		pod := createAction.GetObject().(*corev1.Pod)
+
+		name := pod.Name
+		if name == "" {
+			name = fmt.Sprintf("%srand%d", pod.GenerateName, len(observedCreates))
+		}
+		return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), name, errors.New("maximum cpu usage per Container is 1, but request is 2"))
+	})
+
+	resolver := NewDryRunResolver(fakeClient)
+
+	pod1, err1 := resolver.Resolve(t.Context(), namespace, template)
+	pod2, err2 := resolver.Resolve(t.Context(), namespace, template)
+
+	assert.Nil(t, pod1)
+	assert.Nil(t, pod2)
+	require.Error(t, err1)
+	require.Error(t, err2)
+	assert.True(t, apierrors.IsForbidden(err1))
+	assert.Equal(t, err1.Error(), err2.Error())
+	assert.Contains(t, err1.Error(), `"capacity-buffer-fake-pod"`)
+
+	require.Len(t, observedCreates, 2)
+	for i, action := range observedCreates {
+		pod := action.GetObject().(*corev1.Pod)
+		assert.Equal(t, namespace, action.GetNamespace(), "call %d action namespace", i)
+		assert.Equal(t, namespace, pod.Namespace, "call %d namespace", i)
+		assert.Equal(t, "capacity-buffer-fake-pod", pod.Name, "call %d name", i)
+		assert.Empty(t, pod.GenerateName, "call %d generateName", i)
+		assert.Equal(t, []string{metav1.DryRunAll}, action.GetCreateOptions().DryRun, "call %d dryRun", i)
+	}
+}
+
+func TestDryRunResolver_AlreadyExistsFallback(t *testing.T) {
+	namespace := "collision-ns"
+	template := &corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:         "caller-name",
+			GenerateName: "caller-gen-",
+			Labels:       map[string]string{"app": "test"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name:  "app",
+					Image: "nginx",
+				},
+			},
+		},
+	}
+
+	var createCalls int
+	fakeClient := fake.NewClientset()
+	fakeClient.PrependReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+		createAction, ok := action.(core.CreateActionImpl)
+		if !ok {
+			return false, nil, nil
+		}
+		createCalls++
+		pod := createAction.GetObject().(*corev1.Pod)
+		assert.Equal(t, namespace, createAction.GetNamespace())
+		assert.Equal(t, namespace, pod.Namespace)
+		assert.Equal(t, []string{metav1.DryRunAll}, createAction.GetCreateOptions().DryRun)
+		assert.Equal(t, map[string]string{"app": "test"}, pod.Labels)
+
+		if createCalls == 1 {
+			assert.Equal(t, "capacity-buffer-fake-pod", pod.Name)
+			assert.Empty(t, pod.GenerateName)
+			return true, nil, apierrors.NewAlreadyExists(corev1.Resource("pods"), pod.Name)
+		}
+
+		assert.Empty(t, pod.Name)
+		assert.Equal(t, "capacity-buffer-fake-pod-", pod.GenerateName)
+		assert.Equal(t, "nginx", pod.Spec.Containers[0].Image)
+
+		pod.Name = pod.GenerateName + "abcde"
+		return true, pod, nil
+	})
+
+	resolver := NewDryRunResolver(fakeClient)
+	pod, err := resolver.Resolve(t.Context(), namespace, template)
+
+	require.NoError(t, err)
+	require.NotNil(t, pod)
+	assert.Equal(t, 2, createCalls)
+	assert.Equal(t, "capacity-buffer-fake-pod-abcde", pod.Name)
+	assert.Equal(t, "caller-name", template.Name)
+	assert.Equal(t, "caller-gen-", template.GenerateName)
+}
+
+func TestDryRunResolver_AlreadyExistsFallbackError(t *testing.T) {
+	namespace := "collision-ns"
+	template := &corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app", Image: "nginx"}},
+		},
+	}
+
+	var createCalls int
+	fallbackErr := apierrors.NewForbidden(corev1.Resource("pods"), "capacity-buffer-fake-pod-abcde", errors.New("denied on fallback"))
+	fakeClient := fake.NewClientset()
+	fakeClient.PrependReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+		createAction, ok := action.(core.CreateActionImpl)
+		if !ok {
+			return false, nil, nil
+		}
+		createCalls++
+		pod := createAction.GetObject().(*corev1.Pod)
+		if createCalls == 1 {
+			return true, nil, apierrors.NewAlreadyExists(corev1.Resource("pods"), pod.Name)
+		}
+		return true, nil, fallbackErr
+	})
+
+	resolver := NewDryRunResolver(fakeClient)
+	pod, err := resolver.Resolve(t.Context(), namespace, template)
+
+	assert.Nil(t, pod)
+	assert.Equal(t, 2, createCalls)
+	assert.ErrorIs(t, err, fallbackErr)
 }

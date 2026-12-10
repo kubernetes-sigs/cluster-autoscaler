@@ -18,6 +18,7 @@ package common
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -111,8 +112,13 @@ func UpdateBufferStatusToSuccessfullyProvisioning(buffer *v1.CapacityBuffer, rea
 // MarkBufferAsLimitedByQuota adds or updates the LimitedByQuotas condition with True
 // value and a human-readable message about exceeded quotas.
 func MarkBufferAsLimitedByQuota(buffer *v1.CapacityBuffer, desiredReplicas, allowedReplicas int32, exceededQuotas []string) {
+	// Sort quota names so the condition Message stays identical regardless of
+	// input order (e.g., informer map iteration) and StatusUpdater's DeepEqual
+	// skips no-op status writes.
+	sorted := slices.Clone(exceededQuotas)
+	slices.Sort(sorted)
 	msg := fmt.Sprintf(
-		"Buffer replicas limited from %d to %d due to quotas: %s", desiredReplicas, allowedReplicas, strings.Join(exceededQuotas, ", "),
+		"Buffer replicas limited from %d to %d due to quotas: %s", desiredReplicas, allowedReplicas, strings.Join(sorted, ", "),
 	)
 	buffer.Status.Replicas = &allowedReplicas
 	UpdateBufferStatusLimitedByQuotas(buffer, true, msg)

@@ -18,9 +18,7 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"sort"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -38,12 +36,15 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
 	cbclient "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/client"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/fakepods"
-	filters "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/filters"
 	cbmetrics "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/metrics"
-	translators "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/translators"
-	scalableobject "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/translators/scalable_objects"
-	updater "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/updater"
+	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/reconciler"
+	scalableobject "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/reconciler/scalable_objects"
 )
+
+// NamespaceReconciler reconciles all CapacityBuffers within a namespace.
+type NamespaceReconciler interface {
+	Reconcile(ctx context.Context, namespace string) error
+}
 
 // BufferController performs updates on Buffers and convert them to pods to be injected
 type BufferController interface {
@@ -55,36 +56,22 @@ type BufferController interface {
 }
 
 type bufferController struct {
-	client                  *cbclient.CapacityBufferClient
-	strategyFilter          filters.Filter
-	translator              translators.Translator
-	quotaAllocator          *resourceQuotaAllocator
-	updater                 updater.StatusUpdater
-	queue                   workqueue.TypedRateLimitingInterface[string]
-	clock                   clock.Clock
-	reconciliationTimeCache *cbmetrics.ReconciliationCache
+	client     *cbclient.CapacityBufferClient
+	reconciler NamespaceReconciler
+	queue      workqueue.TypedRateLimitingInterface[string]
 }
 
-// NewBufferController creates new bufferController object
+// NewBufferController creates a BufferController backed by namespaceReconciler.
 func NewBufferController(
 	client *cbclient.CapacityBufferClient,
-	strategyFilter filters.Filter,
-	translator translators.Translator,
-	updater updater.StatusUpdater,
-	clock clock.Clock,
-	reconciliationTimeCache *cbmetrics.ReconciliationCache,
+	namespaceReconciler NamespaceReconciler,
 ) BufferController {
 	bc := &bufferController{
-		client:         client,
-		strategyFilter: strategyFilter,
-		translator:     translator,
-		quotaAllocator: newResourceQuotaAllocator(client),
-		updater:        updater,
+		client:     client,
+		reconciler: namespaceReconciler,
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[string](), workqueue.TypedRateLimitingQueueConfig[string]{Name: "CapacityBuffers"},
 		),
-		clock:                   clock,
-		reconciliationTimeCache: reconciliationTimeCache,
 	}
 	bc.configureEventHandlers()
 	return bc
@@ -102,8 +89,13 @@ func InitializeAndRunDefaultBufferController(
 	reconciledBuffersCache := cbmetrics.NewReconciliationCache()
 	// Accepting empty string as it represents nil value for ProvisioningStrategy
 	defaultStrategies := []string{capacitybuffer.ActiveProvisioningStrategy, ""}
-	controller := NewDefaultBufferController(client, resolver, defaultStrategies, reconciledBuffersCache, realClock)
-	if err := controller.SetupWithManager(ctx, mgr); err != nil {
+	bufController := NewDefaultBufferController(client, reconciler.Options{
+		FakePodResolver:     resolver,
+		Strategies:          defaultStrategies,
+		ReconciliationCache: reconciledBuffersCache,
+		Clock:               realClock,
+	})
+	if err := bufController.SetupWithManager(ctx, mgr); err != nil {
 		return err
 	}
 
@@ -111,33 +103,12 @@ func InitializeAndRunDefaultBufferController(
 	return nil
 }
 
-// NewDefaultBufferController creates bufferController with default configs
+// NewDefaultBufferController creates a BufferController backed by the default Reconciler configured with opts.
 func NewDefaultBufferController(
 	client *cbclient.CapacityBufferClient,
-	resolver fakepods.Resolver,
-	strategies []string,
-	reconciliationTimeCache *cbmetrics.ReconciliationCache,
-	clock clock.Clock,
+	opts reconciler.Options,
 ) BufferController {
-	bc := &bufferController{
-		client:         client,
-		strategyFilter: filters.NewStrategyFilter(strategies),
-		translator: translators.NewCombinedTranslator(
-			[]translators.Translator{
-				translators.NewPodTemplateBufferTranslator(client, resolver),
-				translators.NewDefaultScalableObjectsTranslator(client, resolver),
-			},
-		),
-		quotaAllocator: newResourceQuotaAllocator(client),
-		updater:        *updater.NewStatusUpdater(client),
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](), workqueue.TypedRateLimitingQueueConfig[string]{Name: "CapacityBuffers"},
-		),
-		clock:                   clock,
-		reconciliationTimeCache: reconciliationTimeCache,
-	}
-	bc.configureEventHandlers()
-	return bc
+	return NewBufferController(client, reconciler.New(client, opts))
 }
 
 func (c *bufferController) configureEventHandlers() {
@@ -396,81 +367,18 @@ func (c *bufferController) processNextItem(ctx context.Context) bool {
 	}
 	defer c.queue.Done(key)
 
-	err := c.reconcileNamespace(key)
+	if ctx.Err() != nil {
+		return true
+	}
+
+	err := c.reconciler.Reconcile(ctx, key)
 
 	if err == nil {
 		c.queue.Forget(key)
-	} else {
+	} else if ctx.Err() == nil {
 		// Put the item back on the queue to handle it later
 		c.queue.AddRateLimited(key)
 		runtime.HandleErrorWithContext(ctx, err, "capacity buffer controller: error reconciling namespace, requeueing", "namespace", key)
 	}
 	return true
-}
-
-// reconcileNamespace reconciles all buffers in a namespace.
-//
-// We must reconcile all buffers in a namespace because of resource quota allocation.
-// If one buffer in a namespace changes, e.g. it requests more resources,
-// it may impact other buffers in the namespace.
-func (c *bufferController) reconcileNamespace(namespace string) error {
-	klog.V(5).InfoS("CapacityBuffer controller: reconciling namespace", "namespace", namespace)
-	// List all capacity buffers in the target namespace
-	buffers, err := c.client.ListCapacityBuffers(namespace)
-	if err != nil {
-		return err
-	}
-
-	// Filter the desired provisioning strategy
-	// Note: We process ALL buffers in the namespace that match the strategy.
-	filteredBuffers, filteredOutBuffers := c.strategyFilter.Filter(context.TODO(), buffers)
-
-	// Update reconciliation time for filtered out buffers
-	c.updateReconciliationTimeCache(filteredOutBuffers)
-
-	if len(filteredBuffers) == 0 {
-		return nil
-	}
-
-	// Sort buffers deterministically by CreationTimestamp, then Name. Stable order
-	// is required to prevent flakiness of resource quotas allocation.
-	sort.Slice(filteredBuffers, func(i, j int) bool {
-		if filteredBuffers[i].CreationTimestamp.Time.Equal(filteredBuffers[j].CreationTimestamp.Time) {
-			return filteredBuffers[i].Name < filteredBuffers[j].Name
-		}
-		return filteredBuffers[i].CreationTimestamp.Before(&filteredBuffers[j].CreationTimestamp)
-	})
-
-	// Extract pod specs and number of replicas from filtered buffers
-	translationErrors := c.translator.Translate(filteredBuffers)
-	for _, err := range translationErrors {
-		runtime.HandleError(fmt.Errorf("capacity buffer controller error: %w", err))
-	}
-
-	// Allocate resource quotas
-	allocationErrors := c.quotaAllocator.Allocate(namespace, filteredBuffers)
-	for _, err := range allocationErrors {
-		runtime.HandleError(fmt.Errorf("capacity buffer controller error: %w", err))
-	}
-
-	// Update buffer status by calling API server
-	updatedBuffers, updateErrors := c.updater.Update(filteredBuffers)
-	c.updateReconciliationTimeCache(updatedBuffers)
-	for _, err := range updateErrors {
-		runtime.HandleError(fmt.Errorf("capacity buffer controller error: %w", err))
-	}
-
-	// If there were any errors, return one to trigger requeue
-	if len(translationErrors) > 0 || len(allocationErrors) > 0 || len(updateErrors) > 0 {
-		return errors.New("encountered errors during reconciliation")
-	}
-
-	return nil
-}
-
-func (c *bufferController) updateReconciliationTimeCache(buffers []*v1.CapacityBuffer) {
-	if c.reconciliationTimeCache == nil || len(buffers) == 0 {
-		return
-	}
-	c.reconciliationTimeCache.Update(buffers, c.clock.Now())
 }
