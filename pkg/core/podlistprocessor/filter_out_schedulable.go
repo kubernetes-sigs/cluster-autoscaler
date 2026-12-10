@@ -41,10 +41,35 @@ type filterOutSchedulablePodListProcessor struct {
 	nodeFilter          func(*framework.NodeInfo) bool
 }
 
+type filterOutSchedulableOptions struct {
+	hintProvider scheduling.HintProvider
+}
+
+// FilterOutSchedulableOption configures the PodListProcessor created by
+// NewFilterOutSchedulablePodListProcessor.
+type FilterOutSchedulableOption func(*filterOutSchedulableOptions)
+
+// WithHintProvider configures the HintProvider used by the processor's HintingSimulator.
+func WithHintProvider(provider scheduling.HintProvider) FilterOutSchedulableOption {
+	return func(o *filterOutSchedulableOptions) {
+		o.hintProvider = provider
+	}
+}
+
 // NewFilterOutSchedulablePodListProcessor creates a PodListProcessor filtering out schedulable pods
-func NewFilterOutSchedulablePodListProcessor(nodeFilter func(*framework.NodeInfo) bool) *filterOutSchedulablePodListProcessor {
+func NewFilterOutSchedulablePodListProcessor(nodeFilter func(*framework.NodeInfo) bool, opts ...FilterOutSchedulableOption) *filterOutSchedulablePodListProcessor {
+	var cfg filterOutSchedulableOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	var simOpts []scheduling.HintingSimulatorOption
+	if cfg.hintProvider != nil {
+		simOpts = append(simOpts, scheduling.WithHintProvider(cfg.hintProvider))
+	}
 	return &filterOutSchedulablePodListProcessor{
-		schedulingSimulator: scheduling.NewHintingSimulator(),
+		schedulingSimulator: scheduling.NewHintingSimulator(simOpts...),
 		nodeFilter:          nodeFilter,
 	}
 }
