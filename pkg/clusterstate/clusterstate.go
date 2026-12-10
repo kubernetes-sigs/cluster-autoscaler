@@ -52,8 +52,6 @@ const (
 	maxErrorMessageSize = 500
 	// messageTrancated is displayed at the end of a trancated message.
 	messageTrancated = "<truncated>"
-	// suspendedNodeCondition is the node condition type for suspended nodes.
-	suspendedNodeCondition = "Suspended"
 )
 
 // ScaleUpRequest contains information about the requested node group scale up.
@@ -761,15 +759,6 @@ type Readiness struct {
 	ResourceUnready []string
 }
 
-func isSuspendedNode(node *apiv1.Node) bool {
-	for _, condition := range node.Status.Conditions {
-		if condition.Type == suspendedNodeCondition {
-			return condition.Status == apiv1.ConditionTrue
-		}
-	}
-	return false
-}
-
 func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, currentTime time.Time) {
 	logger := klog.FromContext(ctx)
 	perNodeGroup := make(map[string]Readiness)
@@ -784,15 +773,22 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 		}
 		logger.V(5).Info("Node: using maxNodeStartupTime", "nodeName", node.Name, "maxNodeStartupTime", maxNodeStartupTime)
 		current.Registered = append(current.Registered, node.Name)
-		if _, isDeleted := csr.deletedNodes[node.Name]; isDeleted {
+		_, isDeleted := csr.deletedNodes[node.Name]
+		switch classifyRegisteredNode(node, registeredNodeClassificationInput{
+			readiness:          nr,
+			isDeleted:          isDeleted,
+			maxNodeStartupTime: maxNodeStartupTime,
+			now:                currentTime,
+		}) {
+		case registeredDeleted:
 			current.Deleted = append(current.Deleted, node.Name)
-		} else if isSuspendedNode(node) {
+		case registeredSuspended:
 			current.Suspended = append(current.Suspended, node.Name)
-		} else if nr.Ready {
+		case registeredReady:
 			current.Ready = append(current.Ready, node.Name)
-		} else if node.CreationTimestamp.Time.Add(maxNodeStartupTime).After(currentTime) {
+		case registeredNotStarted:
 			current.NotStarted = append(current.NotStarted, node.Name)
-		} else {
+		case registeredUnready:
 			current.Unready = append(current.Unready, node.Name)
 			if nr.Reason == kube_util.ResourceUnready {
 				current.ResourceUnready = append(current.ResourceUnready, node.Name)
