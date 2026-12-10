@@ -385,7 +385,7 @@ func FuzzAllocatedStateTracker(f *testing.F) {
 			if op == opRead {
 				read = true
 			}
-			built := snapshot.allocatedState != nil && snapshot.allocatedState.isBuilt()
+			built := snapshot.allocatedState != nil
 			if built != read {
 				// The tracker has to be built by the first read, and not a moment earlier.
 				fail("tracker built = %v, want %v (built lazily on the first read)", built, read)

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	"k8s.io/utils/ptr"
@@ -825,6 +826,22 @@ func TestPatchSetAllocs(t *testing.T) {
 			t.Errorf("%s: got %v allocs, want 0", name, allocs)
 		}
 	}
+
+	// A registered callback must not make the writes allocate either.
+	calls := 0
+	ps.SetOnChange(func(string, []int, bool) { calls++ })
+	ps.DeleteCurrent("b")
+	for name, run := range map[string]func(){
+		"SetCurrent of a key touched before, with onChange":    func() { ps.SetCurrent("a", nil) },
+		"DeleteCurrent of a key touched before, with onChange": func() { ps.DeleteCurrent("b") },
+	} {
+		if allocs := testing.AllocsPerRun(100, run); allocs > 0 {
+			t.Errorf("%s: got %v allocs, want 0", name, allocs)
+		}
+	}
+	if calls == 0 {
+		t.Errorf("onChange was never called")
+	}
 }
 
 func TestClonePatchSet(t *testing.T) {
@@ -849,6 +866,27 @@ func TestClonePatchSet(t *testing.T) {
 	}
 	if got := ps.AsMap(); len(got) != 2 || *got["a"] != 2 || *got["b"] != 3 {
 		t.Errorf("original AsMap() changed after reverting the clone: got %v", got)
+	}
+
+	// The callback is owned by whoever registered it on the original, so the clone must
+	// not inherit it - changes to the clone must never reach it.
+	originalCalls := 0
+	ps.SetOnChange(func(string, *int, bool) { originalCalls++ })
+	cloned = ClonePatchSet(ps, func(k string) string { return k }, cloneValue)
+	if cloned.onChange != nil {
+		t.Errorf("ClonePatchSet() copied the onChange callback")
+	}
+	cloned.SetCurrent("c", ptr.To(4))
+	cloned.DeleteCurrent("a")
+	cloned.Revert()
+	if originalCalls != 0 {
+		t.Errorf("changes to the clone called the original's onChange %d times, want 0", originalCalls)
+	}
+	clonedCalls := 0
+	cloned.SetOnChange(func(string, *int, bool) { clonedCalls++ })
+	ps.SetCurrent("d", ptr.To(5))
+	if clonedCalls != 0 || originalCalls != 1 {
+		t.Errorf("SetCurrent on the original: got %d clone and %d original onChange calls, want 0 and 1", clonedCalls, originalCalls)
 	}
 	if ClonePatchSet[string, int](nil, nil, nil) != nil {
 		t.Errorf("ClonePatchSet(nil) got non-nil")
@@ -1057,48 +1095,288 @@ func BenchmarkPatchSetNew(b *testing.B) {
 	}
 }
 
-func TestPatchSetRevertWith(t *testing.T) {
+// onChangeEvent is a single call of a SetOnChange callback, as seen by recordOnChange.
+type onChangeEvent struct {
+	key     string
+	value   *int
+	present bool
+	// deref is *value at the time of the call, or 0 for a nil value. Values are mutated
+	// in place in some tests, so the pointer alone doesn't show what the callback saw.
+	deref int
+}
+
+func (e onChangeEvent) String() string {
+	if !e.present {
+		return fmt.Sprintf("{%s: absent, value=%v}", e.key, e.value)
+	}
+	return fmt.Sprintf("{%s: %p=%d}", e.key, e.value, e.deref)
+}
+
+// recordOnChange registers a SetOnChange callback on ps recording every call, and checks
+// that FindValue already returns the reported value whenever it's called.
+func recordOnChange(t *testing.T, ps *PatchSet[string, *int]) *[]onChangeEvent {
+	t.Helper()
+	events := &[]onChangeEvent{}
+	ps.SetOnChange(func(key string, value *int, present bool) {
+		if got, found := ps.FindValue(key); got != value || found != present {
+			t.Errorf("onChange(%q, %v, %v) called while FindValue(%q) = (%v, %v)", key, value, present, key, got, found)
+		}
+		event := onChangeEvent{key: key, value: value, present: present}
+		if value != nil {
+			event.deref = *value
+		}
+		*events = append(*events, event)
+	})
+	return events
+}
+
+// assertEvents compares the recorded events with want, value pointers by identity. The
+// events are compared sorted by key (stably, so that the order of events for a single key
+// still matters), because Revert reports keys in no particular order.
+func assertEvents(t *testing.T, step string, events *[]onChangeEvent, want ...onChangeEvent) {
+	t.Helper()
+	got := slices.Clone(*events)
+	slices.SortStableFunc(got, func(a, b onChangeEvent) int { return strings.Compare(a.key, b.key) })
+	want = slices.Clone(want)
+	slices.SortStableFunc(want, func(a, b onChangeEvent) int { return strings.Compare(a.key, b.key) })
+	if !slices.Equal(got, want) {
+		t.Errorf("%s: onChange calls got %v, want %v", step, got, want)
+	}
+	*events = (*events)[:0]
+}
+
+func present(key string, value *int) onChangeEvent {
+	return onChangeEvent{key: key, value: value, present: true, deref: *value}
+}
+
+func absent(key string) onChangeEvent {
+	return onChangeEvent{key: key}
+}
+
+func TestPatchSetSetOnChange(t *testing.T) {
+	t.Run("NotCalledForExistingKeysOnRegistration", func(t *testing.T) {
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": ptr.To(1), "b": ptr.To(2)}))
+		ps.Fork()
+		ps.SetCurrent("c", ptr.To(3))
+		events := recordOnChange(t, ps)
+		assertEvents(t, "after SetOnChange", events)
+	})
+
+	t.Run("SetCurrent_NewKey", func(t *testing.T) {
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": ptr.To(1)}))
+		events := recordOnChange(t, ps)
+		b := ptr.To(2)
+		ps.SetCurrent("b", b)
+		assertEvents(t, "SetCurrent(b)", events, present("b", b))
+	})
+
+	t.Run("SetCurrent_OverwriteWithNewValue", func(t *testing.T) {
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": ptr.To(1)}))
+		events := recordOnChange(t, ps)
+		a := ptr.To(10)
+		ps.SetCurrent("a", a)
+		assertEvents(t, "SetCurrent(a)", events, present("a", a))
+	})
+
+	// Values are commonly pointers mutated in place and set again, so the callback has to
+	// fire even when the stored value doesn't change.
+	t.Run("SetCurrent_SamePointer", func(t *testing.T) {
+		a := ptr.To(1)
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": a}))
+		ps.Fork()
+		events := recordOnChange(t, ps)
+
+		ps.SetCurrent("a", a)
+		ps.SetCurrent("a", a)
+		assertEvents(t, "SetCurrent(a) twice with the same pointer", events, present("a", a), present("a", a))
+
+		*a = 5
+		ps.SetCurrent("a", a)
+		assertEvents(t, "SetCurrent(a) after an in-place mutation", events, onChangeEvent{key: "a", value: a, present: true, deref: 5})
+	})
+
+	t.Run("SetCurrent_OnPatchSetWithoutPatches", func(t *testing.T) {
+		ps := NewPatchSet[string, *int]()
+		events := recordOnChange(t, ps)
+		a := ptr.To(1)
+		ps.SetCurrent("a", a)
+		assertEvents(t, "SetCurrent(a)", events, present("a", a))
+	})
+
+	t.Run("DeleteCurrent_PresentKey", func(t *testing.T) {
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": ptr.To(1)}))
+		ps.Fork()
+		events := recordOnChange(t, ps)
+		ps.DeleteCurrent("a")
+		assertEvents(t, "DeleteCurrent(a)", events, absent("a"))
+	})
+
+	// DeleteCurrent doesn't look up the previous value, so it reports even a key that
+	// wasn't there.
+	t.Run("DeleteCurrent_AbsentKey", func(t *testing.T) {
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": ptr.To(1)}))
+		events := recordOnChange(t, ps)
+		ps.DeleteCurrent("missing")
+		assertEvents(t, "DeleteCurrent(missing)", events, absent("missing"))
+	})
+
+	t.Run("DeleteCurrent_OnPatchSetWithoutPatches", func(t *testing.T) {
+		ps := NewPatchSet[string, *int]()
+		events := recordOnChange(t, ps)
+		ps.DeleteCurrent("a")
+		assertEvents(t, "DeleteCurrent(a)", events, absent("a"))
+	})
+
+	t.Run("ForkAndCommit_NotCalled", func(t *testing.T) {
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": ptr.To(1)}))
+		events := recordOnChange(t, ps)
+		ps.Fork()
+		ps.Fork()
+		assertEvents(t, "Fork()", events)
+
+		b := ptr.To(2)
+		ps.SetCurrent("b", b)
+		ps.DeleteCurrent("a")
+		assertEvents(t, "writes", events, present("b", b), absent("a"))
+
+		ps.Commit()
+		ps.Commit()
+		ps.Commit() // No-op: only the base layer is left.
+		assertEvents(t, "Commit()", events)
+		if got, want := ps.AsMap(), map[string]*int{"b": b}; !maps.Equal(got, want) {
+			t.Errorf("AsMap() got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("Revert_RestoresPreviousValue", func(t *testing.T) {
+		a := ptr.To(1)
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": a}))
+		ps.Fork()
+		events := recordOnChange(t, ps)
+		ps.SetCurrent("a", ptr.To(10))
+		*events = (*events)[:0]
+
+		ps.Revert()
+		assertEvents(t, "Revert()", events, present("a", a))
+	})
+
+	t.Run("Revert_ToAbsent", func(t *testing.T) {
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": ptr.To(1)}))
+		ps.Fork()
+		events := recordOnChange(t, ps)
+		ps.SetCurrent("c", ptr.To(3))
+		*events = (*events)[:0]
+
+		ps.Revert()
+		assertEvents(t, "Revert()", events, absent("c"))
+	})
+
+	t.Run("Revert_RestoresDeletedKey", func(t *testing.T) {
+		a := ptr.To(1)
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": a}))
+		ps.Fork()
+		events := recordOnChange(t, ps)
+		ps.DeleteCurrent("a")
+		*events = (*events)[:0]
+
+		ps.Revert()
+		assertEvents(t, "Revert()", events, present("a", a))
+	})
+
+	// The base layer is never dropped, so a Revert without a Fork changes nothing, and
+	// must not report the base layer's keys either.
+	t.Run("Revert_Unforked_NotCalled", func(t *testing.T) {
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": ptr.To(1)}))
+		events := recordOnChange(t, ps)
+		ps.SetCurrent("b", ptr.To(2))
+		ps.DeleteCurrent("a")
+		*events = (*events)[:0]
+
+		ps.Revert()
+		assertEvents(t, "Revert() of the base layer", events)
+
+		empty := NewPatchSet[string, *int]()
+		emptyEvents := recordOnChange(t, empty)
+		empty.Revert()
+		assertEvents(t, "Revert() of a PatchSet without patches", emptyEvents)
+	})
+
+	t.Run("SetOnChangeNil_Unregisters", func(t *testing.T) {
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": ptr.To(1)}))
+		events := recordOnChange(t, ps)
+		b := ptr.To(2)
+		ps.SetCurrent("b", b)
+		assertEvents(t, "SetCurrent(b) while registered", events, present("b", b))
+
+		ps.SetOnChange(nil)
+		ps.Fork()
+		ps.SetCurrent("c", ptr.To(3))
+		ps.DeleteCurrent("a")
+		ps.Revert()
+		ps.SetCurrent("d", ptr.To(4))
+		ps.DeleteCurrent("b")
+		assertEvents(t, "operations after SetOnChange(nil)", events)
+		if got, want := ps.AsMap(), map[string]int{"a": 1, "d": 4}; !maps.EqualFunc(got, want, func(v *int, w int) bool { return *v == w }) {
+			t.Errorf("AsMap() got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("SetOnChange_ReplacesPreviousCallback", func(t *testing.T) {
+		ps := NewPatchSet(NewPatchFromMap(map[string]*int{"a": ptr.To(1)}))
+		first := recordOnChange(t, ps)
+		second := recordOnChange(t, ps)
+		b := ptr.To(2)
+		ps.SetCurrent("b", b)
+		assertEvents(t, "first callback", first)
+		assertEvents(t, "second callback", second, present("b", b))
+	})
+}
+
+// TestPatchSetRevertOnChange checks that Revert reports exactly the keys of the dropped
+// layer, once each, with their repaired effective value.
+func TestPatchSetRevertOnChange(t *testing.T) {
 	tests := map[string]struct {
 		patchLayers []map[string]*int
-		// wantReverted maps every key the callback should see to the effective value
-		// FindValue must already return for it during the callback (nil: not found).
-		wantReverted map[string]*int
+		// wantReported maps every key the callback should see to the effective value
+		// it should be reported with (nil: absent).
+		wantReported map[string]*int
 		wantAfter    map[string]int
 	}{
 		"EmptyPatchSet": {
 			patchLayers:  []map[string]*int{},
-			wantReverted: map[string]*int{},
+			wantReported: map[string]*int{},
 			wantAfter:    map[string]int{},
 		},
 		// The base layer is never dropped, so the callback must not see its keys.
 		"BaseLayerOnly_NoOp": {
 			patchLayers:  []map[string]*int{{"a": ptr.To(1), "b": ptr.To(2)}},
-			wantReverted: map[string]*int{},
+			wantReported: map[string]*int{},
 			wantAfter:    map[string]int{"a": 1, "b": 2},
 		},
 		"TopLayerEmpty": {
 			patchLayers:  []map[string]*int{{"a": ptr.To(1)}, {}},
-			wantReverted: map[string]*int{},
+			wantReported: map[string]*int{},
 			wantAfter:    map[string]int{"a": 1},
 		},
 		"ModifiedKeys_RestoredFromLowerLayer": {
 			patchLayers:  []map[string]*int{{"a": ptr.To(1), "b": ptr.To(2)}, {"a": ptr.To(10)}},
-			wantReverted: map[string]*int{"a": ptr.To(1)},
+			wantReported: map[string]*int{"a": ptr.To(1)},
 			wantAfter:    map[string]int{"a": 1, "b": 2},
 		},
 		"AddedKey_Disappears": {
 			patchLayers:  []map[string]*int{{"a": ptr.To(1)}, {"c": ptr.To(3)}},
-			wantReverted: map[string]*int{"c": nil},
+			wantReported: map[string]*int{"c": nil},
 			wantAfter:    map[string]int{"a": 1},
 		},
 		"DeletedKey_Restored": {
 			patchLayers:  []map[string]*int{{"a": ptr.To(1), "b": ptr.To(2)}, {"b": nil}},
-			wantReverted: map[string]*int{"b": ptr.To(2)},
+			wantReported: map[string]*int{"b": ptr.To(2)},
 			wantAfter:    map[string]int{"a": 1, "b": 2},
 		},
+		// The key ends up absent both before and after - it's still reported.
 		"DeletedKey_DeletedInLowerLayerToo": {
 			patchLayers:  []map[string]*int{{"a": ptr.To(1), "b": ptr.To(2)}, {"b": nil}, {"b": nil}},
-			wantReverted: map[string]*int{"b": nil},
+			wantReported: map[string]*int{"b": nil},
 			wantAfter:    map[string]int{"a": 1},
 		},
 		"OnlyTopLayerKeysReported": {
@@ -1107,7 +1385,7 @@ func TestPatchSetRevertWith(t *testing.T) {
 				{"b": ptr.To(20), "c": ptr.To(3)},
 				{"c": ptr.To(30), "a": nil, "d": ptr.To(4)},
 			},
-			wantReverted: map[string]*int{"a": ptr.To(1), "c": ptr.To(3), "d": nil},
+			wantReported: map[string]*int{"a": ptr.To(1), "c": ptr.To(3), "d": nil},
 			wantAfter:    map[string]int{"a": 1, "b": 20, "c": 3},
 		},
 	}
@@ -1116,50 +1394,56 @@ func TestPatchSetRevertWith(t *testing.T) {
 		t.Run(testName, func(t *testing.T) {
 			patchset := buildTestPatchSet(t, test.patchLayers)
 
-			gotReverted := map[string]bool{}
-			patchset.RevertWith(func(key string) {
-				if gotReverted[key] {
-					t.Errorf("RevertWith(): key %q reported more than once", key)
+			gotReported := map[string]bool{}
+			patchset.SetOnChange(func(key string, value int, present bool) {
+				if gotReported[key] {
+					t.Errorf("onChange(): key %q reported more than once", key)
 				}
-				gotReverted[key] = true
+				gotReported[key] = true
 
-				want, expected := test.wantReverted[key]
+				want, expected := test.wantReported[key]
 				if !expected {
-					t.Errorf("RevertWith(): unexpected key %q reported", key)
+					t.Errorf("onChange(): unexpected key %q reported", key)
 					return
 				}
-				// The effective value has to be repaired before the callback runs.
-				got, found := patchset.FindValue(key)
-				if want == nil && found {
-					t.Errorf("RevertWith(): during callback FindValue(%q) = %v, want not found", key, got)
+				if want == nil && (present || value != 0) {
+					t.Errorf("onChange(%q, %v, %v), want absent with the zero value", key, value, present)
 				}
-				if want != nil && (!found || got != *want) {
-					t.Errorf("RevertWith(): during callback FindValue(%q) = (%v, %v), want (%v, true)", key, got, found, *want)
+				if want != nil && (!present || value != *want) {
+					t.Errorf("onChange(%q, %v, %v), want (%v, true)", key, value, present, *want)
+				}
+				// The effective value has to be repaired before the callback runs.
+				if got, found := patchset.FindValue(key); got != value || found != present {
+					t.Errorf("onChange(%q, %v, %v) called while FindValue(%q) = (%v, %v)", key, value, present, key, got, found)
 				}
 			})
+			patchset.Revert()
 
-			if len(gotReverted) != len(test.wantReverted) {
-				t.Errorf("RevertWith() reported %v, want keys of %v", gotReverted, test.wantReverted)
+			if len(gotReported) != len(test.wantReported) {
+				t.Errorf("Revert() reported %v, want keys of %v", gotReported, test.wantReported)
 			}
 			if got := patchset.AsMap(); !maps.Equal(got, test.wantAfter) {
-				t.Errorf("after RevertWith() AsMap() = %v, want %v", got, test.wantAfter)
+				t.Errorf("after Revert() AsMap() = %v, want %v", got, test.wantAfter)
 			}
 		})
 	}
 }
 
-func TestPatchSetRevertWithNilCallbackMatchesRevert(t *testing.T) {
+// TestPatchSetRevertOnChangeMatchesRevert checks that the callback doesn't change what a
+// Revert does to the PatchSet itself.
+func TestPatchSetRevertOnChangeMatchesRevert(t *testing.T) {
 	layers := []map[string]*int{
 		{"a": ptr.To(1), "b": ptr.To(2)},
 		{"b": nil, "c": ptr.To(3), "a": ptr.To(10)},
 	}
-	withNil := buildTestPatchSet(t, layers)
+	withCallback := buildTestPatchSet(t, layers)
+	withCallback.SetOnChange(func(string, int, bool) {})
 	plain := buildTestPatchSet(t, layers)
 
-	withNil.RevertWith(nil)
+	withCallback.Revert()
 	plain.Revert()
 
-	if !maps.Equal(withNil.AsMap(), plain.AsMap()) {
-		t.Errorf("RevertWith(nil) = %v, Revert() = %v, want equal", withNil.AsMap(), plain.AsMap())
+	if !maps.Equal(withCallback.AsMap(), plain.AsMap()) {
+		t.Errorf("Revert() with a callback = %v, without = %v, want equal", withCallback.AsMap(), plain.AsMap())
 	}
 }

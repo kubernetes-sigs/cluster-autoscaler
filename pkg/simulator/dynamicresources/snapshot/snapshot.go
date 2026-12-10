@@ -51,45 +51,28 @@ type Snapshot struct {
 
 	// allocatedState is derived from resourceClaims and maintained as they change, so
 	// that the scheduler can be answered without walking every claim on every attempt.
-	// Access it through allocationTracker(), never directly - a Snapshot can be built as
-	// a struct literal (see CloneTestSnapshot) and leave this nil.
+	// It's nil until first needed - access it through ensureAllocatedState(). A Snapshot
+	// can also be built as a struct literal (see CloneTestSnapshot) and leave this nil.
 	//
-	// Every write to resourceClaims has to go through setResourceClaim/deleteResourceClaim
-	// to keep this in sync.
+	// Once created, the tracker is subscribed to resourceClaims via SetOnChange, so every
+	// change of an effective claim - from any write, or from a Revert - reaches it without
+	// the write sites having to know about it.
 	allocatedState *allocatedStateTracker
 }
 
-// allocationTracker returns the tracker holding the state derived from the ResourceClaims,
-// creating it if needed.
-func (s *Snapshot) allocationTracker() *allocatedStateTracker {
+// ensureAllocatedState returns the tracker holding the state derived from the
+// ResourceClaims, creating it if needed. Creating it walks all the claims once, and
+// subscribes the tracker to every subsequent change of them.
+//
+// Until this is first called, the Snapshot pays nothing for the tracker, which is the case
+// for the whole life of a snapshot whenever DRA is disabled.
+func (s *Snapshot) ensureAllocatedState() *allocatedStateTracker {
 	if s.allocatedState == nil {
-		s.allocatedState = newAllocatedStateTracker()
+		tracker := newAllocatedStateTracker(s.resourceClaims.Values())
+		s.resourceClaims.SetOnChange(tracker.onClaimChange)
+		s.allocatedState = tracker
 	}
 	return s.allocatedState
-}
-
-// walkResourceClaims iterates over all effective ResourceClaims in the Snapshot, without
-// materializing them into a slice.
-func (s *Snapshot) walkResourceClaims(f func(*resourceapi.ResourceClaim) bool) {
-	for claim := range s.resourceClaims.Values() {
-		if !f(claim) {
-			return
-		}
-	}
-}
-
-// setResourceClaim adds or updates a ResourceClaim in the current patch layer, keeping the
-// derived allocated state in sync.
-func (s *Snapshot) setResourceClaim(claimId ResourceClaimId, claim *resourceapi.ResourceClaim) {
-	s.resourceClaims.SetCurrent(claimId, claim)
-	s.allocationTracker().apply(claimId, claim)
-}
-
-// deleteResourceClaim marks a ResourceClaim as deleted in the current patch layer, keeping
-// the derived allocated state in sync.
-func (s *Snapshot) deleteResourceClaim(claimId ResourceClaimId) {
-	s.resourceClaims.DeleteCurrent(claimId)
-	s.allocationTracker().withdraw(claimId)
 }
 
 // nonNodeLocalResourceSlicesIdentifier is a special key used in the resourceSlices patchSet
@@ -159,7 +142,7 @@ func (s *Snapshot) AddClaims(newClaims []*resourceapi.ResourceClaim) error {
 	}
 
 	for _, claim := range newClaims {
-		s.setResourceClaim(GetClaimId(claim), claim)
+		s.resourceClaims.SetCurrent(GetClaimId(claim), claim)
 	}
 
 	return nil
@@ -186,13 +169,13 @@ func (s *Snapshot) RemovePodOwnedClaims(ctx context.Context, pod *apiv1.Pod) {
 		// TODO(autoscaler/issues/9570): KEP-5729 changed IsForPod to be able to work
 		// with pod groups, re-evaluate whether they need to be considered here.
 		if err := resourceclaim.IsForPod(pod, claim, false); err == nil {
-			s.deleteResourceClaim(claimId)
+			s.resourceClaims.DeleteCurrent(claimId)
 			continue
 		}
 
 		claim := s.ensureClaimWritable(claim)
 		drautils.ClearPodReservationInPlace(claim, pod)
-		s.setResourceClaim(claimId, claim)
+		s.resourceClaims.SetCurrent(claimId, claim)
 	}
 }
 
@@ -217,7 +200,7 @@ func (s *Snapshot) ReservePodClaims(pod *apiv1.Pod) error {
 		claimId := GetClaimId(claim)
 		claim := s.ensureClaimWritable(claim)
 		drautils.AddPodReservationInPlace(claim, pod)
-		s.setResourceClaim(claimId, claim)
+		s.resourceClaims.SetCurrent(claimId, claim)
 	}
 
 	return nil
@@ -242,7 +225,7 @@ func (s *Snapshot) UnreservePodClaims(pod *apiv1.Pod) error {
 			drautils.DeallocateClaimInPlace(claim)
 		}
 
-		s.setResourceClaim(claimId, claim)
+		s.resourceClaims.SetCurrent(claimId, claim)
 	}
 	return nil
 }
@@ -275,7 +258,7 @@ func (s *Snapshot) Commit() {
 	s.deviceClasses.Commit()
 	s.resourceClaims.Commit()
 	s.resourceSlices.Commit()
-	// The effective value of every claim is unchanged by a Commit, so the derived
+	// Commit doesn't change the effective value of any claim, so the derived
 	// allocated state stays valid.
 }
 
@@ -284,25 +267,10 @@ func (s *Snapshot) Commit() {
 func (s *Snapshot) Revert() {
 	s.deviceClasses.Revert()
 	s.resourceSlices.Revert()
-
-	// A Revert changes the effective value of exactly the claims recorded in the layer
-	// being dropped, without any of them going through setResourceClaim. RevertWith
-	// reports each of them once its effective value has been repaired, so the tracker can
-	// re-read just those - O(P) in the size of the dropped layer, the same class as the
-	// Revert itself. On an unforked PatchSet RevertWith drops nothing and reports nothing,
-	// so a no-op Revert never walks the base layer holding every claim.
-	//
-	// Skipped entirely when nothing has been derived from the claims yet, which is the
-	// case for the whole life of a snapshot whenever DRA is disabled - going through
-	// allocationTracker() here would build a tracker just to ask whether it exists.
-	if s.allocatedState == nil || !s.allocatedState.isBuilt() {
-		s.resourceClaims.Revert()
-		return
-	}
-	tracker := s.allocatedState
-	s.resourceClaims.RevertWith(func(claimId ResourceClaimId) {
-		tracker.refreshClaim(claimId, s.getResourceClaim)
-	})
+	// The derived allocated state, if built, is notified of every claim whose
+	// effective value the Revert changes through the resourceClaims callback - O(P) in
+	// the size of the dropped layer, the same class as the Revert itself.
+	s.resourceClaims.Revert()
 }
 
 // Fork adds a new, empty patch layer to the top of the stack for all
@@ -329,7 +297,7 @@ func (s *Snapshot) listResourceClaims() []*resourceapi.ResourceClaim {
 // This is typically used internally when a claim's state (like allocation) changes.
 func (s *Snapshot) configureResourceClaim(claim *resourceapi.ResourceClaim) {
 	claimId := ResourceClaimId{Name: claim.Name, Namespace: claim.Namespace}
-	s.setResourceClaim(claimId, claim)
+	s.resourceClaims.SetCurrent(claimId, claim)
 }
 
 // getResourceClaim retrieves a specific ResourceClaim by its ID from the snapshot.

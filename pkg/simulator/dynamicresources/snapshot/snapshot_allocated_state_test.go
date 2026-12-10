@@ -44,8 +44,8 @@ import (
 //
 // It deliberately shares no traversal code with the implementation it checks: it walks the
 // allocation results itself rather than going through forEachAllocatedResult, and lists the
-// claims with listResourceClaims rather than the Snapshot.walkResourceClaims wrapper the
-// tracker builds itself from. Both of those are part of what is under test here, and a
+// claims with listResourceClaims rather than the PatchSet.Values iterator the tracker builds
+// itself from. Both of those are part of what is under test here, and a
 // reference that called them would agree with a broken tracker about a skipped or
 // double-counted result.
 func referenceAllocatedState(snapshot *Snapshot, enabledConsumableCapacity bool) *structured.AllocatedState {
@@ -186,7 +186,7 @@ func TestAllocatedStateTrackerMatchesReference(t *testing.T) {
 
 			// Deleting a claim withdraws its devices.
 			snapshot.Fork()
-			snapshot.deleteResourceClaim(GetClaimId(extra))
+			snapshot.resourceClaims.DeleteCurrent(GetClaimId(extra))
 			assertStateMatchesReference(t, snapshot, "after deleting a claim")
 
 			snapshot.Revert()
@@ -267,8 +267,10 @@ func TestAllocatedStateRevertWithoutForkRefreshesNothing(t *testing.T) {
 	})
 }
 
-// TestAllocatedStateTrackerBuildsLazily checks that mutations applied before the state is
-// ever read are still reflected, since the tracker skips updates until its first full pass.
+// TestAllocatedStateTrackerBuildsLazily checks that the tracker is not created until the
+// state is first read - not even by writes to the claims - and that writes applied before
+// that first read are still reflected, since the tracker is populated from the claims
+// effective at that point.
 func TestAllocatedStateTrackerBuildsLazily(t *testing.T) {
 	snapshot := NewSnapshot(nil, nil, nil, nil)
 
@@ -276,12 +278,160 @@ func TestAllocatedStateTrackerBuildsLazily(t *testing.T) {
 	if err := snapshot.AddClaims([]*resourceapi.ResourceClaim{claim}); err != nil {
 		t.Fatalf("AddClaims(): %v", err)
 	}
+	snapshot.Fork()
+	other := allocatedStateTestClaim("default", "other", allocationForDevices(dedicatedResult("driver", "pool", "dev-2")))
+	snapshot.configureResourceClaim(other)
+	snapshot.Revert()
+	snapshot.Commit()
+
+	if snapshot.allocatedState != nil {
+		t.Fatalf("allocated state tracker created before the first read")
+	}
 
 	// First read of the state - has to pick up the claim added before any read.
 	assertStateMatchesReference(t, snapshot, "after first read")
+	if snapshot.allocatedState == nil {
+		t.Fatalf("allocated state tracker not created by the first read")
+	}
 
 	if want := structured.MakeDeviceID("driver", "pool", "dev-1"); !deviceAllocated(t, snapshot, want) {
 		t.Errorf("GatherAllocatedState(): device %v missing from the allocated state", want)
+	}
+	if notWant := structured.MakeDeviceID("driver", "pool", "dev-2"); deviceAllocated(t, snapshot, notWant) {
+		t.Errorf("GatherAllocatedState(): device %v of a reverted claim present in the allocated state", notWant)
+	}
+
+	// Repeated reads reuse the same tracker rather than building a new one.
+	tracker := snapshot.allocatedState
+	assertStateMatchesReference(t, snapshot, "after second read")
+	if snapshot.allocatedState != tracker {
+		t.Errorf("allocated state tracker rebuilt by a second read")
+	}
+}
+
+// TestAllocatedStateTrackerCloneIndependence checks that a Snapshot and its
+// CloneTestSnapshot copy keep fully independent allocated state: changes to the claims of
+// either one, including Revert, never reach the other's tracker. ClonePatchSet doesn't copy
+// the change callback, so a clone has to build and subscribe its own tracker.
+func TestAllocatedStateTrackerCloneIndependence(t *testing.T) {
+	dev := func(name string) structured.DeviceID { return structured.MakeDeviceID("driver", "pool", name) }
+	newClaim := func(name, device string) *resourceapi.ResourceClaim {
+		return allocatedStateTestClaim("default", name, allocationForDevices(dedicatedResult("driver", "pool", device)))
+	}
+	assertDevices := func(t *testing.T, snapshot *Snapshot, step string, want ...string) {
+		t.Helper()
+		assertStateMatchesReference(t, snapshot, step)
+		got, err := snapshot.ResourceClaims().ListAllAllocatedDevices()
+		if err != nil {
+			t.Fatalf("%s: ListAllAllocatedDevices(): %v", step, err)
+		}
+		wantSet := sets.New[structured.DeviceID]()
+		for _, name := range want {
+			wantSet.Insert(dev(name))
+		}
+		if diff := cmp.Diff(wantSet, got); diff != "" {
+			t.Errorf("%s: ListAllAllocatedDevices(): unexpected output (-want +got): %s", step, diff)
+		}
+	}
+
+	for _, buildOriginalFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("originalBuiltBeforeClone=%v", buildOriginalFirst), func(t *testing.T) {
+			a, b := newClaim("a", "dev-a"), newClaim("b", "dev-b")
+			original := NewSnapshot(map[ResourceClaimId]*resourceapi.ResourceClaim{GetClaimId(a): a, GetClaimId(b): b}, nil, nil, nil)
+			original.Fork()
+			if buildOriginalFirst {
+				assertDevices(t, original, "original before clone", "dev-a", "dev-b")
+			}
+
+			clone := CloneTestSnapshot(original)
+			if clone.allocatedState != nil {
+				t.Fatalf("clone has an allocated state tracker before its first read")
+			}
+
+			// Changing the original must not reach the clone, built or not.
+			original.configureResourceClaim(newClaim("a", "dev-a2"))
+			original.resourceClaims.DeleteCurrent(GetClaimId(b))
+			if clone.allocatedState != nil {
+				t.Fatalf("writes to the original created a tracker in the clone")
+			}
+			assertDevices(t, clone, "clone after original changed", "dev-a", "dev-b")
+			assertDevices(t, original, "original after change", "dev-a2")
+			if clone.allocatedState == original.allocatedState {
+				t.Fatalf("clone shares the original's allocated state tracker")
+			}
+
+			// Changing the clone must not reach the original.
+			clone.configureResourceClaim(newClaim("c", "dev-c"))
+			clone.resourceClaims.DeleteCurrent(GetClaimId(a))
+			assertDevices(t, clone, "clone after change", "dev-b", "dev-c")
+			assertDevices(t, original, "original after clone changed", "dev-a2")
+
+			// Reverting either one only affects its own tracker.
+			original.Revert()
+			assertDevices(t, original, "original after Revert", "dev-a", "dev-b")
+			assertDevices(t, clone, "clone after original Revert", "dev-b", "dev-c")
+
+			clone.Revert()
+			assertDevices(t, clone, "clone after Revert", "dev-a", "dev-b")
+			original.configureResourceClaim(newClaim("d", "dev-d"))
+			assertDevices(t, original, "original after write past Revert", "dev-a", "dev-b", "dev-d")
+			assertDevices(t, clone, "clone after original write past Revert", "dev-a", "dev-b")
+		})
+	}
+}
+
+// BenchmarkSnapshotAllocatedStateForkModifyRevert isolates the cost of keeping the allocated
+// state in sync across a Fork -> write K claims -> Revert cycle, followed by the read the
+// scheduler does on every attempt, without any scheduler work around it. The tracker is
+// built before the timer starts, so every write and every Revert goes through it.
+//
+// To run it on a branch where only Snapshot.deleteResourceClaim (rather than every
+// resourceClaims.DeleteCurrent) reaches the tracker, call that instead.
+func BenchmarkSnapshotAllocatedStateForkModifyRevert(b *testing.B) {
+	const numClaims = 1000
+	for _, op := range []string{"Modify", "Delete"} {
+		for _, k := range []int{1, 10, 100} {
+			b.Run(fmt.Sprintf("N=%d/%s/K=%d", numClaims, op, k), func(b *testing.B) {
+				claims := make(map[ResourceClaimId]*resourceapi.ResourceClaim, numClaims)
+				for i := 0; i < numClaims; i++ {
+					claim := allocatedStateTestClaim("default", fmt.Sprintf("claim-%d", i),
+						allocationForDevices(dedicatedResult("driver", "pool", fmt.Sprintf("dev-%d", i))))
+					claims[GetClaimId(claim)] = claim
+				}
+				// The replacements are prepared up front, so the loop measures only
+				// the snapshot and tracker work.
+				modified := make([]*resourceapi.ResourceClaim, k)
+				for i := range modified {
+					modified[i] = allocatedStateTestClaim("default", fmt.Sprintf("claim-%d", i),
+						allocationForDevices(dedicatedResult("driver", "pool", fmt.Sprintf("dev-new-%d", i))))
+				}
+				snapshot := NewSnapshot(claims, nil, nil, nil)
+				if _, err := snapshot.ResourceClaims().GatherAllocatedState(); err != nil {
+					b.Fatalf("GatherAllocatedState(): %v", err)
+				}
+
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					snapshot.Fork()
+					for _, claim := range modified {
+						if op == "Modify" {
+							snapshot.configureResourceClaim(claim)
+						} else {
+							snapshot.resourceClaims.DeleteCurrent(GetClaimId(claim))
+						}
+					}
+					snapshot.Revert()
+					state, err := snapshot.ResourceClaims().GatherAllocatedState()
+					if err != nil {
+						b.Fatalf("GatherAllocatedState(): %v", err)
+					}
+					if state.AllocatedDevices.Len() != numClaims {
+						b.Fatalf("GatherAllocatedState(): got %d allocated devices, want %d", state.AllocatedDevices.Len(), numClaims)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -327,7 +477,7 @@ func TestAllocatedStateTrackerConsumedCapacityIsCopied(t *testing.T) {
 	capacity["memory"] = quantity
 
 	// Withdrawing has to remove exactly what was added, leaving nothing behind.
-	snapshot.deleteResourceClaim(GetClaimId(claim))
+	snapshot.resourceClaims.DeleteCurrent(GetClaimId(claim))
 
 	state, err := snapshot.ResourceClaims().GatherAllocatedState()
 	if err != nil {
@@ -370,12 +520,12 @@ func TestAllocatedStateTrackerDuplicateDevice(t *testing.T) {
 		t.Fatalf("device %v should be allocated", deviceID)
 	}
 
-	snapshot.deleteResourceClaim(GetClaimId(first))
+	snapshot.resourceClaims.DeleteCurrent(GetClaimId(first))
 	if !deviceAllocated(t, snapshot, deviceID) {
 		t.Errorf("device %v should still be allocated while the second claim holds it", deviceID)
 	}
 
-	snapshot.deleteResourceClaim(GetClaimId(second))
+	snapshot.resourceClaims.DeleteCurrent(GetClaimId(second))
 	if deviceAllocated(t, snapshot, deviceID) {
 		t.Errorf("device %v should be released once no claim holds it", deviceID)
 	}
@@ -418,7 +568,7 @@ func TestAllocatedStateTrackerAliasedClaim(t *testing.T) {
 
 	// The device was reached through two aliases, so a leaked refcount would keep it in the
 	// state past the removal of the only claim holding it.
-	snapshot.deleteResourceClaim(GetClaimId(claim))
+	snapshot.resourceClaims.DeleteCurrent(GetClaimId(claim))
 	assertStateMatchesReference(t, snapshot, "after delete")
 
 	if deviceID := structured.MakeDeviceID("driver", "pool", "dev-1"); deviceAllocated(t, snapshot, deviceID) {

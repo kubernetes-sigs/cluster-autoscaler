@@ -43,6 +43,9 @@ import (
 //   - N: The number of patch layers in the PatchSet.
 //   - P: The number of modified/deleted entries in a single patch layer
 //
+// Callers maintaining state derived from the effective key/value pairs can subscribe to
+// every change of them with SetOnChange, instead of hooking each write site themselves.
+//
 // Read operations never modify the PatchSet, so they can safely run concurrently with each
 // other. The PatchSet must not be modified concurrently with any other operation.
 type PatchSet[K comparable, V any] struct {
@@ -53,9 +56,14 @@ type PatchSet[K comparable, V any] struct {
 	// effective holds the effective key/value pairs - the result of applying
 	// all the patches in order. It's always up to date.
 	effective map[K]V
+
+	// onChange, if non-nil, is called after every effective value update or removal.
+	// See SetOnChange.
+	onChange func(key K, value V, present bool)
 }
 
 // NewPatchSet creates a new PatchSet, initializing it with the provided base patches.
+// The returned PatchSet has no callback registered, see SetOnChange.
 func NewPatchSet[K comparable, V any](patches ...*Patch[K, V]) *PatchSet[K, V] {
 	p := &PatchSet[K, V]{
 		patches:   patches,
@@ -91,22 +99,16 @@ func (p *PatchSet[K, V]) Commit() {
 
 // Revert removes the topmost patch layer.
 // Any modifications or deletions recorded in that layer are discarded.
+//
+// The keys modified or deleted in the dropped layer are exactly the ones whose effective
+// value may change, so if a callback is registered with SetOnChange, it is called once for
+// each of them, after its effective value has been repaired. The callback may be called for
+// a key whose effective value ends up unchanged. During the callback, other keys of the
+// dropped layer may not have been repaired yet.
+//
+// It's a no-op for a PatchSet with a single patch (or none): the base layer is never
+// dropped, so the callback is not called at all.
 func (p *PatchSet[K, V]) Revert() {
-	p.RevertWith(nil)
-}
-
-// RevertWith removes the topmost patch layer like Revert, and additionally calls
-// onRevertedKey (if non-nil) for every key modified or deleted in the dropped layer.
-// These are exactly the keys whose effective value may have changed, which lets callers
-// maintaining state derived from the PatchSet refresh only what the Revert affects.
-//
-// When onRevertedKey is called for a key, the effective value of that key has already
-// been repaired, so FindValue returns the post-Revert value. onRevertedKey must not
-// modify the PatchSet.
-//
-// Like Revert, it's a no-op for a PatchSet with a single patch (or none): the base layer
-// is never dropped, so onRevertedKey is not called at all.
-func (p *PatchSet[K, V]) RevertWith(onRevertedKey func(K)) {
 	if len(p.patches) <= 1 {
 		return
 	}
@@ -116,22 +118,33 @@ func (p *PatchSet[K, V]) RevertWith(onRevertedKey func(K)) {
 
 	// Only keys modified or deleted in the reverted patch could have changed
 	// their effective value - re-resolve them from the remaining patches.
-	for key := range currentPatch.modified {
-		p.repairEffectiveKey(key)
-		if onRevertedKey != nil {
-			onRevertedKey(key)
+	// The callback is checked once rather than per key, so that a PatchSet
+	// without one pays nothing for the option.
+	onChange := p.onChange
+	if onChange == nil {
+		for key := range currentPatch.modified {
+			p.repairEffectiveKey(key)
 		}
+		for key := range currentPatch.deleted {
+			p.repairEffectiveKey(key)
+		}
+		return
+	}
+
+	// modified and deleted are disjoint, so every key is reported exactly once.
+	for key := range currentPatch.modified {
+		value, present := p.repairEffectiveKey(key)
+		onChange(key, value, present)
 	}
 	for key := range currentPatch.deleted {
-		p.repairEffectiveKey(key)
-		if onRevertedKey != nil {
-			onRevertedKey(key)
-		}
+		value, present := p.repairEffectiveKey(key)
+		onChange(key, value, present)
 	}
 }
 
-// repairEffectiveKey recomputes the effective value of the key from the patches.
-func (p *PatchSet[K, V]) repairEffectiveKey(key K) {
+// repairEffectiveKey recomputes the effective value of the key from the patches,
+// and returns it along with whether the key is present at all.
+func (p *PatchSet[K, V]) repairEffectiveKey(key K) (value V, present bool) {
 	for i := len(p.patches) - 1; i >= 0; i-- {
 		patch := p.patches[i]
 		if patch.IsDeleted(key) {
@@ -139,10 +152,37 @@ func (p *PatchSet[K, V]) repairEffectiveKey(key K) {
 		}
 		if value, found := patch.Get(key); found {
 			p.effective[key] = value
-			return
+			return value, true
 		}
 	}
 	delete(p.effective, key)
+	return value, false
+}
+
+// SetOnChange registers onChange to be called after every change of an effective value,
+// replacing any callback registered before. Passing nil removes the callback.
+//
+// onChange is called with the key and its new effective value, or with the zero value and
+// present=false if the key is no longer present:
+//   - SetCurrent(key, value) calls onChange(key, value, true), even if the key already had
+//     that same value. Values are commonly pointers mutated in place and then set again,
+//     so an unchanged value does not mean unchanged contents.
+//   - DeleteCurrent(key) calls onChange(key, zero, false), even if the key wasn't present.
+//   - Revert() calls it for every key recorded in the dropped layer, see Revert.
+//   - Fork() and Commit() never change effective values, so they never call it.
+//
+// Callers must therefore treat a call as "the effective value of key may have changed, and
+// is now (value, present)" - handling it has to be idempotent.
+//
+// onChange is not called for the key/value pairs already present when it is registered:
+// callers are expected to initialize their derived state from Values() first. By the time
+// onChange runs for a key, FindValue already returns the new effective value for it.
+// onChange must not modify the PatchSet.
+//
+// Like any other modification, SetOnChange must not be called concurrently with other
+// operations on the PatchSet.
+func (p *PatchSet[K, V]) SetOnChange(onChange func(key K, value V, present bool)) {
+	p.onChange = onChange
 }
 
 // FindValue returns the effective value of the key and true if found, or the zero value
@@ -187,6 +227,9 @@ func (p *PatchSet[K, V]) SetCurrent(key K, value V) {
 	currentPatch := p.patches[len(p.patches)-1]
 	currentPatch.Set(key, value)
 	p.effective[key] = value
+	if p.onChange != nil {
+		p.onChange(key, value, true)
+	}
 }
 
 // DeleteCurrent marks a key as deleted in the topmost patch layer.
@@ -198,6 +241,10 @@ func (p *PatchSet[K, V]) DeleteCurrent(key K) {
 	currentPatch := p.patches[len(p.patches)-1]
 	currentPatch.Delete(key)
 	delete(p.effective, key)
+	if p.onChange != nil {
+		var zero V
+		p.onChange(key, zero, false)
+	}
 }
 
 // InCurrentPatch checks if the key is available in the topmost patch layer.
@@ -227,6 +274,11 @@ func totalKeyCount[K comparable, V any](patches []*Patch[K, V]) int {
 // ClonePatchSet creates a deep copy of a PatchSet object with the same patch layers
 // structure, while copying keys and values using cloneKey and cloneValue functions
 // provided.
+//
+// The callback registered with SetOnChange, if any, is intentionally not copied. It
+// typically updates state owned by whoever registered it on the original PatchSet, and
+// changes to the clone must not leak into that state. The clone starts with no callback,
+// and its owner can register its own.
 //
 // This function is intended for testing purposes only.
 func ClonePatchSet[K comparable, V any](ps *PatchSet[K, V], cloneKey func(K) K, cloneValue func(V) V) *PatchSet[K, V] {

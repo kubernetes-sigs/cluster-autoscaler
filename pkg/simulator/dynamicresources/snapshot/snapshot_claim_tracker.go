@@ -90,8 +90,7 @@ func (ct snapshotClaimTracker) Get(namespace, claimName string) (*resourceapi.Re
 // ListAllAllocatedDevices returns every device consumed by the ResourceClaims in the
 // snapshot. The returned set is borrowed - see "Borrowed collections" above.
 func (ct snapshotClaimTracker) ListAllAllocatedDevices() (sets.Set[structured.DeviceID], error) {
-	tracker := ct.snapshot.allocationTracker()
-	tracker.ensureBuilt(ct.snapshot.walkResourceClaims)
+	tracker := ct.snapshot.ensureAllocatedState()
 	return tracker.allDevices.set, nil
 }
 
@@ -102,8 +101,7 @@ func (ct snapshotClaimTracker) ListAllAllocatedDevices() (sets.Set[structured.De
 // The scheduler calls this once per PreFilter, that is once per pod scheduling attempt, so
 // the state is maintained as ResourceClaims change rather than recomputed here.
 func (ct snapshotClaimTracker) GatherAllocatedState() (*structured.AllocatedState, error) {
-	tracker := ct.snapshot.allocationTracker()
-	tracker.ensureBuilt(ct.snapshot.walkResourceClaims)
+	tracker := ct.snapshot.ensureAllocatedState()
 
 	// The AllocatedState wrapper is built fresh on every call, so the fields below can be
 	// reassigned without disturbing the tracker or an earlier caller's copy of the struct.

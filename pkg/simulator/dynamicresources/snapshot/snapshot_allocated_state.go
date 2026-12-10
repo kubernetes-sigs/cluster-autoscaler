@@ -17,6 +17,8 @@ limitations under the License.
 package snapshot
 
 import (
+	"iter"
+
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -29,12 +31,17 @@ import (
 // DeviceID. Between two consecutive attempts only a handful of claims change, so the state
 // is instead maintained as claims are written and served directly.
 //
+// The tracker is created by Snapshot.ensureAllocatedState on the first read, populated from
+// every claim effective at that point, and from then on subscribed to the Snapshot's
+// ResourceClaims PatchSet via SetOnChange, which calls onClaimChange for every claim whose
+// effective value changes - on writes and on Revert alike.
+//
 // Time Complexities:
+//   - newAllocatedStateTracker(claims): O(C * D), once per Snapshot, on the first read.
 //   - apply(claimId, claim): O(D).
 //   - withdraw(claimId): O(D), over the devices the claim contributed when applied.
-//   - refreshClaim(claimId, lookup): O(D), called by Snapshot.Revert once per key of the
-//     dropped layer, so O(P * D) per Revert.
-//   - ensureBuilt(walkClaims): O(C * D) on the first read, O(1) on every read after that.
+//   - onClaimChange(claimId, claim, present): O(D). PatchSet.Revert calls it once per key
+//     of the dropped layer, so O(P * D) per Revert.
 //   - allocatedState(): O(1) - the collections are handed over as they are.
 //
 // Variables used in complexity analysis:
@@ -45,7 +52,7 @@ import (
 // The work moved onto a write is bounded by the claim being written, never by the size of
 // the Snapshot, and it takes the O(C * D) walk off every read but the first. Snapshot.Revert
 // is the one operation where the tracker adds work proportional to something other than a
-// single claim, and PatchSet.Revert already visits each of the P keys, so the refresh keeps
+// single claim, and PatchSet.Revert already visits each of the P keys, so the update keeps
 // it in the same complexity class with a larger constant.
 //
 // Withdrawing a claim cannot work by looking at its previous value: Snapshot mutates claims
@@ -72,10 +79,6 @@ type allocatedStateTracker struct {
 
 	// contributions records what each claim currently adds to the collections above.
 	contributions map[ResourceClaimId]*claimContribution
-
-	// built is false until the state has been populated from a full pass over the claims.
-	// Writes are ignored while it is false, because that first pass picks them up anyway.
-	built bool
 }
 
 // claimContribution is what a single ResourceClaim adds to the tracked state.
@@ -93,44 +96,37 @@ type claimContribution struct {
 	capacity        []structured.DeviceConsumedCapacity
 }
 
-func newAllocatedStateTracker() *allocatedStateTracker {
-	return &allocatedStateTracker{
+// newAllocatedStateTracker returns a tracker populated from claims, which has to yield
+// every ResourceClaim effective in the Snapshot.
+func newAllocatedStateTracker(claims iter.Seq[*resourceapi.ResourceClaim]) *allocatedStateTracker {
+	t := &allocatedStateTracker{
 		devices:         newRefCountedSet[structured.DeviceID](),
 		allDevices:      newRefCountedSet[structured.DeviceID](),
 		sharedDeviceIDs: newRefCountedSet[structured.SharedDeviceID](),
 		capacity:        structured.NewConsumedCapacityCollection(),
 		contributions:   map[ResourceClaimId]*claimContribution{},
 	}
+	for claim := range claims {
+		t.apply(GetClaimId(claim), claim)
+	}
+	return t
 }
 
-// isBuilt reports whether the state has been populated. While it hasn't, updates are
-// skipped, because the first full pass picks them up anyway.
-func (t *allocatedStateTracker) isBuilt() bool {
-	return t.built
-}
-
-// ensureBuilt populates the state from a full pass over the claims, unless that has already
-// happened. walkClaims has to visit every ResourceClaim effective in the Snapshot.
-func (t *allocatedStateTracker) ensureBuilt(walkClaims func(func(*resourceapi.ResourceClaim) bool)) {
-	if t.built {
+// onClaimChange updates the contribution of the claim with the given id to match its new
+// effective value: claim if present, or none at all otherwise. It has the signature of a
+// PatchSet.SetOnChange callback, and like one, it may be called for a claim that didn't
+// actually change - re-applying a claim is idempotent.
+func (t *allocatedStateTracker) onClaimChange(claimId ResourceClaimId, claim *resourceapi.ResourceClaim, present bool) {
+	if !present {
+		t.withdraw(claimId)
 		return
 	}
-
-	// Mark as built first - apply is a no-op until it is.
-	t.built = true
-	walkClaims(func(claim *resourceapi.ResourceClaim) bool {
-		t.apply(GetClaimId(claim), claim)
-		return true
-	})
+	t.apply(claimId, claim)
 }
 
 // apply records the claim as the current contribution for claimId, withdrawing whatever the
 // claim contributed before. A nil claim only withdraws.
 func (t *allocatedStateTracker) apply(claimId ResourceClaimId, claim *resourceapi.ResourceClaim) {
-	if !t.built {
-		return
-	}
-
 	t.withdraw(claimId)
 	if claim == nil {
 		return
@@ -177,10 +173,6 @@ func (t *allocatedStateTracker) apply(claimId ResourceClaimId, claim *resourceap
 
 // forEachAllocatedResult invokes the provided callback for each allocation result in the
 // claim, along with the DeviceID derived from it. It does nothing for an unallocated claim.
-//
-// This replaces foreachAllocatedDevice, a fork of the corresponding scheduler logic that
-// split dedicated and shared devices for the on-demand GatherAllocatedState. That split now
-// happens in apply, the only caller.
 func forEachAllocatedResult(claim *resourceapi.ResourceClaim, callback func(structured.DeviceID, *resourceapi.DeviceRequestAllocationResult)) {
 	if claim.Status.Allocation == nil {
 		return
@@ -203,10 +195,6 @@ func ownedDeviceConsumedCapacity(deviceID structured.DeviceID, capacity map[reso
 
 // withdraw removes whatever the claim with the given id currently contributes.
 func (t *allocatedStateTracker) withdraw(claimId ResourceClaimId) {
-	if !t.built {
-		return
-	}
-
 	contribution, found := t.contributions[claimId]
 	if !found {
 		return
@@ -226,23 +214,6 @@ func (t *allocatedStateTracker) withdraw(claimId ResourceClaimId) {
 		t.capacity.Remove(deviceCapacity)
 	}
 	delete(t.contributions, claimId)
-}
-
-// refreshClaim re-reads the claim with the given id and updates its contribution. It is
-// used during a Revert, where the effective value of the reverted layer's keys changes
-// without any individual write going through the tracker. lookup returns the claim now
-// effective for an id, or false if there is none.
-func (t *allocatedStateTracker) refreshClaim(claimId ResourceClaimId, lookup func(ResourceClaimId) (*resourceapi.ResourceClaim, bool)) {
-	if !t.built {
-		return
-	}
-
-	claim, found := lookup(claimId)
-	if !found {
-		t.withdraw(claimId)
-		return
-	}
-	t.apply(claimId, claim)
 }
 
 // allocatedState returns the tracked state. The returned collections are the tracker's own
