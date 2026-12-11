@@ -354,3 +354,139 @@ func TestBookCapacityConsumed(t *testing.T) {
 		})
 	}
 }
+
+func TestBookCapacityPartialPodSets(t *testing.T) {
+	makeTemplate := func(name string) *apiv1.PodTemplate {
+		return &apiv1.PodTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+			Template:   apiv1.PodTemplateSpec{Spec: apiv1.PodSpec{Containers: []apiv1.Container{{Name: "c", Image: "img"}}}},
+		}
+	}
+	makeProvReq := func(name string) *provreqwrapper.ProvisioningRequest {
+		return provreqwrapper.NewProvisioningRequest(
+			&v1.ProvisioningRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+				Spec: v1.ProvisioningRequestSpec{
+					ProvisioningClassName: v1.ProvisioningClassCheckCapacity,
+					PodSets: []v1.PodSet{
+						{PodTemplateRef: v1.Reference{Name: "template-0"}, Count: 3},
+						{PodTemplateRef: v1.Reference{Name: "template-1"}, Count: 2},
+						{PodTemplateRef: v1.Reference{Name: "template-0"}, Count: 4}, // duplicate template name
+					},
+				},
+				Status: v1.ProvisioningRequestStatus{Conditions: []metav1.Condition{}},
+			},
+			[]*apiv1.PodTemplate{makeTemplate("template-0"), makeTemplate("template-1")},
+		)
+	}
+
+	testCases := []struct {
+		name               string
+		schedulablePodSets string // JSON, empty means no detail set
+		scheduledPods      int
+		omitTemplates      bool
+		wantPodCount       int
+		wantConsumed       bool
+	}{
+		{
+			name:         "no schedulablePodSets detail books all pods",
+			wantPodCount: 9,
+		},
+		{
+			name:               "first podset only (duplicate template at index 2 excluded): books 3 pods",
+			schedulablePodSets: `[0]`,
+			wantPodCount:       3,
+		},
+		{
+			name:               "second podset only: books 2 pods",
+			schedulablePodSets: `[1]`,
+			wantPodCount:       2,
+		},
+		{
+			name:               "first and third podsets: books 7 pods",
+			schedulablePodSets: `[0,2]`,
+			wantPodCount:       7,
+		},
+		{
+			name:               "empty schedulablePodSets books nothing and does not mark consumed",
+			schedulablePodSets: `[]`,
+			wantPodCount:       0,
+			wantConsumed:       false,
+		},
+		{
+			name:               "malformed schedulablePodSets falls back to all pods",
+			schedulablePodSets: `not-json`,
+			wantPodCount:       9,
+		},
+		{
+			name:               "null schedulablePodSets falls back to all pods",
+			schedulablePodSets: `null`,
+			wantPodCount:       9,
+		},
+		{
+			name:               "partial booking consumed when all booked pods (3) are scheduled",
+			schedulablePodSets: `[0]`,
+			scheduledPods:      3,
+			wantPodCount:       0,
+			wantConsumed:       true,
+		},
+		{
+			name:               "partial booking consumed even if pod templates were deleted",
+			schedulablePodSets: `[0]`,
+			scheduledPods:      3,
+			omitTemplates:      true,
+			wantPodCount:       0,
+			wantConsumed:       true,
+		},
+		{
+			name:               "partial booking not yet consumed when fewer than booked pods are scheduled",
+			schedulablePodSets: `[0]`,
+			scheduledPods:      2,
+			wantPodCount:       3,
+			wantConsumed:       false,
+		},
+	}
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			pr := makeProvReq("pr")
+			if test.omitTemplates {
+				pr.PodTemplates = nil
+			}
+			conditions.AddOrUpdateCondition(context.Background(), pr, v1.Provisioned, metav1.ConditionTrue, "", "", metav1.Now())
+			if test.schedulablePodSets != "" {
+				pr.SetProvisioningClassDetail(conditions.SchedulablePodSetsDetailKey, v1.Detail(test.schedulablePodSets))
+			}
+
+			node := BuildTestNode("node", 10000, 10000)
+			scheduled := make([]*apiv1.Pod, test.scheduledPods)
+			for i := range scheduled {
+				pod := BuildTestPod(fmt.Sprintf("pod-%d", i), 100, 0, func(p *apiv1.Pod) { p.Namespace = "ns"; p.Spec.NodeName = "node" })
+				pod.Annotations[v1.ProvisioningRequestPodAnnotationKey] = "pr"
+				scheduled[i] = pod
+			}
+
+			injector := &fakeInjector{pods: []*apiv1.Pod{}}
+			client := provreqclient.NewFakeProvisioningRequestClient(context.Background(), t, pr)
+			processor := &provReqProcessor{
+				now:        time.Now,
+				client:     client,
+				maxUpdated: 20,
+				injector:   injector,
+			}
+			autoscalingCtx, _ := NewScaleTestAutoscalingContext(config.AutoscalingOptions{}, nil, nil, nil, nil, nil, nil)
+			if err := autoscalingCtx.ClusterSnapshot.SetClusterState(context.Background(), []*apiv1.Node{node}, scheduled, nil, nil); err != nil {
+				t.Fatalf("failed to set cluster state: %v", err)
+			}
+
+			assert.NoError(t, processor.bookCapacity(context.Background(), &autoscalingCtx))
+			assert.Equal(t, test.wantPodCount, len(injector.pods))
+
+			updated, err := client.ProvisioningRequest(context.Background(), "ns", "pr")
+			assert.NoError(t, err)
+			cond := apimeta.FindStatusCondition(updated.Status.Conditions, v1.BookingExpired)
+			consumed := cond != nil && cond.Reason == conditions.CapacityBookingConsumedReason
+			assert.Equal(t, test.wantConsumed, consumed)
+			assert.False(t, apimeta.IsStatusConditionTrue(updated.Status.Conditions, v1.Failed))
+		})
+	}
+}
