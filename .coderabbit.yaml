@@ -1,0 +1,137 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+# Max 250 chars enforced by schema.v2.json.
+tone_instructions: "Be concise and direct. Max 2-3 brief sentences per comment. State the concrete bug and failure mode directly. No headers, praise, filler, intros, summaries, more than 1-2 backticked symbols, or emojis. Ask when unsure."
+early_access: false
+inheritance: false
+
+reviews:
+  # "quiet" filters harder than default "chill" and suppresses minor suggestions.
+  profile: "quiet"
+
+  # Keep reviews non-blocking and block author @coderabbitai approve/resolve commands.
+  auto_approvals:
+    enabled: false
+    allow_author_approval: false
+
+  # Disable both the GitHub check run and the fallback commit status.
+  review_progress: false
+  commit_status: false
+  fail_commit_status: false
+ 
+  # Never auto-edit PR descriptions and strip metadata and coding-agent prompt blocks.
+  high_level_summary: false
+  high_level_summary_in_walkthrough: false
+  review_info: false
+  enable_prompt_for_ai_agents: false
+
+  # Collapse and strip all optional sections from the mandatory walkthrough comment.
+  collapse_walkthrough: false
+  changed_files_summary: false
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  suggested_labels: false
+  auto_apply_labels: false
+  auto_assign_reviewers: false
+  in_progress_fortune: false
+  poem: false
+
+  # Enable slop detection.
+  slop_detection:
+    enabled: true
+    include_all_authors: true
+
+  path_filters:
+    - "!**/vendor/**"
+    - "!**/*_generated*.go"
+    - "!**/zz_generated*"
+    - "!**/*.pb.go"
+
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        - Report only high-severity functional bugs: logic errors, concurrency or data races, nil dereferences, slice or map bounds panics, goroutine/memory/context leaks, broken Kubernetes or cloud-provider invariants, infinite scale-up/scale-down loops, security bugs, and anything else that can result in crashes or effective deadlocks.
+        - Do not comment on style, naming, formatting, comment phrasing, docstrings, refactoring preferences, or test layout.
+        - Comment only on lines added or modified in this PR diff; do not flag untouched code.
+        - Write 1-3 short plain sentences stating what breaks and when. Omit headings, bullet wrappers, praise, and boilerplate.
+
+
+  auto_review:
+    enabled: true
+    # false = review only when a PR opens; later pushes require "@coderabbitai review".
+    auto_incremental_review: true
+    # 0 disables the default pause after 5 reviewed commits.
+    auto_pause_after_reviewed_commits: 0
+    drafts: false
+    base_branches:
+      - "main"
+      # Evaluate if the cherry-picks are safe.
+      - "^release-.*$"
+    ignore_title_keywords:
+      - "WIP"
+      - "[WIP]"
+      - "DO NOT MERGE"
+    ignore_usernames:
+      - "k8s-ci-robot"
+      - "dependabot[bot]"
+      - "renovate[bot]"
+    labels:
+      - "!needs-ok-to-test"
+      - "!do-not-merge/work-in-progress"
+      - "!do-not-merge/hold"
+      - "!cncf-cla: no"
+
+  # Disable active commit-pushing actions (all default to true).
+  finishing_touches:
+    unit_tests:
+      enabled: false
+    simplify:
+      enabled: false
+    autofix:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+
+  # Built-in checks default to "warning"; leave PR policy checks to Prow.
+  pre_merge_checks:
+    title:
+      mode: "off"
+    description:
+      mode: "off"
+
+  # Disable formatting/style linters, CI-log commentary, and the Go linter already run in CI.
+  tools:
+    buf: { enabled: false }
+    checkmake: { enabled: false }
+    checkov: { enabled: false }
+    dotenvLint: { enabled: false }
+    github-checks: { enabled: false }
+    golangci-lint: { enabled: false }
+    hadolint: { enabled: false }
+    languagetool: { enabled: false }
+    markdownlint: { enabled: false }
+    presidio: { enabled: false }
+    vale: { enabled: false }
+    yamllint: { enabled: false }
+
+chat:
+  # Reply only when explicitly tagged by a kubernetes-sigs org member.
+  auto_reply: false
+  art: false
+  allow_non_org_members: false
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "CODE_CONVENTIONS.md"
+
+issue_enrichment:
+  auto_enrich:
+    enabled: false
+  planning:
+    enabled: false
+    auto_planning:
+      enabled: false
