@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/nodegroupoperations"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaleup/equivalence"
@@ -2647,6 +2648,46 @@ func (m *mockMetrics) RegisterFailedNodeCreations(reason metrics.FailedScaleUpRe
 
 func (m *mockMetrics) RegisterScaleUp(nodesCount int, gpuResourceName string, gpuType string, draDriverNames string) {
 	m.Called(nodesCount, gpuResourceName, gpuType, draDriverNames)
+}
+
+func TestExecuteScaleUpsWithNodeGroupOperationInProgress(t *testing.T) {
+	ctx := context.Background()
+	provider := testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(func(string, int) error { return nil }).Build()
+	provider.AddNodeGroup("ng", 0, 10, 1)
+	nodeGroup := provider.GetNodeGroup("ng")
+	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(defaultOptions())
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(defaultOptions(), &fake.Clientset{}, nil, provider, nil, nil, templateNodeInfoRegistry)
+	assert.NoError(t, err)
+	nodeGroupOperations := nodegroupoperations.NewTracker()
+	autoscalingCtx.NodeGroupOperations = nodeGroupOperations
+	executor := newScaleUpExecutor(&autoscalingCtx, processors.ScaleStateNotifier, processors.AsyncNodeGroupStateChecker)
+
+	scaleUp := func() errors.AutoscalerError {
+		scaleUpInfo := nodegroupset.ScaleUpInfo{Group: nodeGroup, CurrentSize: 1, NewSize: 2, MaxSize: 10}
+		aErr, _ := executor.ExecuteScaleUps(ctx, []nodegroupset.ScaleUpInfo{scaleUpInfo}, time.Now(), false)
+		return aErr
+	}
+	assertTargetSize := func(want int) {
+		t.Helper()
+		got, err := nodeGroup.TargetSize(ctx)
+		assert.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+
+	// The node group is not scaled up while the operation is running.
+	finished, ok := nodeGroupOperations.Register("ng")
+	assert.True(t, ok)
+	assert.Error(t, scaleUp())
+	assertTargetSize(1)
+
+	// The operation finished, but the cloud provider hasn't been refreshed since.
+	finished()
+	assert.Error(t, scaleUp())
+	assertTargetSize(1)
+
+	nodeGroupOperations.ForgetFinished()
+	assert.NoError(t, scaleUp())
+	assertTargetSize(2)
 }
 
 // failingCustomResourcesProcessor makes the quota tracker's node resource lookup fail for one node
