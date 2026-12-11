@@ -18,6 +18,7 @@ package orchestrator
 
 import (
 	"context"
+	goerrors "errors"
 	"slices"
 	"strings"
 	"time"
@@ -45,6 +46,10 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/klogx"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/taints"
 )
+
+// errSchedulablePodGroupsTimeout is the cause of the context of a schedulable pod groups computation
+// exceeding MaxNodeGroupSchedulablePodGroupsDuration.
+var errSchedulablePodGroupsTimeout = goerrors.New("schedulable pod groups computation for node group exceeded its maximum duration")
 
 // ScaleUpOrchestrator implements scaleup.Orchestrator interface.
 type ScaleUpOrchestrator struct {
@@ -540,8 +545,7 @@ func (o *ScaleUpOrchestrator) processCreateNodeGroupResult(
 
 	// Use candidate template and scheduling results as a fallback
 	nodeInfos[newId] = nodeInfos[initialOptionId]
-	initialPodGroups, _ := schedulablePodGroups.Get(ctx, initialOptionId)
-	schedulablePodGroups.Set(result.MainCreatedNodeGroup, initialPodGroups)
+	schedulablePodGroups.Copy(ctx, initialOptionId, result.MainCreatedNodeGroup)
 
 	// If possible, replace candidate node-info with node info based on created node group.
 	// The latter should be more in line with nodes which will be created by node group.
@@ -556,6 +560,9 @@ func (o *ScaleUpOrchestrator) processCreateNodeGroupResult(
 	// If there are no extra node groups created, balancing won't happen anyway,
 	// so we can just patch the node group id for reporting correctness
 	// and skip expensive SchedulablePodGroups computation.
+	// The computations below, for the node groups created by this scale-up, are not limited by
+	// MaxNodeGroupSchedulablePodGroupsDuration: balancing compares the full results of similar node
+	// groups, so a partial result couldn't be used.
 	if aErr == nil && len(result.ExtraCreatedNodeGroups) > 0 {
 		// Remove reference to initial id to prevent stale/duplicate entries in scheduling error reports
 		deletePodEquivalenceGroupsId(podEquivalenceGroups, initialOptionId)
@@ -594,22 +601,30 @@ func (o *ScaleUpOrchestrator) SchedulablePodGroups(
 	nodeGroup cloudprovider.NodeGroup,
 	nodeInfo *framework.NodeInfo,
 ) []estimator.PodEquivalenceGroup {
-	schedulablePodGroups, _ := o.schedulablePodGroups(ctx, podEquivalenceGroups, nodeGroup, nodeInfo, false)
+	schedulablePodGroups, _ := o.schedulablePodGroups(ctx, podEquivalenceGroups, nodeGroup, nodeInfo, false, metrics.BinpackingPhase)
 	return schedulablePodGroups
 }
 
 // schedulablePodGroups returns a list of pods that could be scheduled in a given node group after a
 // scale up, and the number of pod equivalence groups evaluated. If stopOnContextDone is set, the
-// evaluation stops when the context is done: then no result is returned and pod equivalence groups
-// are not updated.
+// evaluation stops when the context is done or, if lazy computation is enabled,
+// MaxNodeGroupSchedulablePodGroupsDuration is exceeded: then the result covers only the pod
+// equivalence groups evaluated so far, which are the first ones, and only they are updated. phase is
+// the scale-up phase the computation is done for, used to report timeouts.
 func (o *ScaleUpOrchestrator) schedulablePodGroups(
 	ctx context.Context,
 	podEquivalenceGroups []*equivalence.PodGroup,
 	nodeGroup cloudprovider.NodeGroup,
 	nodeInfo *framework.NodeInfo,
 	stopOnContextDone bool,
+	phase metrics.OperationPhase,
 ) ([]estimator.PodEquivalenceGroup, int) {
 	logger := klog.FromContext(ctx)
+	if maxDuration := o.autoscalingCtx.MaxNodeGroupSchedulablePodGroupsDuration; stopOnContextDone && o.autoscalingCtx.LazySchedulablePodGroupsEnabled && maxDuration > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, maxDuration, errSchedulablePodGroupsTimeout)
+		defer cancel()
+	}
 	o.autoscalingCtx.ClusterSnapshot.Fork()
 	defer o.autoscalingCtx.ClusterSnapshot.Revert()
 
@@ -620,17 +635,22 @@ func (o *ScaleUpOrchestrator) schedulablePodGroups(
 	}
 
 	var schedulablePodGroups []estimator.PodEquivalenceGroup
-	// Pod equivalence groups are only updated (and results logged) once all of them were evaluated,
-	// so that an evaluation stopped because the context is done leaves no trace.
+	// Pod equivalence groups are updated (and results logged) after the evaluation, only for the ones
+	// evaluated before the context was done.
+	evaluated := len(podEquivalenceGroups)
 	schedulingErrors := make([]clustersnapshot.SchedulingError, len(podEquivalenceGroups))
 	for i, eg := range podEquivalenceGroups {
 		if stopOnContextDone && ctx.Err() != nil {
-			return nil, i
+			if context.Cause(ctx) == errSchedulablePodGroupsTimeout {
+				metrics.RegisterTimeout(metrics.SchedulablePodGroupsTimeout, phase)
+			}
+			evaluated = i
+			break
 		}
 		schedulingErrors[i] = o.autoscalingCtx.ClusterSnapshot.CheckPredicates(eg.Pods[0], nodeInfo.Node().Name)
 	}
 
-	for i, eg := range podEquivalenceGroups {
+	for i, eg := range podEquivalenceGroups[:evaluated] {
 		if err := schedulingErrors[i]; err != nil {
 			samplePod := eg.Pods[0]
 			logger.V(2).Info("Pod can't be scheduled, predicate checking", "pod", klog.KObj(samplePod), "nodeGroupId", nodeGroup.Id(), "err", err)
@@ -649,7 +669,7 @@ func (o *ScaleUpOrchestrator) schedulablePodGroups(
 		eg.SchedulableGroups = append(eg.SchedulableGroups, nodeGroup.Id())
 	}
 
-	return schedulablePodGroups, len(podEquivalenceGroups)
+	return schedulablePodGroups, evaluated
 }
 
 // IsNodeGroupReadyToScaleUp returns nil if node group is ready to be scaled up, otherwise a reason is provided.
@@ -951,7 +971,7 @@ func (o *ScaleUpOrchestrator) getRemainingPodsConsideringSkippedNodeGroups(ctx c
 			break
 		}
 		// We ignore the return value here, because we are not interested in which egs are now (theoretically) schedulable or not. We are only interested in the rejected node groups per eg.
-		_, _ = o.schedulablePodGroups(ctx, egs, nodeGroup, nodeInfo, true)
+		_, _ = o.schedulablePodGroups(ctx, egs, nodeGroup, nodeInfo, true, metrics.ReportingPhase)
 	}
 	// For all egs here we need to generate the NoScaleUpInfo object because we only considered egs that are unschedulable in the first place.
 	// eg.SchedulingErrors will contain scheduling errors of this eg for not skipped nodegroups from the previous simulation + errors for skipped nodegroups from current simulation.
@@ -1016,8 +1036,9 @@ func (o *ScaleUpOrchestrator) abortAllOrNothing(ctx context.Context, args scaleU
 //
 // Marking decides that nothing is scaled up for the pods in this loop; the evaluation decides
 // how they are reported, so it must come first:
-//   - pods which couldn't be evaluated within the reporting budget are reported as awaiting
-//     evaluation instead of as unhelpable;
+//   - pods which fit node groups that binpacking evaluated only partially, or which couldn't be
+//     evaluated within the reporting budget, are reported as awaiting evaluation instead of as
+//     unhelpable;
 //   - the other pods get a result for every node group (a scheduling error, or the given reason
 //     for node groups they fit), so as with eager evaluation they are reported as rejected by
 //     every node group, not only by the ones reached by binpacking.
@@ -1212,8 +1233,9 @@ func (o *ScaleUpOrchestrator) prepareScaleUp(ctx context.Context, args scaleUpCt
 	// Finalize binpacking limiter.
 	o.processors.BinpackingLimiter.FinalizeBinpacking(o.autoscalingCtx, options)
 	metrics.ObserveSchedulablePodGroupsEvaluations(metrics.BinpackingPhase, schedulablePodGroups.evaluations)
-	if unevaluated := len(schedulablePodGroups.unevaluated()); unevaluated > 0 {
-		logger.V(1).Info("Some node groups were not evaluated during binpacking", "evaluatedNodeGroups", schedulablePodGroups.evaluations, "unevaluatedNodeGroups", unevaluated)
+	partial := len(schedulablePodGroups.partial)
+	if notReached := len(schedulablePodGroups.unevaluated()) - partial; notReached > 0 || partial > 0 {
+		logger.V(1).Info("Some node groups were not evaluated during binpacking", "evaluatedNodeGroups", schedulablePodGroups.evaluations, "unevaluatedNodeGroups", notReached, "partiallyEvaluatedNodeGroups", partial)
 	}
 
 	if len(options) == 0 {

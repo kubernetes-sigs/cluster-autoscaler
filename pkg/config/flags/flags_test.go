@@ -662,6 +662,10 @@ func TestAutoscalingFlagsValidationEdgeCases(t *testing.T) {
 			Flags:   []string{"--max-scale-up-reporting-simulation-duration=-1s"},
 			WantErr: true,
 		},
+		"InvalidMaxNodeGroupSchedulablePodGroupsDuration": {
+			Flags:   []string{"--max-nodegroup-schedulable-pod-groups-duration=-1s"},
+			WantErr: true,
+		},
 	}
 
 	for name, tc := range tests {

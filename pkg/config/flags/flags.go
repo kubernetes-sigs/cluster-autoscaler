@@ -200,6 +200,7 @@ func (p *AutoscalingFlags) AddFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&p.o.SalvoScaleUpBudget, "salvo-scale-up-budget", p.o.SalvoScaleUpBudget, "Maximum time CA spends on subsequent scale ups in a single CA loop. Requires salvo-scale-up flag to be enabled.")
 	fs.BoolVar(&p.o.ScaleUpSimulationForSkippedNodeGroupsEnabled, "scaleup-simulation-for-skipped-node-groups-enabled", p.o.ScaleUpSimulationForSkippedNodeGroupsEnabled, "Whether to enable the scale up simulation for skipped node groups.")
 	fs.BoolVar(&p.o.LazySchedulablePodGroupsEnabled, "enable-lazy-schedulable-pod-groups", p.o.LazySchedulablePodGroupsEnabled, "Whether to compute schedulable pod groups only for node groups reached by binpacking during scale-up. Node groups not reached by binpacking are only evaluated for reporting the scale-up status, within max-scale-up-reporting-simulation-duration. When disabled, all node groups are evaluated before binpacking.")
+	fs.DurationVar(&p.o.MaxNodeGroupSchedulablePodGroupsDuration, "max-nodegroup-schedulable-pod-groups-duration", p.o.MaxNodeGroupSchedulablePodGroupsDuration, "Maximum time spent computing which pod equivalence groups can be scheduled on a single node group. If it is exceeded, the node group is considered for the scale-up only for the pod equivalence groups evaluated so far. Requires enable-lazy-schedulable-pod-groups. Zero means no limit.")
 	fs.DurationVar(&p.o.MaxScaleUpReportingSimulationDuration, "max-scale-up-reporting-simulation-duration", p.o.MaxScaleUpReportingSimulationDuration, "Maximum time spent in a single scale-up on scheduling simulations which only serve reporting the scale-up status (node groups not evaluated during binpacking and skipped node groups). Pods not evaluated against all node groups which binpacking didn't reach are reported as awaiting evaluation: no event is emitted for them, and they are evaluated again in a later loop. Skipped node groups not simulated before the deadline are reported as skipped. Requires enable-lazy-schedulable-pod-groups. Zero means no limit.")
 	fs.BoolVar(&p.o.GCEOptions.BulkMigInstancesListingEnabled, "bulk-mig-instances-listing-enabled", p.o.GCEOptions.BulkMigInstancesListingEnabled, "Fetch GCE mig instances in bulk instead of per mig")
 	fs.IntVar(&p.o.GCEOptions.ConcurrentRefreshes, "gce-concurrent-refreshes", p.o.GCEOptions.ConcurrentRefreshes, "Maximum number of concurrent refreshes per cloud object type.")
@@ -315,12 +316,25 @@ func (p *AutoscalingFlags) Options() (config.AutoscalingOptions, error) {
 		return zero, fmt.Errorf("--enable-dynamic-resource-allocation flag must be true: %t", p.o.DynamicResourceAllocationEnabled)
 	}
 
+	if p.o.MaxNodeGroupSchedulablePodGroupsDuration < 0 {
+		return zero, fmt.Errorf("invalid value for --max-nodegroup-schedulable-pod-groups-duration flag: %v", p.o.MaxNodeGroupSchedulablePodGroupsDuration)
+	}
+
 	if p.o.MaxScaleUpReportingSimulationDuration < 0 {
 		return zero, fmt.Errorf("invalid value for --max-scale-up-reporting-simulation-duration flag: %v", p.o.MaxScaleUpReportingSimulationDuration)
 	}
 
 	if p.o.MaxScaleUpReportingSimulationDuration > 0 && !p.o.LazySchedulablePodGroupsEnabled {
 		klog.InfoS("--max-scale-up-reporting-simulation-duration has no effect without --enable-lazy-schedulable-pod-groups")
+	}
+
+	if p.o.MaxNodeGroupSchedulablePodGroupsDuration > 0 {
+		if !p.o.LazySchedulablePodGroupsEnabled {
+			klog.InfoS("--max-nodegroup-schedulable-pod-groups-duration has no effect without --enable-lazy-schedulable-pod-groups")
+		} else if p.o.MaxBinpackingTime > 0 && p.o.MaxNodeGroupSchedulablePodGroupsDuration >= p.o.MaxBinpackingTime {
+			klog.InfoS("--max-nodegroup-schedulable-pod-groups-duration is not lower than --max-binpacking-time, so a single node group can use up the whole binpacking time",
+				"maxNodeGroupSchedulablePodGroupsDuration", p.o.MaxNodeGroupSchedulablePodGroupsDuration, "maxBinpackingTime", p.o.MaxBinpackingTime)
+		}
 	}
 
 	allowedSchedulers, err := parseAllowedSchedulers(p.allowedSchedulers, p.bypassedSchedulers)

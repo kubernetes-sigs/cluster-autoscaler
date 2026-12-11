@@ -400,6 +400,9 @@ type AutoscalingOptions struct {
 	// MaxScaleUpReportingSimulationDuration is the maximum time spent in a single scale-up on simulations
 	// which only serve reporting, if LazySchedulablePodGroupsEnabled is set. Zero means no limit.
 	MaxScaleUpReportingSimulationDuration time.Duration
+	// MaxNodeGroupSchedulablePodGroupsDuration is the maximum time spent computing schedulable pod
+	// groups for a node group, if LazySchedulablePodGroupsEnabled is set. Zero means no limit.
+	MaxNodeGroupSchedulablePodGroupsDuration time.Duration
 	// PendingPodsBatchingTimeout is the maximum time spends when running scheduling simulations when preparing the batch of pods passed to scale up logic. This timeout is used in core filter-out pod list processor.
 	PendingPodsBatchingTimeout time.Duration
 	// GracefulDegradationEnabled tells if graceful degradation for unschedulable pods is enabled.

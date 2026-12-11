@@ -156,6 +156,10 @@ const (
 	// status (e.g. for node groups not evaluated during binpacking or for skipped node groups) were
 	// cut short because they exceeded their maximum duration.
 	ScaleUpReportingSimulationTimeout TimeoutType = "scale_up_reporting_simulation"
+	// SchedulablePodGroupsTimeout means that computing schedulable pod groups for a node group
+	// exceeded its maximum duration, so only the pod equivalence groups evaluated before were used:
+	// in the binpacking phase for the scale-up, in the reporting phase for reporting.
+	SchedulablePodGroupsTimeout TimeoutType = "schedulable_pod_groups"
 )
 
 // OperationPhase identifies a phase of an operation, e.g. of a scale-up.
@@ -740,6 +744,8 @@ func (m *caMetrics) InitMetrics() {
 	}{
 		{BinpackingTimeout, BinpackingPhase},
 		{ScaleUpReportingSimulationTimeout, ReportingPhase},
+		{SchedulablePodGroupsTimeout, BinpackingPhase},
+		{SchedulablePodGroupsTimeout, ReportingPhase},
 	} {
 		m.timeoutsCount.WithLabelValues(string(timeout.timeoutType), string(timeout.phase)).Add(0)
 	}

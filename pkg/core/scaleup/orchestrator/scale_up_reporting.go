@@ -40,7 +40,8 @@ var errScaleUpReportingTimeout = errors.New("scale-up reporting simulation budge
 // which pods still await evaluation.
 //
 // Schedulable pod groups are computed lazily during binpacking, so node groups after the point where
-// the binpacking limiter stopped are never simulated. Before pod groups are reported or marked as
+// the binpacking limiter stopped are never simulated, and node groups which exceeded their maximum
+// duration are simulated only for some pod groups. Before pod groups are reported or marked as
 // unschedulable, evaluate simulates those node groups for the pod groups being reported. All
 // simulations which only serve reporting (this one and the simulation for skipped node groups)
 // share a single time budget (MaxScaleUpReportingSimulationDuration). Pod groups which could not be
@@ -59,13 +60,15 @@ type scaleUpReporting struct {
 	// covered holds pod groups which were already evaluated against the node groups not reached by
 	// binpacking. Each pod group is evaluated at most once.
 	covered map[*equivalence.PodGroup]bool
-	// pending holds pod groups which Cluster Autoscaler couldn't fully evaluate, because they were not
-	// evaluated against all node groups within the budget. They are reported as awaiting evaluation,
-	// never as remaining unschedulable.
+	// pending holds pod groups which Cluster Autoscaler couldn't fully evaluate: either they were not
+	// evaluated against all node groups, or they are schedulable on node groups which binpacking
+	// evaluated only partially, without them (only on such node groups, or on any of them when all pod
+	// groups are marked unschedulable). They are reported as awaiting evaluation, never as remaining
+	// unschedulable.
 	pending  map[*equivalence.PodGroup]bool
 	timedOut bool
-	// evaluations is the number of node groups not reached by binpacking which reporting fully
-	// evaluated. Simulations of skipped node groups are not counted.
+	// evaluations is the number of node groups which reporting fully evaluated for the pod groups which
+	// binpacking didn't evaluate them for. Simulations of skipped node groups are not counted.
 	evaluations int
 }
 
@@ -127,8 +130,8 @@ func (r *scaleUpReporting) registerTimeout() {
 	metrics.RegisterTimeout(metrics.ScaleUpReportingSimulationTimeout, metrics.ReportingPhase)
 }
 
-// evaluate evaluates eligible node groups which were not reached during binpacking, for pod groups
-// which were not evaluated against them yet. It must be called after the last use of the
+// evaluate evaluates eligible node groups which were not reached during binpacking, or which
+// binpacking evaluated only partially, for pod groups which were not evaluated against them yet. It must be called after the last use of the
 // schedulable pod groups cache by binpacking, and before pod groups are reported.
 //
 // includeSchedulable tells which pod groups need to be evaluated:
@@ -165,6 +168,24 @@ func (r *scaleUpReporting) evaluate(ctx context.Context, egs []*equivalence.PodG
 
 	newPending := 0
 	for _, eg := range candidates {
+		// A partially evaluated node group timed out during binpacking, so its expansion option was
+		// computed only for the pod groups evaluated before, and scaling it up was never considered
+		// for the other ones. Cluster Autoscaler might have helped pod groups which fit it, so they
+		// are reported as awaiting evaluation rather than as unhelpable:
+		//   - with includeSchedulable, all pod groups are about to be marked unschedulable on every
+		//     node group they fit (e.g. "no scale-up options available"), which might be false for a
+		//     partially evaluated node group, e.g. its complete option might have fit all pods with
+		//     the all-or-nothing strategy, so a pod group fitting at least one of them is reported as
+		//     awaiting evaluation;
+		//   - otherwise, pod groups which also fit other node groups are reported as with eager
+		//     evaluation, so only pod groups fitting nothing but partially evaluated node groups which
+		//     binpacking didn't evaluate them for are reported as awaiting evaluation.
+		onAnyPartial, onlyWhereNotConsidered := r.cache.schedulableOnPartial(eg)
+		if onlyWhereNotConsidered || (includeSchedulable && onAnyPartial) {
+			r.pending[eg] = true
+			newPending++
+			continue
+		}
 		// Pod groups which miss a result for any of the node groups which couldn't be evaluated were
 		// not fully evaluated. Without includeSchedulable, pod groups which are schedulable don't
 		// need results for all node groups.
@@ -181,14 +202,17 @@ func (r *scaleUpReporting) evaluate(ctx context.Context, egs []*equivalence.PodG
 	}
 	if newPending > 0 {
 		klog.FromContext(ctx).V(1).Info("Couldn't fully evaluate some pods, they will be reported as awaiting evaluation",
-			"budget", r.budget, "notEvaluatedNodeGroups", len(notEvaluated), "pendingPodGroups", newPending)
+			"budget", r.budget, "notEvaluatedNodeGroups", len(notEvaluated), "partiallyEvaluatedNodeGroups", len(r.cache.partial), "pendingPodGroups", newPending)
 	}
 }
 
 // simulateUnevaluatedNodeGroups simulates eligible node groups which were not reached during
 // binpacking, for the candidate pod groups, within the reporting budget. Without
 // includeSchedulable, candidates which became schedulable are not simulated anymore. It returns the
-// node groups which couldn't be evaluated because the reporting budget was exceeded.
+// node groups which couldn't be evaluated, either because the reporting budget or the maximum
+// duration for a single node group was exceeded, or because binpacking evaluated no pod group for
+// them in time and they would have to be evaluated for all pod groups again. Partially evaluated
+// node groups are only evaluated for pod groups which binpacking didn't evaluate them for.
 func (r *scaleUpReporting) simulateUnevaluatedNodeGroups(ctx context.Context, candidates []*equivalence.PodGroup, includeSchedulable bool) []cloudprovider.NodeGroup {
 	unevaluated := r.cache.unevaluated()
 	if len(unevaluated) == 0 {
@@ -212,16 +236,33 @@ func (r *scaleUpReporting) simulateUnevaluatedNodeGroups(ctx context.Context, ca
 			notEvaluated = append(notEvaluated, unevaluated[i:]...)
 			break
 		}
+		if evaluatedInBinpacking, partial := r.cache.partial[nodeGroup.Id()]; partial {
+			var remaining []*equivalence.PodGroup
+			for _, eg := range targets {
+				if !evaluatedInBinpacking[eg] {
+					remaining = append(remaining, eg)
+				}
+			}
+			if len(remaining) == 0 {
+				continue
+			}
+			// Binpacking evaluated no pod group for this node group before exceeding its maximum
+			// duration. Evaluating it again for all of them would most likely only exceed it again.
+			if len(remaining) == len(r.cache.podEquivalenceGroups) {
+				notEvaluated = append(notEvaluated, nodeGroup)
+				continue
+			}
+			targets = remaining
+		}
 		nodeInfo, found := r.cache.nodeInfos[nodeGroup.Id()]
 		if !found {
 			logger.Error(nil, "No node info for node group, skipping it in reporting simulation", "nodeGroupId", nodeGroup.Id())
 			continue
 		}
-		if _, evaluated := r.orchestrator.schedulablePodGroups(ctx, targets, nodeGroup, nodeInfo, true); evaluated < len(targets) {
+		if _, evaluated := r.orchestrator.schedulablePodGroups(ctx, targets, nodeGroup, nodeInfo, true, metrics.ReportingPhase); evaluated < len(targets) {
 			notEvaluated = append(notEvaluated, nodeGroup)
 			continue
 		}
-		// As in binpacking, only node groups which were fully evaluated are counted.
 		r.evaluations++
 	}
 	metrics.UpdateDurationFromStart(ctx, metrics.UnevaluatedNodeGroupsSim, start)
