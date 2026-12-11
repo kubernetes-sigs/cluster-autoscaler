@@ -1151,9 +1151,10 @@ func fixNodeGroupSize(ctx context.Context, autoscalingCtx *ca_context.Autoscalin
 			if delta < 0 {
 				logger.Info("Decreasing size", "nodeGroupId", nodeGroup.Id(), "targetSize", incorrectSize.ExpectedSize, "size", incorrectSize.CurrentSize, "delta", delta)
 				if err := nodeGroup.DecreaseTargetSize(ctx, delta); err != nil {
-					logger.Error(err, "Failed to decrease size of node group, skipping it", "nodeGroupId", nodeGroup.Id())
-					// The iteration is no longer aborted, so keep counting the failure in errors_total.
-					metrics.RegisterError(caerrors.ToAutoscalerError(caerrors.CloudProviderError, err))
+					// Retry only after the max node provision time has elapsed again, so a persistent failure
+					// does not repeat the call and the log lines on every loop.
+					clusterStateRegistry.ResetIncorrectNodeGroupSizeObservation(nodeGroup.Id(), currentTime)
+					logger.Error(err, "Failed to decrease size of node group, skipping it", "nodeGroupId", nodeGroup.Id(), "retryAfter", maxNodeProvisionTime)
 					continue
 				}
 				fixed = true
