@@ -2162,3 +2162,103 @@ func TestSetClusterStateMissingCSINode(t *testing.T) {
 		}
 	}
 }
+
+func TestSetClusterStateMissingResourceClaim(t *testing.T) {
+	node := BuildTestNode("node", 10, 100)
+	podWithClaims := BuildTestPod("pod-with-claims", 1, 1,
+		WithNodeName(node.Name),
+		WithResourceClaim("own", "pod-own-claim", "own-template"),
+		WithResourceClaim("shared", "shared-claim", ""),
+	)
+	podWithUnresolvedTemplate := podWithClaims.DeepCopy()
+	podWithUnresolvedTemplate.Status.ResourceClaimStatuses = nil
+
+	podOwnedClaim := drautils.TestClaimWithPodOwnership(podWithClaims, &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod-own-claim", UID: "pod-own-claim-uid", Namespace: podWithClaims.Namespace},
+	})
+	sharedClaim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-claim", UID: "shared-claim-uid", Namespace: podWithClaims.Namespace},
+	}
+
+	tests := map[string]struct {
+		draEnabled  bool
+		pod         *apiv1.Pod
+		draSnapshot *drasnapshot.Snapshot
+		wantClaims  []*resourceapi.ResourceClaim
+	}{
+		"AllClaimsPresentAreAttachedToPodInfo": {
+			draEnabled: true,
+			pod:        podWithClaims,
+			draSnapshot: drasnapshot.NewSnapshot(map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
+				drasnapshot.GetClaimId(podOwnedClaim): podOwnedClaim.DeepCopy(),
+				drasnapshot.GetClaimId(sharedClaim):   sharedClaim.DeepCopy(),
+			}, nil, nil, nil),
+			wantClaims: []*resourceapi.ResourceClaim{podOwnedClaim, sharedClaim},
+		},
+		"AllClaimsMissingIsToleratedAndPodRemainsOnNode": {
+			draEnabled:  true,
+			pod:         podWithClaims,
+			draSnapshot: drasnapshot.NewEmptySnapshot(),
+		},
+		"MissingPodOwnedClaimKeepsRemainingTrackedClaims": {
+			draEnabled: true,
+			pod:        podWithClaims,
+			draSnapshot: drasnapshot.NewSnapshot(map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
+				drasnapshot.GetClaimId(sharedClaim): sharedClaim.DeepCopy(),
+			}, nil, nil, nil),
+			wantClaims: []*resourceapi.ResourceClaim{sharedClaim},
+		},
+		"UnresolvedTemplateClaimIsToleratedAndKeepsTrackedSharedClaims": {
+			draEnabled: true,
+			pod:        podWithUnresolvedTemplate,
+			draSnapshot: drasnapshot.NewSnapshot(map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
+				drasnapshot.GetClaimId(sharedClaim): sharedClaim.DeepCopy(),
+			}, nil, nil, nil),
+			wantClaims: []*resourceapi.ResourceClaim{sharedClaim},
+		},
+		"NilDRASnapshotIsTolerated": {
+			draEnabled:  true,
+			pod:         podWithClaims,
+			draSnapshot: nil,
+		},
+		"DRADisabledSkipsClaimLookup": {
+			draEnabled: false,
+			pod:        podWithClaims,
+			draSnapshot: drasnapshot.NewSnapshot(map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
+				drasnapshot.GetClaimId(podOwnedClaim): podOwnedClaim.DeepCopy(),
+				drasnapshot.GetClaimId(sharedClaim):   sharedClaim.DeepCopy(),
+			}, nil, nil, nil),
+		},
+	}
+
+	for snapshotName, snapshotFactory := range snapshots {
+		for name, tc := range tests {
+			t.Run(fmt.Sprintf("%s:%s", snapshotName, name), func(t *testing.T) {
+				fwHandle, err := framework.NewTestFrameworkHandle()
+				if err != nil {
+					t.Fatalf("NewTestFrameworkHandle(): unexpected error: %v", err)
+				}
+
+				store, err := snapshotFactory()
+				assert.NoError(t, err)
+
+				snapshot := NewPredicateSnapshot(store, fwHandle, tc.draEnabled, 1, false, 0)
+
+				if err := snapshot.SetClusterState(context.Background(), []*apiv1.Node{node}, []*apiv1.Pod{tc.pod}, tc.draSnapshot, nil); err != nil {
+					t.Fatalf("SetClusterState(): unexpected error: %v", err)
+				}
+
+				nodeInfo, err := snapshot.GetNodeInfo(node.Name)
+				if err != nil {
+					t.Fatalf("GetNodeInfo(%q): unexpected error: %v", node.Name, err)
+				}
+				if len(nodeInfo.Pods()) != 1 {
+					t.Fatalf("GetNodeInfo(%q): got %d pods, want 1", node.Name, len(nodeInfo.Pods()))
+				}
+				if diff := cmp.Diff(tc.wantClaims, nodeInfo.Pods()[0].NeededResourceClaims, cmpopts.EquateEmpty(), IgnoreObjectOrder[*resourceapi.ResourceClaim]()); diff != "" {
+					t.Errorf("GetNodeInfo(%q): unexpected NeededResourceClaims (-want +got): %s", node.Name, diff)
+				}
+			})
+		}
+	}
+}
