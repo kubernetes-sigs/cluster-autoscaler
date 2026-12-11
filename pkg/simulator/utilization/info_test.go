@@ -18,6 +18,7 @@ package utilization
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -175,6 +176,53 @@ func TestCalculate(t *testing.T) {
 	utilInfo, err = Calculate(context.Background(), nodeInfo, false, false, false, gpuConfig, testTime)
 	assert.NoError(t, err)
 	assert.Zero(t, utilInfo.Utilization)
+}
+
+func TestCalculateDaemonSetAndMirrorPodsUseAllAllocatable(t *testing.T) {
+	asDaemonSetPod := func(pod *apiv1.Pod) {
+		pod.OwnerReferences = GenerateOwnerReferences("ds", "DaemonSet", "apps/v1", "")
+	}
+	asMirrorPod := func(pod *apiv1.Pod) {
+		pod.Annotations[types.ConfigMirrorAnnotationKey] = ""
+	}
+	tests := map[string]struct {
+		pods         []*apiv1.Pod
+		skipDS       bool
+		skipMirror   bool
+		wantUtilInfo Info
+	}{
+		"DaemonSetRequestsEqualAllocatableMemory": {
+			pods:         []*apiv1.Pod{BuildTestPod("ds", 0, 2000000, asDaemonSetPod), BuildTestPod("p", 1500, 0)},
+			skipDS:       true,
+			wantUtilInfo: Info{CpuUtil: 0.75, Utilization: 0.75, ResourceName: apiv1.ResourceCPU},
+		},
+		"MirrorPodRequestsEqualAllocatableMemory": {
+			pods:         []*apiv1.Pod{BuildTestPod("mirror", 0, 2000000, asMirrorPod), BuildTestPod("p", 1500, 0)},
+			skipMirror:   true,
+			wantUtilInfo: Info{CpuUtil: 0.75, Utilization: 0.75, ResourceName: apiv1.ResourceCPU},
+		},
+		"OnlyDaemonSetPods": {
+			pods:         []*apiv1.Pod{BuildTestPod("ds", 0, 2000000, asDaemonSetPod)},
+			skipDS:       true,
+			wantUtilInfo: Info{Utilization: 0, ResourceName: apiv1.ResourceMemory},
+		},
+		"DaemonSetRequestsExceedAllocatableMemory": {
+			pods:         []*apiv1.Pod{BuildTestPod("ds", 0, 3000000, asDaemonSetPod), BuildTestPod("p", 100, 1000)},
+			skipDS:       true,
+			wantUtilInfo: Info{CpuUtil: 0.05, MemUtil: 1, Utilization: 1, ResourceName: apiv1.ResourceMemory},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			nodeInfo := framework.NewTestNodeInfo(BuildTestNode("n", 2000, 2000000), tc.pods...)
+			utilInfo, err := Calculate(context.Background(), nodeInfo, tc.skipDS, tc.skipMirror, false, nil, time.Now())
+			assert.NoError(t, err)
+			assert.False(t, math.IsNaN(utilInfo.Utilization), "Utilization is NaN")
+			if diff := cmp.Diff(tc.wantUtilInfo, utilInfo); diff != "" {
+				t.Errorf("Calculate(): unexpected output (-want +got): %s", diff)
+			}
+		})
+	}
 }
 
 func TestCalculateWithMultipleGpuResources(t *testing.T) {
