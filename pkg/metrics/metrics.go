@@ -152,6 +152,10 @@ type TimeoutType string
 const (
 	// BinpackingTimeout means that binpacking was cut short because it exceeded the maximum binpacking time.
 	BinpackingTimeout TimeoutType = "binpacking"
+	// ScaleUpReportingSimulationTimeout means that the simulations run only to report the scale-up
+	// status (e.g. for node groups not evaluated during binpacking or for skipped node groups) were
+	// cut short because they exceeded their maximum duration.
+	ScaleUpReportingSimulationTimeout TimeoutType = "scale_up_reporting_simulation"
 )
 
 // OperationPhase identifies a phase of an operation, e.g. of a scale-up.
@@ -735,6 +739,7 @@ func (m *caMetrics) InitMetrics() {
 		phase       OperationPhase
 	}{
 		{BinpackingTimeout, BinpackingPhase},
+		{ScaleUpReportingSimulationTimeout, ReportingPhase},
 	} {
 		m.timeoutsCount.WithLabelValues(string(timeout.timeoutType), string(timeout.phase)).Add(0)
 	}

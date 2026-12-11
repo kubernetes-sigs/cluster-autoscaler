@@ -397,6 +397,9 @@ type AutoscalingOptions struct {
 	// LazySchedulablePodGroupsEnabled tells whether schedulable pod groups are computed only for node
 	// groups reached by binpacking.
 	LazySchedulablePodGroupsEnabled bool
+	// MaxScaleUpReportingSimulationDuration is the maximum time spent in a single scale-up on simulations
+	// which only serve reporting, if LazySchedulablePodGroupsEnabled is set. Zero means no limit.
+	MaxScaleUpReportingSimulationDuration time.Duration
 	// PendingPodsBatchingTimeout is the maximum time spends when running scheduling simulations when preparing the batch of pods passed to scale up logic. This timeout is used in core filter-out pod list processor.
 	PendingPodsBatchingTimeout time.Duration
 	// GracefulDegradationEnabled tells if graceful degradation for unschedulable pods is enabled.
