@@ -48,6 +48,31 @@ type Snapshot struct {
 	resourceClaims *common.PatchSet[ResourceClaimId, *resourceapi.ResourceClaim]
 	resourceSlices *common.PatchSet[string, []*resourceapi.ResourceSlice]
 	deviceClasses  *common.PatchSet[string, *resourceapi.DeviceClass]
+
+	// allocatedState is derived from resourceClaims and maintained as they change, so
+	// that the scheduler can be answered without walking every claim on every attempt.
+	// It's nil until first needed - access it through ensureAllocatedState(). A Snapshot
+	// can also be built as a struct literal (see CloneTestSnapshot) and leave this nil.
+	//
+	// Once created, the tracker is subscribed to resourceClaims via SetOnChange, so every
+	// change of an effective claim - from any write, or from a Revert - reaches it without
+	// the write sites having to know about it.
+	allocatedState *allocatedStateTracker
+}
+
+// ensureAllocatedState returns the tracker holding the state derived from the
+// ResourceClaims, creating it if needed. Creating it walks all the claims once, and
+// subscribes the tracker to every subsequent change of them.
+//
+// Until this is first called, the Snapshot pays nothing for the tracker, which is the case
+// for the whole life of a snapshot whenever DRA is disabled.
+func (s *Snapshot) ensureAllocatedState() *allocatedStateTracker {
+	if s.allocatedState == nil {
+		tracker := newAllocatedStateTracker(s.resourceClaims.Values())
+		s.resourceClaims.SetOnChange(tracker.onClaimChange)
+		s.allocatedState = tracker
+	}
+	return s.allocatedState
 }
 
 // nonNodeLocalResourceSlicesIdentifier is a special key used in the resourceSlices patchSet
@@ -233,14 +258,19 @@ func (s *Snapshot) Commit() {
 	s.deviceClasses.Commit()
 	s.resourceClaims.Commit()
 	s.resourceSlices.Commit()
+	// Commit doesn't change the effective value of any claim, so the derived
+	// allocated state stays valid.
 }
 
 // Revert removes the topmost patch layer for all resource types, discarding
 // any modifications or deletions recorded there.
 func (s *Snapshot) Revert() {
 	s.deviceClasses.Revert()
-	s.resourceClaims.Revert()
 	s.resourceSlices.Revert()
+	// The derived allocated state, if built, is notified of every claim whose
+	// effective value the Revert changes through the resourceClaims callback - O(P) in
+	// the size of the dropped layer, the same class as the Revert itself.
+	s.resourceClaims.Revert()
 }
 
 // Fork adds a new, empty patch layer to the top of the stack for all
@@ -250,6 +280,7 @@ func (s *Snapshot) Fork() {
 	s.deviceClasses.Fork()
 	s.resourceClaims.Fork()
 	s.resourceSlices.Fork()
+	// An empty layer changes nothing, so the derived allocated state stays valid.
 }
 
 // listDeviceClasses retrieves all effective DeviceClasses from the snapshot.
