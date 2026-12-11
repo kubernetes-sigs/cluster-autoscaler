@@ -18,6 +18,7 @@ package snapshot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 
@@ -28,6 +29,15 @@ import (
 	schedulerinterface "k8s.io/kube-scheduler/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/common"
 	drautils "sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources/utils"
+)
+
+var (
+	// ErrResourceClaimNameUnresolved is returned when a Pod's ResourceClaimTemplate reference
+	// has no resolved ResourceClaim name in the Pod status.
+	ErrResourceClaimNameUnresolved = errors.New("couldn't determine ResourceClaim name")
+	// ErrResourceClaimNotFound is returned when a ResourceClaim referenced by a Pod
+	// isn't tracked in the Snapshot.
+	ErrResourceClaimNotFound = errors.New("couldn't find ResourceClaim in the snapshot")
 )
 
 // ResourceClaimId is a unique identifier for a ResourceClaim.
@@ -127,6 +137,13 @@ func (s *Snapshot) AddClaims(newClaims []*resourceapi.ResourceClaim) error {
 // isn't tracked in the Snapshot, an error is returned.
 func (s *Snapshot) PodClaims(pod *apiv1.Pod) ([]*resourceapi.ResourceClaim, error) {
 	return s.findPodClaims(pod, false)
+}
+
+// TrackedPodClaims returns ResourceClaim objects for all claims referenced by the Pod that are tracked
+// in the Snapshot. Claims whose names cannot be resolved or that aren't tracked in the Snapshot are skipped.
+func (s *Snapshot) TrackedPodClaims(pod *apiv1.Pod) []*resourceapi.ResourceClaim {
+	claims, _ := s.findPodClaims(pod, true)
+	return claims
 }
 
 // RemovePodOwnedClaims iterates over all the claims referenced by the Pod, and removes the ones owned by the Pod from the Snapshot.
@@ -305,10 +322,11 @@ func (s *Snapshot) findPodClaims(pod *apiv1.Pod, ignoreNotTracked bool) ([]*reso
 		if claimName == "" {
 			if !ignoreNotTracked {
 				return nil, fmt.Errorf(
-					"error while obtaining ResourceClaim %s for pod %s/%s: couldn't determine ResourceClaim name",
+					"error while obtaining ResourceClaim %s for pod %s/%s: %w",
 					claimRef.Name,
 					pod.Namespace,
 					pod.Name,
+					ErrResourceClaimNameUnresolved,
 				)
 			}
 
@@ -320,10 +338,11 @@ func (s *Snapshot) findPodClaims(pod *apiv1.Pod, ignoreNotTracked bool) ([]*reso
 		if !found {
 			if !ignoreNotTracked {
 				return nil, fmt.Errorf(
-					"error while obtaining ResourceClaim %s for pod %s/%s: couldn't find ResourceClaim in the snapshot",
+					"error while obtaining ResourceClaim %s for pod %s/%s: %w",
 					claimRef.Name,
 					pod.Namespace,
 					pod.Name,
+					ErrResourceClaimNotFound,
 				)
 			}
 
