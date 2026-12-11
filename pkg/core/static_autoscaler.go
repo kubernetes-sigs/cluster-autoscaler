@@ -1122,7 +1122,10 @@ func (a *StaticAutoscaler) isScaleDownInCooldown(currentTime time.Time) bool {
 
 // Sets the target size of node groups to the current number of nodes in them
 // if the difference was constant for a prolonged time. Returns true if managed
-// to fix something.
+// to fix something. A failure to decrease the size of one node group (for
+// example because the provider refuses to go below the group's min size) is
+// logged and does not stop the remaining node groups from being processed, nor
+// the rest of the autoscaling iteration.
 func fixNodeGroupSize(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, clusterStateRegistry *clusterstate.ClusterStateRegistry, currentTime time.Time) (bool, error) {
 	logger := klog.FromContext(ctx)
 	fixed := false
@@ -1148,7 +1151,11 @@ func fixNodeGroupSize(ctx context.Context, autoscalingCtx *ca_context.Autoscalin
 			if delta < 0 {
 				logger.Info("Decreasing size", "nodeGroupId", nodeGroup.Id(), "targetSize", incorrectSize.ExpectedSize, "size", incorrectSize.CurrentSize, "delta", delta)
 				if err := nodeGroup.DecreaseTargetSize(ctx, delta); err != nil {
-					return fixed, fmt.Errorf("failed to decrease %s: %v", nodeGroup.Id(), err)
+					// Retry only after the max node provision time has elapsed again, so a persistent failure
+					// does not repeat the call and the log lines on every loop.
+					clusterStateRegistry.ResetIncorrectNodeGroupSizeObservation(nodeGroup.Id(), currentTime)
+					logger.Error(err, "Failed to decrease size of node group, skipping it", "nodeGroupId", nodeGroup.Id(), "retryAfter", maxNodeProvisionTime)
+					continue
 				}
 				fixed = true
 			}
