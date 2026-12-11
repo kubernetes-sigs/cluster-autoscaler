@@ -24,6 +24,7 @@ import (
 	apiv1 "k8s.io/api/core/v1"
 
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/nodegroupoperations"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
@@ -45,21 +46,30 @@ func TestPreFilteringScaleDownNodeProcessor_GetScaleDownCandidateNodes(t *testin
 	ng1_1 := BuildTestNode("ng1-1", 1000, 1000)
 	ng1_2 := BuildTestNode("ng1-2", 1000, 1000)
 	ng2_1 := BuildTestNode("ng2-1", 1000, 1000)
+	ng3_1 := BuildTestNode("ng3-1", 1000, 1000)
 	noNg := BuildTestNode("no-ng", 1000, 1000)
 	provider := testprovider.NewTestCloudProviderBuilder().Build()
 	provider.AddNodeGroup("ng1", 1, 10, 2)
 	provider.AddNodeGroup("ng2", 1, 10, 1)
+	provider.AddNodeGroup("ng3", 1, 10, 2)
 	provider.AddNode("ng1", ng1_1)
 	provider.AddNode("ng1", ng1_2)
 	provider.AddNode("ng2", ng2_1)
+	provider.AddNode("ng3", ng3_1)
+
+	// ng3 is above its min size, but has an operation in progress.
+	nodeGroupOperations := nodegroupoperations.NewTracker()
+	_, ok := nodeGroupOperations.Register("ng3")
+	assert.True(t, ok)
 
 	autoscalingCtx := &ca_context.AutoscalingContext{
-		CloudProvider: provider,
+		CloudProvider:       provider,
+		NodeGroupOperations: nodeGroupOperations,
 	}
 
 	expectedNodes := []*apiv1.Node{ng1_1, ng1_2}
 	defaultProcessor := NewPreFilteringScaleDownNodeProcessor()
-	inputNodes := []*apiv1.Node{ng1_1, ng1_2, ng2_1, noNg}
+	inputNodes := []*apiv1.Node{ng1_1, ng1_2, ng2_1, ng3_1, noNg}
 	result, err := defaultProcessor.GetScaleDownCandidates(context.Background(), autoscalingCtx, inputNodes)
 
 	assert.NoError(t, err)

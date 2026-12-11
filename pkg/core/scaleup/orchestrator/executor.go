@@ -144,6 +144,13 @@ func (e *scaleUpExecutor) executeScaleUp(
 	now time.Time,
 	atomic bool,
 ) errors.AutoscalerError {
+	// The cloud provider state of a node group with an operation in progress, such as its target size, may not reflect
+	// the operation, so the node group can't be resized reliably. Scale-ups are not planned for such a node group (see
+	// ClusterStateRegistry.NodeGroupScaleUpSafety); the check here makes that hold no matter how or when a scale-up
+	// was planned.
+	if e.autoscalingCtx.NodeGroupOperations.InProgress(info.Group.Id()) {
+		return errors.NewAutoscalerErrorf(errors.TransientError, "not scaling up group %s: an operation on the node group is in progress", info.Group.Id())
+	}
 	logger := klog.FromContext(ctx)
 	logger.Info("Scale-up: setting group size", "nodeGroupId", info.Group.Id(), "size", info.NewSize)
 	e.autoscalingCtx.LogRecorder.Eventf(apiv1.EventTypeNormal, "ScaledUpGroup",
