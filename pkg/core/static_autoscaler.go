@@ -50,6 +50,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/observers/loopstart"
 	"sigs.k8s.io/cluster-autoscaler/pkg/observers/nodegroupchange"
 	ca_processors "sigs.k8s.io/cluster-autoscaler/pkg/processors"
+	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroupconfig"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodeinfosprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	"sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas"
@@ -534,7 +535,7 @@ func (a *StaticAutoscaler) reconcileCluster(ctx context.Context, currentTime tim
 	// Check if there has been a constant difference between the number of nodes in k8s and
 	// the number of nodes on the cloud provider side.
 	// TODO: andrewskim - add protection for ready AWS nodes.
-	fixedSomething, err := fixNodeGroupSize(ctx, autoscalingCtx, a.clusterStateRegistry, currentTime)
+	fixedSomething, err := fixNodeGroupSize(ctx, autoscalingCtx, a.clusterStateRegistry, a.processors.NodeGroupConfigProcessor, currentTime)
 	if err != nil {
 		logger.Error(err, "Failed to fix node group sizes")
 		return false, caerrors.ToAutoscalerError(caerrors.CloudProviderError, err)
@@ -1123,7 +1124,7 @@ func (a *StaticAutoscaler) isScaleDownInCooldown(currentTime time.Time) bool {
 // Sets the target size of node groups to the current number of nodes in them
 // if the difference was constant for a prolonged time. Returns true if managed
 // to fix something.
-func fixNodeGroupSize(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, clusterStateRegistry *clusterstate.ClusterStateRegistry, currentTime time.Time) (bool, error) {
+func fixNodeGroupSize(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, clusterStateRegistry *clusterstate.ClusterStateRegistry, nodeGroupConfigProcessor nodegroupconfig.NodeGroupConfigProcessor, currentTime time.Time) (bool, error) {
 	logger := klog.FromContext(ctx)
 	fixed := false
 	for _, nodeGroup := range autoscalingCtx.CloudProvider.NodeGroups(ctx) {
@@ -1131,7 +1132,7 @@ func fixNodeGroupSize(ctx context.Context, autoscalingCtx *ca_context.Autoscalin
 		if incorrectSize == nil {
 			continue
 		}
-		maxNodeProvisionTime, err := clusterStateRegistry.MaxNodeProvisionTime(ctx, nodeGroup)
+		maxNodeProvisionTime, err := nodeGroupConfigProcessor.GetMaxNodeProvisionTime(ctx, nodeGroup)
 		if err != nil {
 			return false, fmt.Errorf("failed to retrieve maxNodeProvisionTime for nodeGroup %s", nodeGroup.Id())
 		}
@@ -1163,7 +1164,7 @@ func (a *StaticAutoscaler) removeOldUnregisteredNodes(ctx context.Context, allUn
 	csr *clusterstate.ClusterStateRegistry, currentTime time.Time, logRecorder *utils.LogEventRecorder) (bool, error) {
 
 	logger := klog.FromContext(ctx)
-	unregisteredNodesToRemove, err := a.oldUnregisteredNodes(ctx, allUnregisteredNodes, csr, currentTime)
+	unregisteredNodesToRemove, err := a.oldUnregisteredNodes(ctx, allUnregisteredNodes, a.processors.NodeGroupConfigProcessor, currentTime)
 	if err != nil {
 		return false, err
 	}
@@ -1235,7 +1236,7 @@ func (a *StaticAutoscaler) removeOldUnregisteredNodes(ctx context.Context, allUn
 }
 
 // oldUnregisteredNodes returns old unregistered nodes grouped by their node group id.
-func (a *StaticAutoscaler) oldUnregisteredNodes(ctx context.Context, allUnregisteredNodes []clusterstate.UnregisteredNode, csr *clusterstate.ClusterStateRegistry, currentTime time.Time) (map[string][]clusterstate.UnregisteredNode, error) {
+func (a *StaticAutoscaler) oldUnregisteredNodes(ctx context.Context, allUnregisteredNodes []clusterstate.UnregisteredNode, nodeGroupConfigProcessor nodegroupconfig.NodeGroupConfigProcessor, currentTime time.Time) (map[string][]clusterstate.UnregisteredNode, error) {
 	logger := klog.FromContext(ctx)
 	nodesByNodeGroupId := make(map[string][]clusterstate.UnregisteredNode)
 	for _, unregisteredNode := range allUnregisteredNodes {
@@ -1249,7 +1250,7 @@ func (a *StaticAutoscaler) oldUnregisteredNodes(ctx context.Context, allUnregist
 			continue
 		}
 
-		maxNodeProvisionTime, err := csr.MaxNodeProvisionTime(ctx, nodeGroup)
+		maxNodeProvisionTime, err := nodeGroupConfigProcessor.GetMaxNodeProvisionTime(ctx, nodeGroup)
 		if err != nil {
 			return nil, fmt.Errorf("failed to retrieve maxNodeProvisionTime for node %s in nodeGroup %s", unregisteredNode.Node.Name, nodeGroup.Id())
 		}

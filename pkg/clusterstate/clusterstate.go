@@ -267,7 +267,8 @@ func (csr *ClusterStateRegistry) RegisterScaleUp(ctx context.Context, nodeGroup 
 }
 
 // MaxNodeProvisionTime returns MaxNodeProvisionTime value that should be used for the given NodeGroup.
-// TODO(BigDarkClown): remove this method entirely, it is a redundant wrapper
+//
+// Deprecated: Use NodeGroupConfigProcessor.GetMaxNodeProvisionTime instead.
 func (csr *ClusterStateRegistry) MaxNodeProvisionTime(ctx context.Context, nodeGroup cloudprovider.NodeGroup) (time.Duration, error) {
 	return csr.nodeGroupConfigProcessor.GetMaxNodeProvisionTime(ctx, nodeGroup)
 }
@@ -287,7 +288,7 @@ func (csr *ClusterStateRegistry) NodeGroupScaleUpTime(nodeGroup cloudprovider.No
 
 func (csr *ClusterStateRegistry) registerOrUpdateScaleUpNoLock(ctx context.Context, nodeGroup cloudprovider.NodeGroup, delta int, currentTime time.Time) {
 	logger := klog.FromContext(ctx)
-	maxNodeProvisionTime, err := csr.MaxNodeProvisionTime(ctx, nodeGroup)
+	maxNodeProvisionTime, err := csr.nodeGroupConfigProcessor.GetMaxNodeProvisionTime(ctx, nodeGroup)
 	if err != nil {
 		logger.Info("Couldn't update scale up request: failed to get maxNodeProvisionTime for node group", "nodeGroupId", nodeGroup.Id(), "err", err)
 		return
@@ -826,7 +827,7 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 			continue
 		}
 		perNgCopy := perNodeGroup[nodeGroup.Id()]
-		maxNodeProvisionTime, err := csr.MaxNodeProvisionTime(ctx, nodeGroup)
+		maxNodeProvisionTime, err := csr.nodeGroupConfigProcessor.GetMaxNodeProvisionTime(ctx, nodeGroup)
 		if err != nil {
 			logger.Info("Failed to get maxNodeProvisionTime for node in node group", "nodeName", unregistered.Node.Name, "nodeGroupId", nodeGroup.Id(), "err", err)
 			continue
