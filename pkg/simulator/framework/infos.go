@@ -35,7 +35,9 @@ type PodInfo struct {
 	*apiv1.Pod
 	// Embed *schedulerimpl.PodInfo to implement the interface.
 	*schedulerimpl.PodInfo
-	// NeededResourceClaims contains ResourceClaim objects needed by the Pod.
+	// NeededResourceClaims contains ResourceClaim objects needed by the Pod that were tracked
+	// in the DRA snapshot when the PodInfo was created. Claims absent from the snapshot (for
+	// example, already deleted while a scheduled pod is still terminating) may be omitted.
 	//
 	// TODO(DRA): Beware that when modifying the DRA Snapshot (e.g., scheduling a pod), it uses a
 	// copy-on-write mechanism for ResourceClaims. Existing PodInfos/NodeInfos are not updated with
