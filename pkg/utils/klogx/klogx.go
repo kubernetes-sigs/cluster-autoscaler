@@ -67,6 +67,11 @@ func (v Verbose) enable(b bool) Verbose {
 		v:       v.v}
 }
 
+// Enabled reports whether logging is enabled for this Verbose wrapper.
+func (v Verbose) Enabled() bool {
+	return v.enabled && v.v.Enabled()
+}
+
 // UpTo calls UpTo from this package if called on true object.
 // The returned value is of type Verbose.
 func (v Verbose) UpTo(q *Quota) Verbose {
