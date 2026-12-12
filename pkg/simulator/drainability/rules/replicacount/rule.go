@@ -18,10 +18,10 @@ package replicacount
 
 import (
 	"fmt"
+	"strings"
 
 	apiv1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/drainability"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/drain"
@@ -60,8 +60,8 @@ func (r *Rule) Drainable(drainCtx *drainability.DrainContext, pod *apiv1.Pod, _ 
 		return drainability.NewUndefinedStatus()
 	}
 
-	refGroup, err := schema.ParseGroupVersion(controllerRef.APIVersion)
-	if err != nil {
+	refGroup, ok := parseAPIGroup(controllerRef.APIVersion)
+	if !ok {
 		return drainability.NewUndefinedStatus()
 	}
 
@@ -78,8 +78,8 @@ func (r *Rule) Drainable(drainCtx *drainability.DrainContext, pod *apiv1.Pod, _ 
 		if rc.Spec.Replicas != nil && int(*rc.Spec.Replicas) < r.minReplicaCount {
 			return drainability.NewBlockedStatus(drain.MinReplicasReached, fmt.Errorf("replication controller for %s/%s has too few replicas spec: %d min: %d", pod.Namespace, pod.Name, rc.Spec.Replicas, r.minReplicaCount))
 		}
-	} else if pod_util.IsDaemonSetPod(pod) {
-		if refGroup.Group != "apps" || refKind != "DaemonSet" {
+	} else if refKind == "DaemonSet" || (len(pod.Annotations) > 0 && pod.Annotations[pod_util.DaemonSetPodAnnotationKey] == "true") {
+		if refGroup != "apps" || refKind != "DaemonSet" {
 			// We don't have a listener for the other DaemonSet group or kind.
 			// TODO: Use a generic client for checking the reference.
 			return drainability.NewUndefinedStatus()
@@ -111,7 +111,7 @@ func (r *Rule) Drainable(drainCtx *drainability.DrainContext, pod *apiv1.Pod, _ 
 			return drainability.NewBlockedStatus(drain.ControllerNotFound, fmt.Errorf("replication controller for %s/%s is not available, err: %v", pod.Namespace, pod.Name, err))
 		}
 	} else if refKind == "StatefulSet" {
-		if refGroup.Group != "apps" {
+		if refGroup != "apps" {
 			// We don't have a listener for the other StatefulSet group.
 			return drainability.NewUndefinedStatus()
 		}
@@ -125,4 +125,18 @@ func (r *Rule) Drainable(drainCtx *drainability.DrainContext, pod *apiv1.Pod, _ 
 	}
 
 	return drainability.NewUndefinedStatus()
+}
+
+func parseAPIGroup(apiVersion string) (string, bool) {
+	if len(apiVersion) == 0 || apiVersion == "/" {
+		return "", true
+	}
+	idx := strings.IndexByte(apiVersion, '/')
+	if idx < 0 {
+		return "", true
+	}
+	if strings.IndexByte(apiVersion[idx+1:], '/') >= 0 {
+		return "", false
+	}
+	return apiVersion[:idx], true
 }

@@ -18,6 +18,7 @@ package pdb
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -262,4 +263,193 @@ func addLabelToPods(pods []*apiv1.Pod, label string) {
 	for _, pod := range pods {
 		pod.Labels[label] = "true"
 	}
+}
+
+func TestBasicRemainingPdbTrackerInvertedIndexAndConcurrency(t *testing.T) {
+	// Build >64 PDBs in one namespace (exercising both indexed lookup and >64 heap-fallback counts)
+	// including single-label, multi-label sharing a common key, matchExpressions, empty selector,
+	// nil selector, and DisruptionsAllowed=0 override.
+	pdbs := make([]*policyv1.PodDisruptionBudget, 0, 72)
+	for i := 0; i < 65; i++ {
+		pdbs = append(pdbs, &policyv1.PodDisruptionBudget{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("svc-pdb-%d", i),
+				Namespace: "ns-large",
+			},
+			Spec: policyv1.PodDisruptionBudgetSpec{
+				Selector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{
+						"tier":                   "backend",
+						"app.kubernetes.io/name": fmt.Sprintf("svc-%d", i),
+					},
+				},
+			},
+			Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 2},
+		})
+	}
+	// Blocking PDB (DisruptionsAllowed=0) on svc-64 + secondary label
+	pdbs = append(pdbs, &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "blocking-pdb",
+			Namespace: "ns-large",
+		},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			Selector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"critical": "yes",
+				},
+			},
+		},
+		Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+	})
+	// MatchExpressions fallback PDB with DisruptionsAllowed=1
+	pdbs = append(pdbs, &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "expr-pdb",
+			Namespace: "ns-large",
+		},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			Selector: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "env", Operator: metav1.LabelSelectorOpIn, Values: []string{"prod"}},
+				},
+			},
+		},
+		Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+	})
+	// Match-all empty selector in another namespace
+	pdbs = append(pdbs, &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "all-pdb",
+			Namespace: "ns-all",
+		},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			Selector: &metav1.LabelSelector{},
+		},
+		Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+	})
+	// Nil selector (matches nothing)
+	pdbs = append(pdbs, &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "none-pdb",
+			Namespace: "ns-large",
+		},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			Selector: nil,
+		},
+		Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+	})
+
+	tracker := NewBasicRemainingPdbTracker()
+	assert.NoError(t, tracker.SetPdbs(pdbs))
+
+	// GetPdbs preserves exact input order.
+	gotPdbs := tracker.GetPdbs()
+	assert.Len(t, gotPdbs, len(pdbs))
+	for i := range pdbs {
+		assert.Equal(t, pdbs[i].Name, gotPdbs[i].Name)
+	}
+
+	// Verify multi-key partial match does NOT falsely match.
+	partialPod := &apiv1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "partial",
+			Namespace: "ns-large",
+			Labels:    map[string]string{"tier": "backend"},
+		},
+	}
+	assert.False(t, tracker.HasMatchingPdb(partialPod))
+	assert.False(t, tracker.HasBlockingPdb(partialPod))
+
+	// Verify multi-key exact match + expr-pdb match + DisruptionsAllowed=0 override over inParallel=false.
+	podA := &apiv1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-a",
+			Namespace: "ns-large",
+			Labels:    map[string]string{"tier": "backend", "app.kubernetes.io/name": "svc-10", "env": "prod"},
+		},
+	}
+	podB := &apiv1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-b",
+			Namespace: "ns-large",
+			Labels:    map[string]string{"tier": "backend", "app.kubernetes.io/name": "svc-10", "env": "prod"},
+		},
+	}
+	podBlocked := &apiv1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-blocked",
+			Namespace: "ns-large",
+			Labels:    map[string]string{"critical": "yes"},
+		},
+	}
+	podMatchAll := &apiv1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-all",
+			Namespace: "ns-all",
+		},
+	}
+
+	assert.True(t, tracker.HasMatchingPdb(podA))
+	assert.False(t, tracker.HasBlockingPdb(podA))
+	assert.True(t, tracker.HasBlockingPdb(podBlocked))
+	assert.True(t, tracker.HasMatchingPdb(podMatchAll))
+	assert.Len(t, tracker.MatchingPdbs(podA), 2)
+
+	// Two pods matching expr-pdb (DisruptionsAllowed=1) -> canRemove=true, inParallel=false.
+	canRemove, inParallel, blocking := tracker.CanRemovePods([]*apiv1.Pod{podA, podB})
+	assert.True(t, canRemove)
+	assert.False(t, inParallel)
+	assert.NotNil(t, blocking)
+
+	// Adding podBlocked AFTER podA & podB must override inParallel=false to canRemove=false.
+	canRemove, inParallel, blocking = tracker.CanRemovePods([]*apiv1.Pod{podA, podB, podBlocked})
+	assert.False(t, canRemove)
+	assert.False(t, inParallel)
+	assert.Equal(t, podBlocked, blocking.Pod)
+
+	// Concurrent read-only safety under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 50; iter++ {
+				cr, ip, _ := tracker.CanRemovePods([]*apiv1.Pod{podA, podB})
+				if !cr || ip {
+					t.Errorf("unexpected CanRemovePods(podA, podB): cr=%v ip=%v", cr, ip)
+				}
+				cr2, ip2, _ := tracker.CanRemovePods([]*apiv1.Pod{podA, podB, podBlocked})
+				if cr2 || ip2 {
+					t.Errorf("unexpected CanRemovePods(with blocked): cr=%v ip=%v", cr2, ip2)
+				}
+				if !tracker.HasBlockingPdb(podBlocked) || tracker.HasBlockingPdb(podA) {
+					t.Errorf("unexpected HasBlockingPdb result")
+				}
+				if !tracker.HasMatchingPdb(podMatchAll) {
+					t.Errorf("expected match-all PDB to match")
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// RemovePods must decrement every matching PDB (both svc-pdb-10 and expr-pdb).
+	tracker.RemovePods([]*apiv1.Pod{podA})
+	assert.True(t, tracker.HasBlockingPdb(podB)) // expr-pdb dropped from 1 to 0
+	assert.Equal(t, int32(1), tracker.GetPdbs()[10].Status.DisruptionsAllowed)
+	// Original input PDB must NOT have been mutated.
+	assert.Equal(t, int32(2), pdbs[10].Status.DisruptionsAllowed)
+
+	// Invalid label key must fail validation via fallback without leaving partial state.
+	badPdb := &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad", Namespace: "ns"},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			Selector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"UPPER.PREFIX/key": "val"},
+			},
+		},
+	}
+	assert.Error(t, tracker.SetPdbs([]*policyv1.PodDisruptionBudget{badPdb}))
+	assert.Nil(t, tracker.GetPdbs())
 }
