@@ -28,10 +28,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	buffersfake "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned/fake"
 	fakeclient "k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
 	cbclient "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/client"
@@ -364,4 +366,101 @@ func getTestBufferWithScalableAttributes(bufferName string, scalableRef *v1.Scal
 	buffer.Spec.Percentage = percentage
 	buffer.Spec.Replicas = replicas
 	return buffer
+}
+
+func TestScalableObjectsTranslatorDryRunOwnerReference(t *testing.T) {
+	deploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-deploy",
+			Namespace: defaultNamespace,
+			UID:       types.UID("deploy-uid"),
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: new(int32(3)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{"app": "my-deploy"},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "nginx"}},
+				},
+			},
+		},
+	}
+
+	wantDryRunOwnerRefs := []metav1.OwnerReference{{
+		APIVersion: "apps/v1",
+		Kind:       "Deployment",
+		Name:       "my-deploy",
+		UID:        types.UID("deploy-uid"),
+		Controller: new(true),
+	}}
+	mutatedRequests := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}
+
+	kubeClient := fakeclient.NewClientset(deploy)
+	var capturedDryRunPod *corev1.Pod
+	kubeClient.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		createAction, ok := action.(ktesting.CreateActionImpl)
+		if !ok {
+			return false, nil, nil
+		}
+		dryRun := createAction.GetCreateOptions().DryRun
+		if len(dryRun) != 1 || dryRun[0] != metav1.DryRunAll {
+			return false, nil, nil
+		}
+		pod := createAction.GetObject().(*corev1.Pod)
+		capturedDryRunPod = pod.DeepCopy()
+		// Simulate an owner-aware mutating webhook (e.g. VPA) sizing the Pod when matched by controller OwnerReference.
+		if cmp.Equal(wantDryRunOwnerRefs, pod.OwnerReferences) {
+			pod.Spec.Containers[0].Resources.Requests = mutatedRequests.DeepCopy()
+		}
+		return true, pod, nil
+	})
+
+	cbClient, err := cbclient.NewCapacityBufferClientFromClients(buffersfake.NewClientset(), kubeClient, nil, nil)
+	if err != nil {
+		t.Fatalf("failed to create CapacityBufferClient: %v", err)
+	}
+
+	buffer := getTestBufferWithScalableAttributes(
+		"buf",
+		&v1.ScalableRef{APIGroup: "apps", Kind: "Deployment", Name: "my-deploy"},
+		new(int32(100)),
+		nil,
+	)
+	buffer.UID = types.UID("buf-uid")
+
+	translator := NewDefaultScalableObjectsTranslator(cbClient, fakepods.NewDryRunResolver(kubeClient))
+	errs := translator.Translate([]*v1.CapacityBuffer{buffer})
+	if len(errs) != 0 {
+		t.Fatalf("Translate() returned errors: %v", errs)
+	}
+
+	if capturedDryRunPod == nil {
+		t.Fatal("expected dry-run Pod create to be called")
+	}
+	if diff := cmp.Diff(wantDryRunOwnerRefs, capturedDryRunPod.OwnerReferences); diff != "" {
+		t.Errorf("dry-run Pod OwnerReferences mismatch (-want +got):\n%s", diff)
+	}
+
+	pt, err := kubeClient.CoreV1().PodTemplates(defaultNamespace).Get(t.Context(), "capacitybuffer-buf-uid-managed-pod-template", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to get managed PodTemplate: %v", err)
+	}
+	wantTemplateOwnerRefs := []metav1.OwnerReference{{
+		APIVersion: capacitybuffer.CapacityBufferApiVersion,
+		Kind:       capacitybuffer.CapacityBufferKind,
+		Name:       "buf",
+		UID:        types.UID("buf-uid"),
+		Controller: new(true),
+	}}
+	if diff := cmp.Diff(wantTemplateOwnerRefs, pt.OwnerReferences); diff != "" {
+		t.Errorf("managed PodTemplate OwnerReferences mismatch (-want +got):\n%s", diff)
+	}
+	if len(pt.Template.OwnerReferences) != 0 {
+		t.Errorf("managed PodTemplate.Template.OwnerReferences = %v, want empty", pt.Template.OwnerReferences)
+	}
+	if diff := cmp.Diff(mutatedRequests, pt.Template.Spec.Containers[0].Resources.Requests); diff != "" {
+		t.Errorf("managed PodTemplate container requests mismatch (-want +got):\n%s", diff)
+	}
 }

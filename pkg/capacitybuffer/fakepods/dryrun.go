@@ -18,6 +18,7 @@ package fakepods
 
 import (
 	"context"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,10 +43,13 @@ func NewDryRunResolver(client kubernetes.Interface) *DryRunResolver {
 //
 // It performs a dry-run create request to the API server, so the Pod goes through
 // the Pod defaulting logic, mutation webhooks and validation webhooks. Resulting Pod
-// should be identical to a real Pod created with the same spec.
+// should be identical to a real Pod created with the same spec. The template's
+// OwnerReferences are set on the Pod, so that admission webhooks that act on the
+// pod's owning workload handle it like the workload's pods.
 func (r *DryRunResolver) Resolve(ctx context.Context, namespace string, template *corev1.PodTemplateSpec) (*corev1.Pod, error) {
 	pod := podutils.GetPodFromTemplate(template)
 	pod.GenerateName = "fake-pod-"
+	pod.OwnerReferences = slices.Clone(template.OwnerReferences)
 
 	createdPod, err := r.client.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{
 		DryRun: []string{metav1.DryRunAll},
