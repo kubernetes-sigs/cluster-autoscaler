@@ -50,23 +50,25 @@ type nodeInfoGetter interface {
 // cluster. Removes the nodes that are no longer in the nodes list.
 func (n *Nodes) Update(ctx context.Context, nodeInfos nodeInfoGetter, timestamp time.Time) {
 	logger := klog.FromContext(ctx)
-	n.reasons = make(map[string]*simulator.UnremovableNode)
+	if n.reasons == nil {
+		n.reasons = make(map[string]*simulator.UnremovableNode)
+	} else {
+		clear(n.reasons)
+	}
 	if len(n.ttls) <= 0 {
 		return
 	}
-	newTTLs := make(map[string]time.Time, len(n.ttls))
 	for name, ttl := range n.ttls {
 		if _, err := nodeInfos.GetNodeInfo(name); err != nil {
 			// Not logging on error level as most likely cause is that node is no longer in the cluster.
 			logger.Info("Can't retrieve node from snapshot, removing from unremovable nodes", "name", name, "err", err)
+			delete(n.ttls, name)
 			continue
 		}
-		if ttl.After(timestamp) {
-			// Keep nodes that are still in the cluster and haven't expired yet.
-			newTTLs[name] = ttl
+		if !ttl.After(timestamp) {
+			delete(n.ttls, name)
 		}
 	}
-	n.ttls = newTTLs
 }
 
 // Contains returns true iff a given node is unremovable.

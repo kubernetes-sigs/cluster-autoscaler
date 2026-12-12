@@ -27,6 +27,9 @@ type Patch[K comparable, V any] struct {
 // Set marks a key-value pair as modified in the current patch.
 // If the key was previously marked as deleted, the deletion mark is removed.
 func (p *Patch[K, V]) Set(key K, value V) {
+	if p.modified == nil {
+		p.modified = make(map[K]V)
+	}
 	p.modified[key] = value
 	delete(p.deleted, key)
 }
@@ -35,6 +38,9 @@ func (p *Patch[K, V]) Set(key K, value V) {
 // If the key was previously marked as modified, the modification is removed.
 func (p *Patch[K, V]) Delete(key K) {
 	delete(p.modified, key)
+	if p.deleted == nil {
+		p.deleted = make(map[K]bool)
+	}
 	p.deleted[key] = true
 }
 
@@ -53,22 +59,18 @@ func (p *Patch[K, V]) IsDeleted(key K) bool {
 
 // NewPatch creates a new, empty patch with no modifications or deletions.
 func NewPatch[K comparable, V any]() *Patch[K, V] {
-	return &Patch[K, V]{
-		modified: make(map[K]V),
-		deleted:  make(map[K]bool),
-	}
+	return &Patch[K, V]{}
 }
 
 // NewPatchFromMap creates a new patch initialized with the data from the provided map
 // the data supplied is recorded as modified in the patch.
 func NewPatchFromMap[M ~map[K]V, K comparable, V any](source M) *Patch[K, V] {
-	if source == nil {
-		source = make(M)
+	if len(source) == 0 {
+		return &Patch[K, V]{}
 	}
 
 	return &Patch[K, V]{
 		modified: source,
-		deleted:  make(map[K]bool),
 	}
 }
 

@@ -130,27 +130,37 @@ func (n *Nodes) Update(ctx context.Context, autoscalingCtx *ca_context.Autoscali
 }
 
 func (n *Nodes) updateInternalState(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, nodes []simulator.NodeToBeRemoved, ts time.Time, timestampGetter func(simulator.NodeToBeRemoved) *time.Time) {
+	if len(nodes) == 0 {
+		n.byName = nil
+		n.names = nil
+		n.cachedList = nil
+		return
+	}
 	logger := klog.FromContext(ctx)
 	updated := make(map[string]*node, len(nodes))
 	names := make([]string, 0, len(nodes))
-	for _, nn := range nodes {
+	nodeSlab := make([]node, len(nodes))
+	for i, nn := range nodes {
 		name := nn.Node.Name
 		if _, seen := updated[name]; seen {
 			continue
 		}
 		names = append(names, name)
 
-		val, found := n.byName[name]
-		if found {
-			newNodeState := &node{
-				ntbr:  nn,
-				since: val.since,
-			}
-			n.lookupAndSetRemovalThreshold(ctx, newNodeState, autoscalingCtx.CloudProvider)
-			updated[name] = newNodeState
+		var since time.Time
+		if val, found := n.byName[name]; found {
+			since = val.since
+		} else if existingts := timestampGetter(nn); existingts != nil {
+			since = *existingts
 		} else {
-			updated[name] = n.newNode(ctx, nn, timestampGetter, ts, autoscalingCtx.CloudProvider)
+			since = ts
 		}
+		nodeSlab[i] = node{
+			ntbr:  nn,
+			since: since,
+		}
+		n.lookupAndSetRemovalThreshold(ctx, &nodeSlab[i], autoscalingCtx.CloudProvider)
+		updated[name] = &nodeSlab[i]
 	}
 	n.byName = updated
 	n.names = names
@@ -161,24 +171,6 @@ func (n *Nodes) updateInternalState(ctx context.Context, autoscalingCtx *ca_cont
 			loggerV.Info("Node is unneeded", "nodeName", k, "since", v.since, "duration", ts.Sub(v.since).String())
 		}
 	}
-}
-
-func (n *Nodes) newNode(ctx context.Context, nn simulator.NodeToBeRemoved, timestampGetter func(simulator.NodeToBeRemoved) *time.Time, ts time.Time, cp cloudprovider.CloudProvider) *node {
-	var since time.Time
-	if existingts := timestampGetter(nn); existingts != nil {
-		since = *existingts
-	} else {
-		since = ts
-	}
-
-	newNode := &node{
-		ntbr:  nn,
-		since: since,
-	}
-
-	n.lookupAndSetRemovalThreshold(ctx, newNode, cp)
-
-	return newNode
 }
 
 // Clear resets the internal state, dropping information about all tracked nodes.
@@ -192,10 +184,20 @@ func (n *Nodes) Contains(nodeName string) bool {
 	return found
 }
 
+// Len returns the number of tracked unneeded nodes.
+func (n *Nodes) Len() int {
+	return len(n.byName)
+}
+
 // AsList returns a slice of unneeded Node objects in the order of the last
 // Update.
 func (n *Nodes) AsList() []*scaledown.UnneededNode {
 	if n.cachedList == nil {
+		if len(n.byName) == 0 {
+			n.cachedList = []*scaledown.UnneededNode{}
+			return n.cachedList
+		}
+		slab := make([]scaledown.UnneededNode, 0, len(n.byName))
 		n.cachedList = make([]*scaledown.UnneededNode, 0, len(n.byName))
 		for _, name := range n.names {
 			v, found := n.byName[name]
@@ -206,11 +208,12 @@ func (n *Nodes) AsList() []*scaledown.UnneededNode {
 			if len(v.ntbr.PodsToReschedule) > 0 {
 				scaleDownReason = metrics.Underutilized
 			}
-			n.cachedList = append(n.cachedList, &scaledown.UnneededNode{
+			slab = append(slab, scaledown.UnneededNode{
 				Node:             v.ntbr.Node,
 				RemovalThreshold: v.removalThreshold,
 				ScaleDownReason:  scaleDownReason,
 			})
+			n.cachedList = append(n.cachedList, &slab[len(slab)-1])
 		}
 	}
 	return n.cachedList
@@ -228,22 +231,35 @@ func (n *Nodes) Drop(node string) {
 // evaluated before non-empty nodes, and within each group nodes are evaluated
 // and returned in the order of the last Update.
 func (n *Nodes) RemovableAt(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, scaleDownContext nodes.ScaleDownContext, ts time.Time) (empty, needDrain []simulator.NodeToBeRemoved, unremovable []simulator.UnremovableNode) {
+	if len(n.byName) == 0 {
+		return nil, nil, nil
+	}
 	logger := klog.FromContext(ctx)
+	v2Enabled := logger.V(2).Enabled()
 	nodeGroupSize := utils.GetNodeGroupSizeMap(ctx, autoscalingCtx.CloudProvider)
-	emptyNodes, drainNodes := n.splitEmptyAndNonEmptyNodes()
 
-	for _, v := range emptyNodes {
-		nodeName := v.ntbr.Node.Name
-		logger.V(2).Info("Node is unneeded", "nodeName", nodeName, "duration", ts.Sub(v.since).String())
+	for _, name := range n.names {
+		v, found := n.byName[name]
+		if !found || len(v.ntbr.PodsToReschedule) > 0 {
+			continue
+		}
+		if v2Enabled {
+			logger.V(2).Info("Node is unneeded", "nodeName", name, "duration", ts.Sub(v.since).String())
+		}
 		if r := n.unremovableReason(ctx, autoscalingCtx, scaleDownContext, v, ts, nodeGroupSize); r != simulator.NoReason {
 			unremovable = append(unremovable, simulator.UnremovableNode{Node: v.ntbr.Node, Reason: r})
 			continue
 		}
 		empty = append(empty, v.ntbr)
 	}
-	for _, v := range drainNodes {
-		nodeName := v.ntbr.Node.Name
-		logger.V(2).Info("Node is unneeded", "nodeName", nodeName, "duration", ts.Sub(v.since).String())
+	for _, name := range n.names {
+		v, found := n.byName[name]
+		if !found || len(v.ntbr.PodsToReschedule) == 0 {
+			continue
+		}
+		if v2Enabled {
+			logger.V(2).Info("Node is unneeded", "nodeName", name, "duration", ts.Sub(v.since).String())
+		}
 		if r := n.unremovableReason(ctx, autoscalingCtx, scaleDownContext, v, ts, nodeGroupSize); r != simulator.NoReason {
 			unremovable = append(unremovable, simulator.UnremovableNode{Node: v.ntbr.Node, Reason: r})
 			continue
@@ -262,7 +278,9 @@ func (n *Nodes) lookupAndSetRemovalThreshold(ctx context.Context, v *node, cp cl
 		return
 	}
 	if nodeGroup == nil {
-		logger.V(4).Info("Skipping node - no node group config", "node", klog.KObj(v.ntbr.Node))
+		if loggerV := logger.V(4); loggerV.Enabled() {
+			loggerV.Info("Skipping node - no node group config", "node", klog.KObj(v.ntbr.Node))
+		}
 		return
 	}
 
@@ -292,7 +310,9 @@ func (n *Nodes) unremovableReason(ctx context.Context, autoscalingCtx *ca_contex
 	node := v.ntbr.Node
 	// Check if node is marked with no scale down annotation.
 	if eligibility.HasNoScaleDownAnnotation(node) {
-		logger.V(4).Info("Skipping node - scale down disabled annotation found", "node", klog.KObj(node))
+		if loggerV := logger.V(4); loggerV.Enabled() {
+			loggerV.Info("Skipping node - scale down disabled annotation found", "node", klog.KObj(node))
+		}
 		return simulator.ScaleDownDisabledAnnotation
 	}
 
@@ -307,7 +327,9 @@ func (n *Nodes) unremovableReason(ctx context.Context, autoscalingCtx *ca_contex
 
 	nodeGroup, err := autoscalingCtx.CloudProvider.NodeGroupForNode(ctx, node)
 	if err != nil || nodeGroup == nil {
-		logger.V(4).Info("Skipping node - no node group config", "node", klog.KObj(node))
+		if loggerV := logger.V(4); loggerV.Enabled() {
+			loggerV.Info("Skipping node - no node group config", "node", klog.KObj(node))
+		}
 		return simulator.NotAutoscaled
 	}
 
@@ -322,29 +344,14 @@ func (n *Nodes) unremovableReason(ctx context.Context, autoscalingCtx *ca_contex
 	}
 
 	if checkResult.Exceeded() {
-		logger.V(2).Info("Skipping scale down for node in this batch - would violate minimum limits", "node", klog.KObj(node))
+		if loggerV := logger.V(2); loggerV.Enabled() {
+			loggerV.Info("Skipping scale down for node in this batch - would violate minimum limits", "node", klog.KObj(node))
+		}
 		return simulator.MinimalResourceLimitExceeded
 	}
 
 	nodeGroupSize[nodeGroup.Id()]--
 	return simulator.NoReason
-}
-
-// splitEmptyAndNonEmptyNodes returns the empty and non-empty unneeded nodes,
-// each in the order of the last Update.
-func (n *Nodes) splitEmptyAndNonEmptyNodes() (empty, needDrain []*node) {
-	for _, name := range n.names {
-		v, found := n.byName[name]
-		if !found {
-			continue
-		}
-		if len(v.ntbr.PodsToReschedule) > 0 {
-			needDrain = append(needDrain, v)
-		} else {
-			empty = append(empty, v)
-		}
-	}
-	return
 }
 
 func verifyMinSize(ctx context.Context, nodeName string, nodeGroup cloudprovider.NodeGroup, nodeGroupSize map[string]int, as scaledown.ActuationStatus) simulator.UnremovableReason {
@@ -356,7 +363,9 @@ func verifyMinSize(ctx context.Context, nodeName string, nodeGroup cloudprovider
 	}
 	deletionsInProgress := as.DeletionsCount(nodeGroup.Id())
 	if size-deletionsInProgress <= nodeGroup.MinSize(ctx) {
-		logger.V(1).Info("Skipping node - node group min size reached", "nodeName", nodeName)
+		if loggerV := logger.V(1); loggerV.Enabled() {
+			loggerV.Info("Skipping node - node group min size reached", "nodeName", nodeName)
+		}
 		return simulator.NodeGroupMinSizeReached
 	}
 	return simulator.NoReason

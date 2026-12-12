@@ -299,3 +299,70 @@ func TestUnremovableReasonCountIsLast(t *testing.T) {
 	}
 	t.Fatal("const block with unremovableReasonCount not found")
 }
+
+func TestSimulateNodeRemovalCascadingPodsSurviveResetScratch(t *testing.T) {
+	n1 := BuildTestNode("n1", 1000, 2000000)
+	n2 := BuildTestNode("n2", 1000, 2000000)
+	n3 := BuildTestNode("n3", 1000, 2000000)
+	SetNodeReadyState(n1, true, time.Time{})
+	SetNodeReadyState(n2, true, time.Time{})
+	SetNodeReadyState(n3, true, time.Time{})
+
+	replicas := int32(5)
+	rsLister, err := kube_util.NewTestReplicaSetLister([]*appsv1.ReplicaSet{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "rs", Namespace: "default"},
+			Spec:       appsv1.ReplicaSetSpec{Replicas: &replicas},
+		},
+	})
+	assert.NoError(t, err)
+	registry := kube_util.NewListerRegistry(nil, nil, nil, nil, nil, nil, nil, rsLister, nil)
+	ownerRefs := GenerateOwnerReferences("rs", "ReplicaSet", "extensions/v1beta1", "")
+
+	p1 := BuildTestPod("p1", 100, 100000)
+	p1.OwnerReferences = ownerRefs
+	p1.Spec.NodeName = n1.Name
+	p2 := BuildTestPod("p2", 100, 100000)
+	p2.OwnerReferences = ownerRefs
+	p2.Spec.NodeName = n1.Name
+	p3 := BuildTestPod("p3", 100, 100000)
+	p3.OwnerReferences = ownerRefs
+	p3.Spec.NodeName = n2.Name
+
+	clusterSnapshot := testsnapshot.NewTestSnapshotOrDie(t)
+	clustersnapshot.InitializeClusterSnapshotOrDie(t, clusterSnapshot, []*apiv1.Node{n1, n2, n3}, []*apiv1.Pod{p1, p2, p3})
+
+	clusterSnapshot.Fork()
+	r := NewRemovalSimulator(registry, clusterSnapshot, testDeleteOptions(), nil, true)
+
+	// Step 1: remove n1 with only n2 as destination, persisting p1 and p2 onto n2.
+	toRemove1, unremovable1 := r.SimulateNodeRemoval(context.Background(), n1.Name, map[string]bool{n2.Name: true}, time.Now(), nil)
+	assert.Nil(t, unremovable1)
+	assert.NotNil(t, toRemove1)
+	assert.Len(t, toRemove1.PodsToReschedule, 2)
+
+	// Step 2: remove n2 with only n3 as destination; n2 now holds p1, p2 (moved from n1) and p3.
+	toRemove2, unremovable2 := r.SimulateNodeRemoval(context.Background(), n2.Name, map[string]bool{n3.Name: true}, time.Now(), nil)
+	assert.Nil(t, unremovable2)
+	assert.NotNil(t, toRemove2)
+	assert.Len(t, toRemove2.PodsToReschedule, 3)
+
+	// Revert outer fork and reset RemovalSimulator scratch state (as planner does).
+	clusterSnapshot.Revert()
+	r.ResetScratch()
+
+	// All returned PodsToReschedule pointers must still have intact names and specs (no use-after-reset).
+	gotNames := map[string]bool{}
+	for _, pod := range toRemove2.PodsToReschedule {
+		assert.NotEmpty(t, pod.Name)
+		assert.Len(t, pod.Spec.Containers, 1)
+		gotNames[pod.Name] = true
+	}
+	assert.Equal(t, map[string]bool{"p1": true, "p2": true, "p3": true}, gotNames)
+
+	// Simulator remains reusable after ResetScratch (ghost node re-initialization).
+	toRemoveAgain, unremovableAgain := r.SimulateNodeRemoval(context.Background(), n1.Name, map[string]bool{n3.Name: true}, time.Now(), nil)
+	assert.Nil(t, unremovableAgain)
+	assert.NotNil(t, toRemoveAgain)
+	assert.Len(t, toRemoveAgain.PodsToReschedule, 2)
+}

@@ -28,6 +28,7 @@ import (
 	podv1 "k8s.io/kubernetes/pkg/api/v1/pod"
 	"reflect"
 	"sigs.k8s.io/cluster-autoscaler/pkg/metrics"
+	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 )
 
 const maxPodChangeAge = 10 * time.Second
@@ -113,6 +114,7 @@ func StartPodObserver(ctx context.Context, kubeClient kube_client.Interface) *Un
 	podChan := make(chan any, 1)
 	listWatch := cache.NewListWatchFromClient(kubeClient.CoreV1().RESTClient(), podsResource, apiv1.NamespaceAll, unschedulablePodSelector)
 	informer := cache.NewSharedInformer(listWatch, &apiv1.Pod{}, time.Hour)
+	_ = informer.SetTransform(kube_util.TrimPodForAutoscaler)
 	addEventHandlerFunc := func(obj any) {
 		if isRecentUnschedulablePod(obj) {
 			klog.V(5).InfoS("filterPodChanUntilClose emits signal")

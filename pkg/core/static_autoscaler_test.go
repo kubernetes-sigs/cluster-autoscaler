@@ -2487,12 +2487,26 @@ func TestStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t *testing.T)
 type candidateTrackingFakePlanner struct {
 	lastCandidateNodes    map[string]bool
 	unremovableNodesCalls int
+	// snapshot, if set, is inspected during UpdateClusterState so tests can assert on the in-loop
+	// snapshot contents (fake upcoming nodes are evicted from the snapshot once RunOnce finishes).
+	snapshot              clustersnapshot.ClusterSnapshot
+	lastSnapshotNodeNames map[string]bool
 }
 
 func (f *candidateTrackingFakePlanner) UpdateClusterState(ctx context.Context, podDestinations, scaleDownCandidates []*apiv1.Node, as scaledown.ActuationStatus, currentTime time.Time) errors.AutoscalerError {
 	f.lastCandidateNodes = map[string]bool{}
 	for _, node := range scaleDownCandidates {
 		f.lastCandidateNodes[node.Name] = true
+	}
+	if f.snapshot != nil {
+		f.lastSnapshotNodeNames = map[string]bool{}
+		nodeInfos, err := f.snapshot.ListNodeInfos()
+		if err != nil {
+			return errors.ToAutoscalerError(errors.InternalError, err)
+		}
+		for _, nodeInfo := range nodeInfos {
+			f.lastSnapshotNodeNames[nodeInfo.Node().Name] = true
+		}
 	}
 	return nil
 }
@@ -2523,21 +2537,13 @@ func assertSnapshotNodeCount(t *testing.T, snapshot clustersnapshot.ClusterSnaps
 	assert.Len(t, nodeInfos, wantCount)
 }
 
-func assertNodesNotInSnapshot(t *testing.T, snapshot clustersnapshot.ClusterSnapshot, nodeNames map[string]bool) {
-	nodeInfos, err := snapshot.ListNodeInfos()
-	assert.NoError(t, err)
-	for _, nodeInfo := range nodeInfos {
-		assert.NotContains(t, nodeNames, nodeInfo.Node().Name)
+func assertNodesNotInSnapshot(t *testing.T, snapshotNodeNames map[string]bool, nodeNames map[string]bool) {
+	for snapshotNodeName := range snapshotNodeNames {
+		assert.NotContains(t, nodeNames, snapshotNodeName)
 	}
 }
 
-func assertNodesInSnapshot(t *testing.T, snapshot clustersnapshot.ClusterSnapshot, nodeNames map[string]bool) {
-	nodeInfos, err := snapshot.ListNodeInfos()
-	assert.NoError(t, err)
-	snapshotNodeNames := map[string]bool{}
-	for _, nodeInfo := range nodeInfos {
-		snapshotNodeNames[nodeInfo.Node().Name] = true
-	}
+func assertNodesInSnapshot(t *testing.T, snapshotNodeNames map[string]bool, nodeNames map[string]bool) {
 	for nodeName := range nodeNames {
 		assert.Contains(t, snapshotNodeNames, nodeName)
 	}
@@ -2634,8 +2640,8 @@ func TestStaticAutoscalerUpcomingScaleDownCandidates(t *testing.T) {
 			actuator := actuation.NewActuator(&autoscalingCtx, csr, deletiontracker.NewNodeDeletionTracker(0*time.Second), options.NodeDeleteOptions{}, nil, processors.NodeGroupConfigProcessor)
 			autoscalingCtx.ScaleDownActuator = actuator
 
-			// Fake planner that keeps track of the scale-down candidates passed to UpdateClusterState.
-			planner := &candidateTrackingFakePlanner{}
+			// Fake planner that keeps track of the scale-down candidates and in-loop snapshot contents passed to UpdateClusterState.
+			planner := &candidateTrackingFakePlanner{snapshot: autoscalingCtx.ClusterSnapshot}
 
 			autoscaler := &StaticAutoscaler{
 				AutoscalingContext:   &autoscalingCtx,
@@ -2649,21 +2655,23 @@ func TestStaticAutoscalerUpcomingScaleDownCandidates(t *testing.T) {
 
 			// RunOnce run right when the nodes are created. Ready nodes should be passed as scale-down candidates, unready nodes should be classified as
 			// NotStarted and not passed as scale-down candidates (or inserted into the cluster snapshot). The fake upcoming nodes also shouldn't be passed,
-			// but they should be inserted into the snapshot.
+			// but they should be inserted into the snapshot for the duration of the loop, and evicted from it once the loop finishes.
 			err = autoscaler.RunOnce(t.Context(), startTime)
 			assert.NoError(t, err)
 			assert.Equal(t, readyNodeNames, planner.lastCandidateNodes)
-			assertNodesInSnapshot(t, autoscaler.ClusterSnapshot, readyNodeNames)
-			assertNodesNotInSnapshot(t, autoscaler.ClusterSnapshot, notReadyNodeNames)
-			assertSnapshotNodeCount(t, autoscaler.ClusterSnapshot, len(allNodeNames)) // Ready nodes + fake upcoming copies for unready nodes.
+			assertNodesInSnapshot(t, planner.lastSnapshotNodeNames, readyNodeNames)
+			assertNodesNotInSnapshot(t, planner.lastSnapshotNodeNames, notReadyNodeNames)
+			assert.Len(t, planner.lastSnapshotNodeNames, len(allNodeNames))             // Ready nodes + fake upcoming copies for unready nodes.
+			assertSnapshotNodeCount(t, autoscaler.ClusterSnapshot, len(readyNodeNames)) // Fake upcoming copies evicted after the loop.
 
 			// RunOnce run in the last moment when unready nodes are still classified as NotStarted - assertions the same as above.
 			err = autoscaler.RunOnce(t.Context(), startTime.Add(clusterstate.MaxNodeStartupTime).Add(-time.Second))
 			assert.NoError(t, err)
 			assert.Equal(t, readyNodeNames, planner.lastCandidateNodes)
-			assertNodesInSnapshot(t, autoscaler.ClusterSnapshot, readyNodeNames)
-			assertNodesNotInSnapshot(t, autoscaler.ClusterSnapshot, notReadyNodeNames)
-			assertSnapshotNodeCount(t, autoscaler.ClusterSnapshot, len(allNodeNames)) // Ready nodes + fake upcoming copies for unready nodes.
+			assertNodesInSnapshot(t, planner.lastSnapshotNodeNames, readyNodeNames)
+			assertNodesNotInSnapshot(t, planner.lastSnapshotNodeNames, notReadyNodeNames)
+			assert.Len(t, planner.lastSnapshotNodeNames, len(allNodeNames))             // Ready nodes + fake upcoming copies for unready nodes.
+			assertSnapshotNodeCount(t, autoscaler.ClusterSnapshot, len(readyNodeNames)) // Fake upcoming copies evicted after the loop.
 
 			// RunOnce run in the first moment when unready nodes exceed the startup threshold, stop being classified as NotStarted, and start being classified
 			// Unready instead. The unready nodes should be passed as scale-down candidates at this point, and inserted into the snapshot. Fake upcoming
@@ -2671,8 +2679,9 @@ func TestStaticAutoscalerUpcomingScaleDownCandidates(t *testing.T) {
 			err = autoscaler.RunOnce(t.Context(), startTime.Add(clusterstate.MaxNodeStartupTime).Add(time.Second))
 			assert.NoError(t, err)
 			assert.Equal(t, allNodeNames, planner.lastCandidateNodes)
-			assertNodesInSnapshot(t, autoscaler.ClusterSnapshot, allNodeNames)
-			assertSnapshotNodeCount(t, autoscaler.ClusterSnapshot, len(allNodeNames)) // Ready nodes + actual unready nodes.
+			assertNodesInSnapshot(t, planner.lastSnapshotNodeNames, allNodeNames)
+			assert.Len(t, planner.lastSnapshotNodeNames, len(allNodeNames))           // Ready nodes + actual unready nodes.
+			assertSnapshotNodeCount(t, autoscaler.ClusterSnapshot, len(allNodeNames)) // Real nodes stay in the snapshot after the loop.
 		})
 	}
 }
@@ -4506,5 +4515,42 @@ func TestScaleDownUpdatesUnremovableNodesCount(t *testing.T) {
 			}
 			assert.Equal(t, wantCalls, planner.unremovableNodesCalls)
 		})
+	}
+}
+
+func TestAddUpcomingNodesToClusterSnapshotPartialErrorRollsBack(t *testing.T) {
+	n1 := BuildTestNode("ready-n1", 1000, 1000)
+	SetNodeReadyState(n1, true, time.Time{})
+	tn1 := framework.NewTestNodeInfo(BuildTestNode("template-ng1", 1000, 1000))
+	tnMissing := framework.NewTestNodeInfo(BuildTestNode("template-missing", 1000, 1000))
+
+	mocks := newCommonMocks()
+	autoscaler, err := setupAutoscaler(&autoscalerSetupConfig{
+		nodeGroups: []*nodeGroup{{
+			name:     "ng1",
+			min:      0,
+			max:      10,
+			nodes:    []*apiv1.Node{n1},
+			template: tn1,
+		}},
+		mocks: mocks,
+	})
+	assert.NoError(t, err)
+	assert.NoError(t, autoscaler.ClusterSnapshot.SetClusterState(t.Context(), []*apiv1.Node{n1}, nil, nil, nil))
+
+	templates := map[string]*framework.NodeInfo{
+		"ng1":        tn1,
+		"ng-missing": tnMissing,
+	}
+	upcomingCounts := map[string]int{
+		"ng1":        3,
+		"ng-missing": 2,
+	}
+	// Repeat multiple times to ensure both map iteration orders (ng1 before ng-missing and vice versa) leave zero leaked nodes.
+	for range 16 {
+		added, addErr := autoscaler.addUpcomingNodesToClusterSnapshot(t.Context(), upcomingCounts, templates, "upcoming-%d")
+		assert.Error(t, addErr)
+		assert.Nil(t, added)
+		assertSnapshotNodeCount(t, autoscaler.ClusterSnapshot, 1)
 	}
 }

@@ -38,16 +38,17 @@ func NewFilter() expander.Filter {
 // BestOption Finds the option that wastes the least fraction of CPU and Memory
 func (l *leastwaste) BestOptions(ctx context.Context, expansionOptions []expander.Option, nodeInfo map[string]*framework.NodeInfo) []expander.Option {
 	logger := klog.FromContext(ctx)
+	logV1 := logger.V(1).Enabled()
 	var leastWastedScore float64
 	var leastWastedOptions []expander.Option
 
 	for _, option := range expansionOptions {
-		requestedCPU, requestedMemory := resourcesForPods(option.Pods)
 		node, found := nodeInfo[option.NodeGroup.Id()]
 		if !found {
 			logger.Error(nil, "No node info for node group", "nodeGroupId", option.NodeGroup.Id())
 			continue
 		}
+		requestedCPU, requestedMemory := resourcesForPods(option.Pods)
 
 		nodeCPU, nodeMemory := resourcesForNode(node.Node())
 		availCPU := nodeCPU.MilliValue() * int64(option.NodeCount)
@@ -55,15 +56,18 @@ func (l *leastwaste) BestOptions(ctx context.Context, expansionOptions []expande
 		wastedCPU := float64(availCPU-requestedCPU.MilliValue()) / float64(availCPU)
 		wastedMemory := float64(availMemory-requestedMemory.Value()) / float64(availMemory)
 		wastedScore := wastedCPU + wastedMemory
-		logger.V(1).Info("Expanding Node Group would waste resources", "nodeGroupId", option.NodeGroup.Id(), "wastedCpuPercent", wastedCPU*100.0, "wastedMemoryPercent", wastedMemory*100.0, "wastedResourcesMeanPercent", wastedScore*50.0)
-
-		if wastedScore == leastWastedScore {
-			leastWastedOptions = append(leastWastedOptions, option)
+		if logV1 {
+			logger.V(1).Info("Expanding Node Group would waste resources", "nodeGroupId", option.NodeGroup.Id(), "wastedCpuPercent", wastedCPU*100.0, "wastedMemoryPercent", wastedMemory*100.0, "wastedResourcesMeanPercent", wastedScore*50.0)
 		}
 
 		if leastWastedOptions == nil || wastedScore < leastWastedScore {
 			leastWastedScore = wastedScore
-			leastWastedOptions = []expander.Option{option}
+			if leastWastedOptions == nil {
+				leastWastedOptions = make([]expander.Option, 0, len(expansionOptions))
+			}
+			leastWastedOptions = append(leastWastedOptions[:0], option)
+		} else if wastedScore == leastWastedScore {
+			leastWastedOptions = append(leastWastedOptions, option)
 		}
 	}
 
@@ -76,9 +80,9 @@ func (l *leastwaste) BestOptions(ctx context.Context, expansionOptions []expande
 
 func resourcesForPods(pods []*apiv1.Pod) (cpu resource.Quantity, memory resource.Quantity) {
 	for _, pod := range pods {
-		podRequests := podutils.PodRequests(pod)
-		cpu.Add(podRequests[apiv1.ResourceCPU])
-		memory.Add(podRequests[apiv1.ResourceMemory])
+		podCPU, podMemory := podutils.PodCPUMemoryRequests(pod)
+		cpu.Add(podCPU)
+		memory.Add(podMemory)
 	}
 
 	return cpu, memory
