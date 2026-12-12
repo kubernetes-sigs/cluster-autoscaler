@@ -57,6 +57,9 @@ func (nc *nodeResourcesCache) totalNodeResources(
 		return nil, err
 	}
 	if nodeGroup != nil {
+		if nc.resources == nil {
+			nc.resources = make(map[string]resourceList)
+		}
 		nc.resources[nodeGroup.Id()] = resources
 	}
 	return resources, nil
@@ -74,7 +77,8 @@ func (nc *nodeResourcesCache) totalNodeResources(
 // and account for resources that are not yet visible in the capacity (e.g. GPUs
 // on nodes where the drivers are still being installed).
 func totalNodeResources(ctx context.Context, autoscalingCtx *cacontext.AutoscalingContext, crp customresources.CustomResourcesProcessor, node *corev1.Node, nodeGroup cloudprovider.NodeGroup) (resourceList, error) {
-	nodeResources := resourceList{ResourceNodes: 1}
+	nodeResources := make(resourceList, len(node.Status.Capacity)+2)
+	nodeResources[ResourceNodes] = 1
 	for name, quantity := range node.Status.Capacity {
 		// Capacity quantities are expected to be integers (e.g. kubelet reports whole
 		// CPU cores). Should a fractional quantity appear anyway (e.g. on a virtual
@@ -84,14 +88,16 @@ func totalNodeResources(ctx context.Context, autoscalingCtx *cacontext.Autoscali
 		}
 	}
 
-	resourceTargets, err := crp.GetNodeResourceTargets(ctx, autoscalingCtx, node, nodeGroup)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get custom resources: %w", err)
-	}
+	if crp != nil {
+		resourceTargets, err := crp.GetNodeResourceTargets(ctx, autoscalingCtx, node, nodeGroup)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get custom resources: %w", err)
+		}
 
-	for _, resourceTarget := range resourceTargets {
-		if resourceTarget.ResourceType != "" && resourceTarget.ResourceCount > 0 {
-			nodeResources[resourceTarget.ResourceType] = resourceTarget.ResourceCount
+		for _, resourceTarget := range resourceTargets {
+			if resourceTarget.ResourceType != "" && resourceTarget.ResourceCount > 0 {
+				nodeResources[resourceTarget.ResourceType] = resourceTarget.ResourceCount
+			}
 		}
 	}
 

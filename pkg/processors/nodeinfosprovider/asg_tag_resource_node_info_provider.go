@@ -54,15 +54,46 @@ func (p *AsgTagResourceNodeInfoProvider) Process(ctx context.Context, autoscalin
 			if err != nil {
 				continue
 			}
+			var clonedCap, clonedAlloc, clonedNode bool
+			var nodeCopy apiv1.Node
+			ensureNodeCopy := func() {
+				if !clonedNode {
+					nodeCopy = *nodeInfo.Node()
+					clonedNode = true
+				}
+			}
 			for resourceName, val := range template.Node().Status.Capacity {
 				if _, ok := nodeInfo.Node().Status.Capacity[resourceName]; !ok {
-					nodeInfo.Node().Status.Capacity[resourceName] = val
+					ensureNodeCopy()
+					if !clonedCap {
+						capCopy := make(apiv1.ResourceList, len(nodeCopy.Status.Capacity)+len(template.Node().Status.Capacity))
+						for k, v := range nodeCopy.Status.Capacity {
+							capCopy[k] = v
+						}
+						nodeCopy.Status.Capacity = capCopy
+						clonedCap = true
+					}
+					nodeCopy.Status.Capacity[resourceName] = val
 				}
 			}
 			for resourceName, val := range template.Node().Status.Allocatable {
 				if _, ok := nodeInfo.Node().Status.Allocatable[resourceName]; !ok {
-					nodeInfo.Node().Status.Allocatable[resourceName] = val
+					ensureNodeCopy()
+					if !clonedAlloc {
+						allocCopy := make(apiv1.ResourceList, len(nodeCopy.Status.Allocatable)+len(template.Node().Status.Allocatable))
+						for k, v := range nodeCopy.Status.Allocatable {
+							allocCopy[k] = v
+						}
+						nodeCopy.Status.Allocatable = allocCopy
+						clonedAlloc = true
+					}
+					nodeCopy.Status.Allocatable[resourceName] = val
 				}
+			}
+			if clonedNode {
+				nodeInfoCopy := nodeInfo.Snapshot().(*framework.NodeInfo)
+				nodeInfoCopy.SetNode(&nodeCopy)
+				nodeInfos[ng.Id()] = nodeInfoCopy
 			}
 		}
 	}

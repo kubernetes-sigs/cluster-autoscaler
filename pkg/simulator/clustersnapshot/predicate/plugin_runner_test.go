@@ -27,17 +27,23 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	apiv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	clientsetfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	scheduler_config_latest "k8s.io/kubernetes/pkg/scheduler/apis/config/latest"
+	schedulerplugins "k8s.io/kubernetes/pkg/scheduler/framework/plugins"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodevolumelimits"
+	schedulerframeworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 
 	featuretesting "k8s.io/component-base/featuregate/testing"
 	testconfig "sigs.k8s.io/cluster-autoscaler/pkg/config/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/store"
+	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/scheduler"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
@@ -567,4 +573,444 @@ func BenchmarkRunFiltersUntilPassingNode(b *testing.B) {
 			}
 		})
 	}
+}
+
+func newVanillaTestPluginRunnerAndSnapshot(t *testing.T, draEnabled bool) (*SchedulerPluginRunner, clustersnapshot.ClusterSnapshot) {
+	t.Helper()
+	defaultConfig, err := scheduler_config_latest.Default()
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	informerFactory := informers.NewSharedInformerFactory(clientsetfake.NewSimpleClientset(), 0)
+	sharedLister := framework.NewDelegatingSchedulerSharedLister()
+	sharedCSIManager := nodevolumelimits.NewCSIManager(informerFactory.Storage().V1().CSINodes().Lister())
+	opts := []schedulerframeworkruntime.Option{
+		schedulerframeworkruntime.WithInformerFactory(informerFactory),
+		schedulerframeworkruntime.WithSnapshotSharedLister(sharedLister),
+		schedulerframeworkruntime.WithSharedCSIManager(sharedCSIManager),
+	}
+	if draEnabled {
+		opts = append(opts, schedulerframeworkruntime.WithSharedDRAManager(sharedLister))
+	} else {
+		opts = append(opts, schedulerframeworkruntime.WithSharedDRAManager(dynamicresources.NewNoOpDRAManager()))
+	}
+	fw, err := schedulerframeworkruntime.NewFramework(ctx, schedulerplugins.NewInTreeRegistry(), &defaultConfig.Profiles[0], opts...)
+	assert.NoError(t, err)
+
+	handle := &framework.Handle{
+		Framework:              fw,
+		NoDRAFramework:         fw,
+		DelegatingLister:       sharedLister,
+		NamespaceLister:        informerFactory.Core().V1().Namespaces().Lister(),
+		DefaultProfileFastPath: false,
+	}
+	snapshot := NewPredicateSnapshot(store.NewBasicSnapshotStore(), handle, draEnabled, 1, false, 0)
+	return NewSchedulerPluginRunner(handle, snapshot, 1, 0), snapshot
+}
+
+func TestFastFilterParityWithVanillaFramework(t *testing.T) {
+	for _, hostnameFastPath := range []bool{true, false} {
+		t.Run(fmt.Sprintf("hostnameFastPath=%v", hostnameFastPath), func(t *testing.T) {
+			featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InterPodAffinityHostnameFastPath, hostnameFastPath)
+
+			fastRunner, fastSnap, err := newTestPluginRunnerAndSnapshot(nil)
+			assert.NoError(t, err)
+			assert.True(t, fastRunner.fwHandle.DefaultProfileFastPath, "expected default profile fast path to be enabled")
+
+			vanillaRunner, vanillaSnap := newVanillaTestPluginRunnerAndSnapshot(t, true)
+
+			nNormal := BuildTestNode("n-normal", 2000, 4096)
+			nNormal.Labels = map[string]string{
+				apiv1.LabelHostname:     "n-normal",
+				apiv1.LabelTopologyZone: "zone-a",
+				"pool":                  "general",
+				"tier":                  "1",
+			}
+			nNormal.Status.Allocatable[apiv1.ResourceEphemeralStorage] = *resource.NewQuantity(10000, resource.DecimalSI)
+			nNormal.Status.Allocatable["nvidia.com/gpu"] = *resource.NewQuantity(1, resource.DecimalSI)
+			SetNodeReadyState(nNormal, true, time.Time{})
+
+			nUnsched := BuildTestNode("n-unsched", 2000, 4096)
+			nUnsched.Spec.Unschedulable = true
+			nUnsched.Labels = map[string]string{apiv1.LabelHostname: "n-unsched", apiv1.LabelTopologyZone: "zone-b", "pool": "general"}
+			SetNodeReadyState(nUnsched, true, time.Time{})
+
+			nTainted := BuildTestNode("n-tainted", 2000, 4096)
+			nTainted.Labels = map[string]string{apiv1.LabelHostname: "n-tainted", apiv1.LabelTopologyZone: "zone-c", "pool": "gpu"}
+			nTainted.Spec.Taints = []apiv1.Taint{
+				{Key: "dedicated", Value: "gpu", Effect: apiv1.TaintEffectNoSchedule},
+				{Key: "soft", Value: "x", Effect: apiv1.TaintEffectPreferNoSchedule},
+			}
+			SetNodeReadyState(nTainted, true, time.Time{})
+
+			nFullPods := BuildTestNode("n-full-pods", 4000, 8192)
+			nFullPods.Labels = map[string]string{apiv1.LabelHostname: "n-full-pods", apiv1.LabelTopologyZone: "zone-a", "pool": "general"}
+			nFullPods.Status.Allocatable[apiv1.ResourcePods] = *resource.NewQuantity(1, resource.DecimalSI)
+			SetNodeReadyState(nFullPods, true, time.Time{})
+
+			// Existing pod with required hostname + zone anti-affinity on n-full-pods and n-anti.
+			existingHostAntiPod := BuildTestPod("existing-host-anti", 100, 100)
+			existingHostAntiPod.Labels = map[string]string{"app": "web"}
+			existingHostAntiPod.Spec.Affinity = &apiv1.Affinity{
+				PodAntiAffinity: &apiv1.PodAntiAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: []apiv1.PodAffinityTerm{
+						{
+							LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "conflict-host"}},
+							TopologyKey:   apiv1.LabelHostname,
+						},
+						{
+							LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "conflict-zone"}},
+							TopologyKey:   apiv1.LabelTopologyZone,
+						},
+					},
+				},
+			}
+
+			nAnti := BuildTestNode("n-anti", 4000, 8192)
+			nAnti.Labels = map[string]string{apiv1.LabelHostname: "n-anti", apiv1.LabelTopologyZone: "zone-z", "pool": "general"}
+			SetNodeReadyState(nAnti, true, time.Time{})
+
+			nodes := []*apiv1.Node{nNormal, nUnsched, nTainted, nFullPods, nAnti}
+			for _, node := range nodes {
+				var pods []*apiv1.Pod
+				if node.Name == "n-full-pods" {
+					pods = []*apiv1.Pod{BuildTestPod("filler", 100, 100)}
+				}
+				if node.Name == "n-anti" {
+					pods = []*apiv1.Pod{existingHostAntiPod}
+				}
+				assert.NoError(t, fastSnap.AddNodeInfo(framework.NewTestNodeInfo(node, pods...)))
+				assert.NoError(t, vanillaSnap.AddNodeInfo(framework.NewTestNodeInfo(node, pods...)))
+			}
+
+			restartAlways := apiv1.ContainerRestartPolicyAlways
+			testPods := []*apiv1.Pod{
+				BuildTestPod("basic-fit", 500, 1024),
+				func() *apiv1.Pod {
+					p := BuildTestPod("node-name-match", 100, 100)
+					p.Spec.NodeName = "n-normal"
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("node-name-miss", 100, 100)
+					p.Spec.NodeName = "does-not-exist"
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("tolerates-unsched", 100, 100)
+					p.Spec.NodeName = "n-unsched"
+					p.Spec.Tolerations = []apiv1.Toleration{{Key: apiv1.TaintNodeUnschedulable, Operator: apiv1.TolerationOpExists, Effect: apiv1.TaintEffectNoSchedule}}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("tolerates-gpu-taint", 100, 100)
+					p.Spec.NodeSelector = map[string]string{"pool": "gpu"}
+					p.Spec.Tolerations = []apiv1.Toleration{{Key: "dedicated", Operator: apiv1.TolerationOpEqual, Value: "gpu", Effect: apiv1.TaintEffectNoSchedule}}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("node-aff-ops", 100, 100)
+					p.Spec.Affinity = &apiv1.Affinity{
+						NodeAffinity: &apiv1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &apiv1.NodeSelector{
+								NodeSelectorTerms: []apiv1.NodeSelectorTerm{
+									{
+										MatchExpressions: []apiv1.NodeSelectorRequirement{
+											{Key: "pool", Operator: apiv1.NodeSelectorOpIn, Values: []string{"general", "other"}},
+											{Key: "tier", Operator: apiv1.NodeSelectorOpExists},
+											{Key: "absent", Operator: apiv1.NodeSelectorOpDoesNotExist},
+											{Key: apiv1.LabelTopologyZone, Operator: apiv1.NodeSelectorOpNotIn, Values: []string{"zone-b"}},
+										},
+									},
+								},
+							},
+						},
+					}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("node-aff-empty-terms", 100, 100)
+					p.Spec.Affinity = &apiv1.Affinity{
+						NodeAffinity: &apiv1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &apiv1.NodeSelector{
+								NodeSelectorTerms: nil,
+							},
+						},
+					}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("node-aff-matchfields", 100, 100)
+					p.Spec.Affinity = &apiv1.Affinity{
+						NodeAffinity: &apiv1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &apiv1.NodeSelector{
+								NodeSelectorTerms: []apiv1.NodeSelectorTerm{
+									{
+										MatchFields: []apiv1.NodeSelectorRequirement{
+											{Key: metav1.ObjectNameField, Operator: apiv1.NodeSelectorOpIn, Values: []string{"n-normal"}},
+										},
+									},
+								},
+							},
+						},
+					}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("node-aff-matchfields-conflict", 100, 100)
+					p.Spec.Affinity = &apiv1.Affinity{
+						NodeAffinity: &apiv1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &apiv1.NodeSelector{
+								NodeSelectorTerms: []apiv1.NodeSelectorTerm{
+									{
+										MatchFields: []apiv1.NodeSelectorRequirement{
+											{Key: metav1.ObjectNameField, Operator: apiv1.NodeSelectorOpIn, Values: []string{"n-normal"}},
+											{Key: metav1.ObjectNameField, Operator: apiv1.NodeSelectorOpIn, Values: []string{"n-anti"}},
+										},
+									},
+								},
+							},
+						},
+					}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("node-aff-gt", 100, 100)
+					p.Spec.Affinity = &apiv1.Affinity{
+						NodeAffinity: &apiv1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &apiv1.NodeSelector{
+								NodeSelectorTerms: []apiv1.NodeSelectorTerm{
+									{
+										MatchExpressions: []apiv1.NodeSelectorRequirement{
+											{Key: "tier", Operator: apiv1.NodeSelectorOpGt, Values: []string{"0"}},
+										},
+									},
+								},
+							},
+						},
+					}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("node-aff-invalid-syntax", 100, 100)
+					p.Spec.Affinity = &apiv1.Affinity{
+						NodeAffinity: &apiv1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &apiv1.NodeSelector{
+								NodeSelectorTerms: []apiv1.NodeSelectorTerm{
+									{
+										MatchExpressions: []apiv1.NodeSelectorRequirement{
+											{Key: "invalid key!!!", Operator: apiv1.NodeSelectorOpIn, Values: []string{"x"}},
+										},
+									},
+								},
+							},
+						},
+					}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("multi-reason-resources", 9000, 999999)
+					p.Spec.Containers[0].Resources.Requests[apiv1.ResourceEphemeralStorage] = *resource.NewQuantity(50000, resource.DecimalSI)
+					p.Spec.Containers[0].Resources.Requests["nvidia.com/gpu"] = *resource.NewQuantity(2, resource.DecimalSI)
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("with-overhead", 500, 500)
+					p.Spec.Overhead = apiv1.ResourceList{apiv1.ResourceCPU: *resource.NewMilliQuantity(1600, resource.DecimalSI)}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("with-init-and-sidecar", 500, 500)
+					p.Spec.InitContainers = []apiv1.Container{
+						{
+							Name:          "sidecar",
+							RestartPolicy: &restartAlways,
+							Resources:     apiv1.ResourceRequirements{Requests: apiv1.ResourceList{apiv1.ResourceCPU: *resource.NewMilliQuantity(600, resource.DecimalSI)}},
+						},
+						{
+							Name:      "init-big",
+							Resources: apiv1.ResourceRequirements{Requests: apiv1.ResourceList{apiv1.ResourceCPU: *resource.NewMilliQuantity(1500, resource.DecimalSI)}},
+						},
+					}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("conflict-host-pod", 100, 100)
+					p.Labels = map[string]string{"app": "conflict-host"}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("conflict-zone-pod", 100, 100)
+					p.Labels = map[string]string{"app": "conflict-zone"}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("with-projected-vol", 100, 100)
+					p.Spec.Volumes = []apiv1.Volume{{
+						Name:         "token",
+						VolumeSource: apiv1.VolumeSource{Projected: BuildServiceTokenProjectedVolumeSource("token")},
+					}}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("with-ephemeral-container", 100, 100)
+					p.Spec.EphemeralContainers = []apiv1.EphemeralContainer{{EphemeralContainerCommon: apiv1.EphemeralContainerCommon{Name: "dbg"}}}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("pref-aff-invalid-label-key", 100, 100)
+					p.Spec.Affinity = &apiv1.Affinity{
+						PodAffinity: &apiv1.PodAffinity{
+							PreferredDuringSchedulingIgnoredDuringExecution: []apiv1.WeightedPodAffinityTerm{{
+								Weight: 50,
+								PodAffinityTerm: apiv1.PodAffinityTerm{
+									TopologyKey:   apiv1.LabelHostname,
+									LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"INVALID_PREFIX/key": "v"}},
+								},
+							}},
+						},
+					}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("pref-antiaff-invalid-ns-selector", 100, 100)
+					p.Spec.Affinity = &apiv1.Affinity{
+						PodAntiAffinity: &apiv1.PodAntiAffinity{
+							PreferredDuringSchedulingIgnoredDuringExecution: []apiv1.WeightedPodAffinityTerm{{
+								Weight: 50,
+								PodAffinityTerm: apiv1.PodAffinityTerm{
+									TopologyKey: apiv1.LabelHostname,
+									NamespaceSelector: &metav1.LabelSelector{
+										MatchExpressions: []metav1.LabelSelectorRequirement{{
+											Key:      "env",
+											Operator: metav1.LabelSelectorOperator("BadOp"),
+											Values:   []string{"prod"},
+										}},
+									},
+								},
+							}},
+						},
+					}
+					return p
+				}(),
+				func() *apiv1.Pod {
+					p := BuildTestPod("pref-aff-valid-selector", 100, 100)
+					p.Spec.Affinity = &apiv1.Affinity{
+						PodAffinity: &apiv1.PodAffinity{
+							PreferredDuringSchedulingIgnoredDuringExecution: []apiv1.WeightedPodAffinityTerm{{
+								Weight: 50,
+								PodAffinityTerm: apiv1.PodAffinityTerm{
+									TopologyKey: apiv1.LabelHostname,
+									LabelSelector: &metav1.LabelSelector{
+										MatchLabels: map[string]string{"app": "web"},
+									},
+								},
+							}},
+						},
+					}
+					return p
+				}(),
+			}
+
+			for _, pod := range testPods {
+				for _, node := range nodes {
+					_, _, fastErr := fastRunner.RunFiltersOnNode(pod, node.Name)
+					_, _, vanillaErr := vanillaRunner.RunFiltersOnNode(pod, node.Name)
+					if vanillaErr == nil {
+						assert.Nil(t, fastErr, "pod=%s node=%s expected nil err, got %v", pod.Name, node.Name, fastErr)
+					} else {
+						if assert.NotNil(t, fastErr, "pod=%s node=%s expected err %v, got nil", pod.Name, node.Name, vanillaErr) {
+							assert.Equal(t, vanillaErr.FailingPredicateName(), fastErr.FailingPredicateName(), "pod=%s node=%s failing predicate mismatch", pod.Name, node.Name)
+							assert.Equal(t, vanillaErr.FailingPredicateReasons(), fastErr.FailingPredicateReasons(), "pod=%s node=%s reasons mismatch", pod.Name, node.Name)
+						}
+					}
+				}
+
+				// Also verify RunFiltersUntilPassingNode parity across fixed node order.
+				fastNode, _, fastAnyErr := fastRunner.RunFiltersUntilPassingNode(pod, clustersnapshot.SchedulingOptions{
+					NodeOrdering: clustersnapshot.NewLastIndexOrderMapping(1),
+				})
+				vanillaNode, _, vanillaAnyErr := vanillaRunner.RunFiltersUntilPassingNode(pod, clustersnapshot.SchedulingOptions{
+					NodeOrdering: clustersnapshot.NewLastIndexOrderMapping(1),
+				})
+				if vanillaAnyErr == nil {
+					assert.Nil(t, fastAnyErr, "pod=%s UntilPassingNode expected pass, got %v", pod.Name, fastAnyErr)
+					assert.NotEmpty(t, fastNode, "pod=%s UntilPassingNode expected node", pod.Name)
+					assert.NotEmpty(t, vanillaNode)
+				} else {
+					if assert.NotNil(t, fastAnyErr, "pod=%s UntilPassingNode expected failure %v, got node %s", pod.Name, vanillaAnyErr, fastNode) {
+						assert.Equal(t, vanillaAnyErr.Type(), fastAnyErr.Type(), "pod=%s UntilPassingNode error type mismatch", pod.Name)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestLazyFailingFilterDebugInfoParityAndTaintIsolation(t *testing.T) {
+	runner, snap, err := newTestPluginRunnerAndSnapshot(nil)
+	assert.NoError(t, err)
+
+	// 1. Empty node name must still render debugInfo=nodeName: "" (not omitted).
+	emptyNameNode := BuildTestNode("", 100, 100)
+	assert.NoError(t, snap.AddNodeInfo(framework.NewTestNodeInfo(emptyNameNode)))
+	bigPod := BuildTestPod("too-big", 500, 500)
+	_, _, schedErr := runner.RunFiltersOnNode(bigPod, "")
+	if assert.Error(t, schedErr) {
+		assert.Contains(t, schedErr.Error(), `debugInfo=nodeName: ""`)
+	}
+
+	// 2. TaintToleration failure must clone taints so later mutations do not alter Error().
+	taintedNode := BuildTestNode("tainted-node", 1000, 1000)
+	taintedNode.Spec.Taints = []apiv1.Taint{{Key: "gpu", Value: "true", Effect: apiv1.TaintEffectNoSchedule}}
+	assert.NoError(t, snap.AddNodeInfo(framework.NewTestNodeInfo(taintedNode)))
+	smallPod := BuildTestPod("small", 100, 100)
+	_, _, taintErr := runner.RunFiltersOnNode(smallPod, "tainted-node")
+	if assert.Error(t, taintErr) {
+		assert.Equal(t, "TaintToleration", taintErr.FailingPredicateName())
+
+		// Mutate the node's taint slice after the error was constructed.
+		taintedNode.Spec.Taints[0].Key = "mutated"
+		errStr := taintErr.Error()
+		assert.Contains(t, errStr, `debugInfo=nodeName: "tainted-node", nodeTaints: `)
+		assert.Contains(t, errStr, `Key:"gpu"`)
+		assert.NotContains(t, errStr, `Key:"mutated"`)
+	}
+}
+
+func TestPrepareFastFilterRejectsInvalidPreferredInterPodAffinity(t *testing.T) {
+	_, snap, err := newTestPluginRunnerAndSnapshot(nil)
+	assert.NoError(t, err)
+	ps := snap.(*PredicateSnapshot)
+
+	var fs framework.FastPodFilterState
+	defer fs.Reset()
+
+	validPrefPod := BuildTestPod("valid-pref", 100, 100)
+	validPrefPod.Spec.Affinity = &apiv1.Affinity{
+		PodAntiAffinity: &apiv1.PodAntiAffinity{
+			PreferredDuringSchedulingIgnoredDuringExecution: []apiv1.WeightedPodAffinityTerm{{
+				Weight: 100,
+				PodAffinityTerm: apiv1.PodAffinityTerm{
+					TopologyKey:   apiv1.LabelHostname,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "ok"}},
+				},
+			}},
+		},
+	}
+	assert.True(t, ps.PrepareFastFilterForPod(validPrefPod, &fs))
+
+	invalidPrefPod := BuildTestPod("invalid-pref", 100, 100)
+	invalidPrefPod.Spec.Affinity = &apiv1.Affinity{
+		PodAffinity: &apiv1.PodAffinity{
+			PreferredDuringSchedulingIgnoredDuringExecution: []apiv1.WeightedPodAffinityTerm{{
+				Weight: 100,
+				PodAffinityTerm: apiv1.PodAffinityTerm{
+					TopologyKey:   apiv1.LabelHostname,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"bad key!!!": "v"}},
+				},
+			}},
+		},
+	}
+	assert.False(t, ps.PrepareFastFilterForPod(invalidPrefPod, &fs))
 }

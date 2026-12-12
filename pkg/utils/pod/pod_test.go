@@ -21,7 +21,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/types"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
@@ -288,5 +292,196 @@ func TestClearPodNodeNames(t *testing.T) {
 				assert.Equal(t, tc.pods[i], cleanedPod)
 			}
 		})
+	}
+}
+
+func TestPodScalarRequestHelpersParity(t *testing.T) {
+	restartAlways := apiv1.ContainerRestartPolicyAlways
+	testCases := []struct {
+		name              string
+		pod               *apiv1.Pod
+		enablePodLevel    bool
+		enableInPlace     bool
+		extraResourceName apiv1.ResourceName
+	}{
+		{
+			name: "single container standard pod",
+			pod:  BuildTestPod("single", 250, 512000),
+		},
+		{
+			name: "missing requests pod",
+			pod:  BuildTestPod("missing", -1, -1),
+		},
+		{
+			name: "multi-container with sidecar and non-restartable init containers",
+			pod: &apiv1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "sidecar-init"},
+				Spec: apiv1.PodSpec{
+					Containers: []apiv1.Container{
+						{
+							Name: "app1",
+							Resources: apiv1.ResourceRequirements{
+								Requests: apiv1.ResourceList{
+									apiv1.ResourceCPU:    resource.MustParse("100m"),
+									apiv1.ResourceMemory: resource.MustParse("128Mi"),
+								},
+							},
+						},
+						{
+							Name: "app2",
+							Resources: apiv1.ResourceRequirements{
+								Requests: apiv1.ResourceList{
+									apiv1.ResourceCPU:    resource.MustParse("200m"),
+									apiv1.ResourceMemory: resource.MustParse("256Mi"),
+									"nvidia.com/gpu":     resource.MustParse("1"),
+								},
+							},
+						},
+					},
+					InitContainers: []apiv1.Container{
+						{
+							Name:          "sidecar1",
+							RestartPolicy: &restartAlways,
+							Resources: apiv1.ResourceRequirements{
+								Requests: apiv1.ResourceList{
+									apiv1.ResourceCPU:    resource.MustParse("150m"),
+									apiv1.ResourceMemory: resource.MustParse("64Mi"),
+								},
+							},
+						},
+						{
+							Name: "init-burst",
+							Resources: apiv1.ResourceRequirements{
+								Requests: apiv1.ResourceList{
+									apiv1.ResourceCPU:    resource.MustParse("500m"),
+									apiv1.ResourceMemory: resource.MustParse("512Mi"),
+									"nvidia.com/gpu":     resource.MustParse("2"),
+								},
+							},
+						},
+					},
+				},
+			},
+			extraResourceName: "nvidia.com/gpu",
+		},
+		{
+			name: "pod with overhead",
+			pod: &apiv1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "overhead"},
+				Spec: apiv1.PodSpec{
+					Overhead: apiv1.ResourceList{
+						apiv1.ResourceCPU:    resource.MustParse("50m"),
+						apiv1.ResourceMemory: resource.MustParse("32Mi"),
+					},
+					Containers: []apiv1.Container{
+						{
+							Name: "app",
+							Resources: apiv1.ResourceRequirements{
+								Requests: apiv1.ResourceList{
+									apiv1.ResourceCPU:    resource.MustParse("100m"),
+									apiv1.ResourceMemory: resource.MustParse("128Mi"),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:           "pod with pod-level resources",
+			enablePodLevel: true,
+			pod: &apiv1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-level"},
+				Spec: apiv1.PodSpec{
+					Resources: &apiv1.ResourceRequirements{
+						Requests: apiv1.ResourceList{
+							apiv1.ResourceCPU:    resource.MustParse("1"),
+							apiv1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+					Containers: []apiv1.Container{
+						{
+							Name: "app",
+							Resources: apiv1.ResourceRequirements{
+								Requests: apiv1.ResourceList{
+									apiv1.ResourceCPU:    resource.MustParse("100m"),
+									apiv1.ResourceMemory: resource.MustParse("128Mi"),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:          "pod with in-place vertical scaling status resources",
+			enableInPlace: true,
+			pod: &apiv1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "inplace-resize"},
+				Spec: apiv1.PodSpec{
+					Containers: []apiv1.Container{
+						{
+							Name: "app",
+							Resources: apiv1.ResourceRequirements{
+								Requests: apiv1.ResourceList{
+									apiv1.ResourceCPU:    resource.MustParse("100m"),
+									apiv1.ResourceMemory: resource.MustParse("128Mi"),
+								},
+							},
+						},
+					},
+				},
+				Status: apiv1.PodStatus{
+					ContainerStatuses: []apiv1.ContainerStatus{
+						{
+							Name: "app",
+							AllocatedResources: apiv1.ResourceList{
+								apiv1.ResourceCPU:    resource.MustParse("400m"),
+								apiv1.ResourceMemory: resource.MustParse("512Mi"),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.enablePodLevel {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+			}
+			if tc.enableInPlace {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, true)
+			}
+
+			want := PodRequests(tc.pod)
+			wantCPU := want[apiv1.ResourceCPU]
+			wantMem := want[apiv1.ResourceMemory]
+			gotCPU, gotMem := PodCPUMemoryRequests(tc.pod)
+			gotSingleCPU := PodResourceRequest(tc.pod, apiv1.ResourceCPU)
+			gotSingleMem := PodResourceRequest(tc.pod, apiv1.ResourceMemory)
+			assert.Equal(t, wantCPU.MilliValue(), gotCPU.MilliValue())
+			assert.Equal(t, wantMem.MilliValue(), gotMem.MilliValue())
+			assert.Equal(t, wantCPU.MilliValue(), gotSingleCPU.MilliValue())
+			assert.Equal(t, wantMem.MilliValue(), gotSingleMem.MilliValue())
+			if tc.extraResourceName != "" {
+				wantExtra := want[tc.extraResourceName]
+				gotExtra := PodResourceRequest(tc.pod, tc.extraResourceName)
+				assert.Equal(t, wantExtra.MilliValue(), gotExtra.MilliValue())
+				assert.True(t, PodHasResourceRequest(tc.pod, func(rn apiv1.ResourceName) bool { return rn == tc.extraResourceName }))
+			}
+		})
+	}
+}
+
+func TestPodScalarRequestHelpersZeroAllocs(t *testing.T) {
+	pod := BuildTestPod("zero-alloc", 250, 512000)
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _ = PodCPUMemoryRequests(pod)
+		_ = PodResourceRequest(pod, apiv1.ResourceCPU)
+		_ = PodHasResourceRequest(pod, func(rn apiv1.ResourceName) bool { return rn == "nvidia.com/gpu" })
+	}); allocs != 0 {
+		t.Errorf("expected 0 allocations for standard pod helpers, got %v", allocs)
 	}
 }
