@@ -112,3 +112,61 @@ func TestClearTPURequests(t *testing.T) {
 	}
 
 }
+
+func TestHasTPURequestDirectKeyFastPath(t *testing.T) {
+	makePod := func(containers ...requests) *apiv1.Pod {
+		pod := &apiv1.Pod{}
+		for _, reqs := range containers {
+			pod.Spec.Containers = append(pod.Spec.Containers, testContainer(reqs))
+		}
+		return pod
+	}
+
+	cases := []struct {
+		name string
+		pod  *apiv1.Pod
+		want bool
+	}{
+		{
+			name: "empty requests",
+			pod:  makePod(requests{}),
+			want: false,
+		},
+		{
+			name: "cpu and memory only",
+			pod:  makePod(requests{apiv1.ResourceCPU: 100, apiv1.ResourceMemory: 256}),
+			want: false,
+		},
+		{
+			name: "cpu memory ephemeral storage only",
+			pod:  makePod(requests{apiv1.ResourceCPU: 100, apiv1.ResourceMemory: 256, apiv1.ResourceEphemeralStorage: 1024}),
+			want: false,
+		},
+		{
+			name: "non-tpu extended resource only",
+			pod:  makePod(requests{apiv1.ResourceCPU: 100, apiv1.ResourceName("nvidia.com/gpu"): 1}),
+			want: false,
+		},
+		{
+			name: "tpu in first container with standard resources",
+			pod:  makePod(requests{apiv1.ResourceCPU: 100, apiv1.ResourceMemory: 256, apiv1.ResourceName(ResourceTPUV2): 1}),
+			want: true,
+		},
+		{
+			name: "tpu in second container after cpu-memory container",
+			pod: makePod(
+				requests{apiv1.ResourceCPU: 100, apiv1.ResourceMemory: 256},
+				requests{apiv1.ResourceName(ResourceTPUPreemptibleV2): 4},
+			),
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasTPURequest(tc.pod); got != tc.want {
+				t.Fatalf("hasTPURequest() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
