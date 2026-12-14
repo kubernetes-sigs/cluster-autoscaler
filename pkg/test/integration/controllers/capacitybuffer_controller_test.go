@@ -262,6 +262,9 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				testutil.WithName("supported"),
 				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
 				testutil.WithActiveProvisioningStrategy(),
+				// Required by CapacityBuffer CRD validation; the referenced PodTemplate does not need to exist for this test.
+				testutil.WithPodTemplateRef("pod-temp"),
+				testutil.WithReplicas(2),
 			)
 			bSupported, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, bSupported, metav1.CreateOptions{})
 			Expect(err).NotTo(HaveOccurred())
@@ -273,6 +276,9 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				func(buffer *v1beta1.CapacityBuffer) {
 					buffer.Spec.ProvisioningStrategy = new("unsupported-strategy")
 				},
+				// Required by CapacityBuffer CRD validation; the referenced PodTemplate does not need to exist for this test.
+				testutil.WithPodTemplateRef("pod-temp"),
+				testutil.WithReplicas(2),
 			)
 			bUnsupported, err = buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, bUnsupported, metav1.CreateOptions{})
 			Expect(err).NotTo(HaveOccurred())
@@ -489,6 +495,9 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				testutil.WithName("b1"),
 				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
 				testutil.WithActiveProvisioningStrategy(),
+				// Required by CapacityBuffer CRD validation; the referenced PodTemplate does not need to exist for this test.
+				testutil.WithPodTemplateRef("pod-temp"),
+				testutil.WithReplicas(2),
 			)
 			buffer, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, buffer, metav1.CreateOptions{})
 			Expect(err).NotTo(HaveOccurred())
