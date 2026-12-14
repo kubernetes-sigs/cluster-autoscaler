@@ -2299,8 +2299,8 @@ func TestGetUpcomingNodesSkipsWithoutScaleUpRequestOrBackoff(t *testing.T) {
 
 // TestGetUpcomingNodesBackedVsUnbacked verifies that upcoming nodes backed by actual nodes/instances (NotStarted nodes
 // and Unregistered instances) are always counted, while the unbacked delta between the target size and the existing
-// nodes is only counted for node groups with an active scale-up request that aren't backed off. Scale-up requests and
-// backoff are kept in memory only, so they're lost on CA restart/failover.
+// nodes is only counted for node groups with an active scale-up request that aren't backed off and have no operation
+// in progress. Scale-up requests and backoff are kept in memory only, so they're lost on CA restart/failover.
 func TestGetUpcomingNodesBackedVsUnbacked(t *testing.T) {
 	const ngId = "ng1"
 	testCases := []struct {
@@ -2312,6 +2312,7 @@ func TestGetUpcomingNodesBackedVsUnbacked(t *testing.T) {
 		// scaleUpRequestDelta is the delta of the active scale-up request, 0 means no request (e.g. after CA restart).
 		scaleUpRequestDelta int
 		backedOff           bool
+		operationInProgress bool
 
 		wantUpcoming   int
 		wantRegistered []string
@@ -2405,6 +2406,24 @@ func TestGetUpcomingNodesBackedVsUnbacked(t *testing.T) {
 			wantRegistered:    []string{"ng1-not-started-0"},
 		},
 		{
+			name:                "node group with an operation in progress: unbacked delta with active scale-up request is skipped",
+			targetSize:          3,
+			readyNodes:          1,
+			scaleUpRequestDelta: 2,
+			operationInProgress: true,
+		},
+		{
+			name:                "node group with an operation in progress: backed nodes are upcoming, unbacked delta is skipped",
+			targetSize:          5,
+			readyNodes:          1,
+			notStartedNodes:     1,
+			unregisteredNodes:   1,
+			scaleUpRequestDelta: 4,
+			operationInProgress: true,
+			wantUpcoming:        2,
+			wantRegistered:      []string{"ng1-not-started-0"},
+		},
+		{
 			name:       "no upcoming nodes",
 			targetSize: 2,
 			readyNodes: 2,
@@ -2449,7 +2468,8 @@ func TestGetUpcomingNodesBackedVsUnbacked(t *testing.T) {
 			})
 			clusterstate := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(),
 				nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute, MaxNodeStartupTime: 15 * time.Minute}),
-				templateNodeInfoRegistry, WithConfig(ClusterStateRegistryConfig{OkTotalUnreadyCount: 100}))
+				templateNodeInfoRegistry, WithConfig(ClusterStateRegistryConfig{OkTotalUnreadyCount: 100}),
+				WithNodeGroupOperationInProgressChecker(func(string) bool { return tc.operationInProgress }))
 
 			nodeGroup := provider.GetNodeGroup(ngId)
 			if tc.scaleUpRequestDelta > 0 {
@@ -2956,4 +2976,70 @@ func TestUpdateNodesContinuesWhenOneNodeGroupTargetSizeFails(t *testing.T) {
 	assert.NoError(t, err)
 	_, targetSize := clusterstate.GetAutoscaledNodesCount()
 	assert.Equal(t, 5, targetSize)
+}
+
+func TestNodeGroupOperationInProgress(t *testing.T) {
+	now := time.Now()
+	ng1_1 := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(ng1_1, true, now.Add(-time.Minute))
+	ng2_1 := BuildTestNode("ng2-1", 1000, 1000)
+	SetNodeReadyState(ng2_1, true, now.Add(-time.Minute))
+
+	var decreasedGroups []string
+	provider := testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(func(nodeGroup string, delta int) error {
+		if delta < 0 {
+			decreasedGroups = append(decreasedGroups, fmt.Sprintf("%s/%d", nodeGroup, delta))
+		}
+		return nil
+	}).Build()
+	provider.AddNodeGroup("ng1", 1, 10, 2)
+	provider.AddNode("ng1", ng1_1)
+	provider.AddNodeGroup("ng2", 1, 10, 1)
+	provider.AddNode("ng2", ng2_1)
+	ng1 := provider.GetNodeGroup("ng1")
+	ng2 := provider.GetNodeGroup("ng2")
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	operationInProgress := map[string]bool{}
+	csr := newTestClusterStateRegistry(provider, fakeLogRecorder, WithConfig(ClusterStateRegistryConfig{MaxTotalUnreadyPercentage: 10, OkTotalUnreadyCount: 1}),
+		WithNodeGroupOperationInProgressChecker(func(nodeGroupId string) bool { return operationInProgress[nodeGroupId] }))
+
+	// Register a scale-up on ng1 that has already exceeded MaxNodeProvisionTime (2m).
+	csr.RegisterScaleUp(context.Background(), ng1, 1, now.Add(-3*time.Minute))
+
+	// While ng1 has an operation in progress, its timed out scale-up is neither reverted by
+	// decreasing the target size nor forgotten.
+	operationInProgress["ng1"] = true
+	assert.NoError(t, csr.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng2_1}, now))
+	assert.Empty(t, decreasedGroups)
+	assert.True(t, csr.HasNodeGroupStartedScaleUp("ng1"))
+	// The node that the scale-up is waiting for isn't counted as upcoming in the meantime: no instance backs it.
+	upcomingNodes, _ := csr.GetUpcomingNodes(context.Background())
+	assert.NotContains(t, upcomingNodes, "ng1")
+	// ng1 is healthy and not backed off, yet not safe to scale up. ng2 is not affected.
+	assert.Equal(t, NodeGroupScalingSafety{SafeToScale: false, Healthy: true}, csr.NodeGroupScaleUpSafety(context.Background(), ng1, now))
+	assert.Equal(t, NodeGroupScalingSafety{SafeToScale: true, Healthy: true}, csr.NodeGroupScaleUpSafety(context.Background(), ng2, now))
+
+	// A node group that is only waiting for an operation is not reported as backed off.
+	operationInProgress["ng2"] = true
+	var ng2Status api.NodeGroupStatus
+	for _, ngStatus := range csr.GetStatus(context.Background(), now).NodeGroups {
+		if ngStatus.Name == "ng2" {
+			ng2Status = ngStatus
+		}
+	}
+	assert.Equal(t, api.ClusterAutoscalerHealthy, ng2Status.Health.Status)
+	assert.Equal(t, api.ClusterAutoscalerNoActivity, ng2Status.ScaleUp.Status)
+
+	// Once ng1 has no operation in progress, it is safe to scale up again, the node that its scale-up
+	// is waiting for is counted as upcoming again, and its timed out scale-up is reverted by the next
+	// update.
+	delete(operationInProgress, "ng1")
+	assert.Equal(t, NodeGroupScalingSafety{SafeToScale: true, Healthy: true}, csr.NodeGroupScaleUpSafety(context.Background(), ng1, now))
+	upcomingNodes, _ = csr.GetUpcomingNodes(context.Background())
+	assert.Equal(t, 1, upcomingNodes["ng1"])
+	assert.NoError(t, csr.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng2_1}, now.Add(time.Second)))
+	assert.Equal(t, []string{"ng1/-1"}, decreasedGroups)
+	assert.False(t, csr.HasNodeGroupStartedScaleUp("ng1"))
 }

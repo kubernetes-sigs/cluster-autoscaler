@@ -589,8 +589,12 @@ func (o *ScaleUpOrchestrator) IsNodeGroupReadyToScaleUp(ctx context.Context, nod
 			logger.Info("Node group is not ready for scaleup - unhealthy", "nodeGroupId", nodeGroup.Id())
 			return NotReadyReason
 		}
-		logger.Info("Node group is not ready for scaleup - backoff with status", "nodeGroupId", nodeGroup.Id(), "backoffStatus", scaleUpSafety.BackoffStatus)
-		return BackoffReason
+		if scaleUpSafety.BackoffStatus.IsBackedOff {
+			logger.Info("Node group is not ready for scaleup - backoff with status", "nodeGroupId", nodeGroup.Id(), "backoffStatus", scaleUpSafety.BackoffStatus)
+			return BackoffReason
+		}
+		logger.Info("Node group is not ready for scaleup - not safe to scale", "nodeGroupId", nodeGroup.Id())
+		return NotReadyReason
 	}
 	return nil
 }
