@@ -64,24 +64,20 @@ func SanitizedTemplateNodeInfoFromNodeInfo(ctx context.Context, example *framewo
 	randSuffix := fmt.Sprintf("%d", rand.Int63())
 	newNodeNameBase := fmt.Sprintf("template-node-for-%s", nodeGroupId)
 
-	// We need to sanitize the example before determining the DS pods, since taints are checked there, and
-	// we might need to filter some out during sanitization.
-	sanitizedExample, err := createSanitizedNodeInfo(ctx, example, newNodeNameBase, randSuffix, &taintConfig)
+	// Filter to pods expected on a fresh node before sanitizing so that non-DS/non-mirror/deleting pods
+	// (which may own non-node-local DRA ResourceClaims, see https://github.com/kubernetes-sigs/cluster-autoscaler/issues/353)
+	// are skipped. Node taints are also sanitized here before determining which missing DaemonSet pods should run on the node.
+	templateNodeInfo, err := createSanitizedNodeInfo(ctx, example, newNodeNameBase, randSuffix, &taintConfig, isPodExpectedOnFreshNode)
 	if err != nil {
 		return nil, errors.ToAutoscalerError(errors.InternalError, err)
 	}
-	expectedPods := podsExpectedOnFreshNode(ctx, sanitizedExample, daemonsets, forceDaemonSets, randSuffix)
-	templateNodeInfo := framework.NewNodeInfo(sanitizedExample.Node(), sanitizedExample.LocalResourceSlices, expectedPods...)
-
-	// Add back sanitized CSINode info which was kinda discarded when we created templateNodeInfo object
-	// TODO: refactor this code to use update `NewNodeInfo` signature, so as this is no longer necessary.
-	templateNodeInfo.CSINode = sanitizedExample.CSINode
+	for _, podInfo := range missingDaemonSetPods(ctx, templateNodeInfo, daemonsets, forceDaemonSets, randSuffix) {
+		templateNodeInfo.AddPod(podInfo)
+	}
 
 	// Allow this node to be recognized as a template node, so scale up issues like https://github.com/kubernetes/autoscaler/issues/9700 can be mitigated.
 	templateNodeInfo.Node().Labels["cluster-autoscaler.kubernetes.io/template-node"] = "true"
 
-	// No need to sanitize the expected pods again - they either come from sanitizedExample and were sanitized above,
-	// or were added by podsExpectedOnFreshNode and sanitized there.
 	return templateNodeInfo, nil
 }
 
@@ -89,10 +85,10 @@ func SanitizedTemplateNodeInfoFromNodeInfo(ctx context.Context, example *framewo
 // The NodeInfo is sanitized (names, UIDs are changed, etc.), so that it can be injected along other copies created from the same template.
 func SanitizedNodeInfo(ctx context.Context, template *framework.NodeInfo, suffix string) (*framework.NodeInfo, error) {
 	// Template node infos should already have taints and pods filtered, so not setting these parameters.
-	return createSanitizedNodeInfo(ctx, template, template.Node().Name, suffix, nil)
+	return createSanitizedNodeInfo(ctx, template, template.Node().Name, suffix, nil, nil)
 }
 
-func createSanitizedNodeInfo(ctx context.Context, nodeInfo *framework.NodeInfo, newNodeNameBase string, namesSuffix string, taintConfig *taints.TaintConfig) (*framework.NodeInfo, error) {
+func createSanitizedNodeInfo(ctx context.Context, nodeInfo *framework.NodeInfo, newNodeNameBase string, namesSuffix string, taintConfig *taints.TaintConfig, shouldKeepPod func(*apiv1.Pod) bool) (*framework.NodeInfo, error) {
 	freshNodeName := fmt.Sprintf("%s-%s", newNodeNameBase, namesSuffix)
 	freshNode := createSanitizedNode(ctx, nodeInfo.Node(), freshNodeName, taintConfig)
 	freshResourceSlices, oldPoolNames, err := drautils.SanitizedNodeResourceSlices(nodeInfo.LocalResourceSlices, freshNode.Name, namesSuffix)
@@ -106,6 +102,9 @@ func createSanitizedNodeInfo(ctx context.Context, nodeInfo *framework.NodeInfo, 
 	}
 
 	for _, podInfo := range nodeInfo.Pods() {
+		if shouldKeepPod != nil && !shouldKeepPod(podInfo.Pod) {
+			continue
+		}
 		freshPod := createSanitizedPod(podInfo.Pod, freshNode.Name, namesSuffix)
 		freshResourceClaims, err := drautils.SanitizedPodResourceClaims(freshPod, podInfo.Pod, podInfo.NeededResourceClaims, namesSuffix, freshNodeName, nodeInfo.Node().Name, oldPoolNames)
 		if err != nil {
@@ -165,24 +164,27 @@ func createSanitizedPod(pod *apiv1.Pod, nodeName, nameSuffix string) *apiv1.Pod 
 	return sanitizedPod
 }
 
-func podsExpectedOnFreshNode(ctx context.Context, sanitizedExampleNodeInfo *framework.NodeInfo, daemonsets []*daemonset.CompiledDaemonSet, forceDaemonSets bool, nameSuffix string) []*framework.PodInfo {
-	var result []*framework.PodInfo
+func isPodExpectedOnFreshNode(pod *apiv1.Pod) bool {
+	return pod.DeletionTimestamp == nil && (podutils.IsMirrorPod(pod) || podutils.IsDaemonSetPod(pod))
+}
+
+// missingDaemonSetPods returns sanitized pods for DaemonSets that should run on the sanitized node
+// but are not already represented by a running (non-deleting) pod in sanitizedNodeInfo.
+func missingDaemonSetPods(ctx context.Context, sanitizedNodeInfo *framework.NodeInfo, daemonsets []*daemonset.CompiledDaemonSet, forceDaemonSets bool, nameSuffix string) []*framework.PodInfo {
 	runningDS := make(map[types.UID]bool)
-	for _, pod := range sanitizedExampleNodeInfo.Pods() {
-		// Ignore scheduled pods in deletion phase
+	for _, pod := range sanitizedNodeInfo.Pods() {
+		// Ignore scheduled pods in deletion phase.
 		if pod.DeletionTimestamp != nil {
 			continue
 		}
-		// Add scheduled mirror and DS pods
-		if podutils.IsMirrorPod(pod.Pod) || podutils.IsDaemonSetPod(pod.Pod) {
-			result = append(result, pod)
-		}
-		// Mark DS pods as running
+		// Mark DS pods as running.
 		controllerRef := metav1.GetControllerOf(pod)
 		if controllerRef != nil && controllerRef.Kind == "DaemonSet" {
 			runningDS[controllerRef.UID] = true
 		}
 	}
+
+	var result []*framework.PodInfo
 	// Add all pending DS pods if force scheduling DS
 	// TODO(DRA): Figure out how to make this work for DS pods using DRA. Currently such pods would get force-added to the
 	// ClusterSnapshot, but the ResourceClaims reflecting their DRA usage on the Node wouldn't. So CA would be overestimating
@@ -195,8 +197,8 @@ func podsExpectedOnFreshNode(ctx context.Context, sanitizedExampleNodeInfo *fram
 			continue
 		}
 		// The provided nodeInfo has to have taints properly sanitized, or this won't work correctly.
-		if ds.ShouldRunOnNode(ctx, sanitizedExampleNodeInfo.Node()) {
-			result = append(result, framework.NewPodInfo(createSanitizedPod(ds.TemplatePod(), sanitizedExampleNodeInfo.Node().Name, nameSuffix), nil))
+		if ds.ShouldRunOnNode(ctx, sanitizedNodeInfo.Node()) {
+			result = append(result, framework.NewPodInfo(createSanitizedPod(ds.TemplatePod(), sanitizedNodeInfo.Node().Name, nameSuffix), nil))
 		}
 	}
 	return result
