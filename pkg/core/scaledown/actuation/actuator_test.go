@@ -2327,17 +2327,97 @@ func TestBuildDrainBatches(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := buildDrainBatches(tc.candidates, tc.pdbs)
-			var gotNames [][]string
-			for _, batch := range got {
-				var names []string
-				for _, c := range batch {
-					names = append(names, c.nodeInfo.Node().Name)
-				}
-				gotNames = append(gotNames, names)
-			}
-			if diff := cmp.Diff(tc.wantBatches, gotNames); diff != "" {
+			if diff := cmp.Diff(tc.wantBatches, drainBatchNodeNames(got)); diff != "" {
 				t.Errorf("buildDrainBatches diff (-want +got):\n%s", diff)
 			}
 		})
 	}
+}
+
+// TestBuildDrainBatchesWithDaemonSetPods verifies that the drain batches are sized by the pods that
+// the evictor has to evict for the drain to succeed. DaemonSet pods count only if the evictor fully
+// evicts them.
+func TestBuildDrainBatchesWithDaemonSetPods(t *testing.T) {
+	testCases := []struct {
+		name               string
+		fullDsEviction     bool
+		dsEvictionDisabled bool
+		disruptionsAllowed int32
+		wantBatches        [][]string
+	}{
+		{
+			name:               "fully evicted DaemonSet pods sharing a PDB that allows 1 disruption drain sequentially",
+			fullDsEviction:     true,
+			disruptionsAllowed: 1,
+			wantBatches:        [][]string{{"n0"}, {"n1"}, {"n2"}},
+		},
+		{
+			name:               "fully evicted DaemonSet pods sharing a PDB that allows 2 disruptions batch 2 then 1",
+			fullDsEviction:     true,
+			disruptionsAllowed: 2,
+			wantBatches:        [][]string{{"n0", "n1"}, {"n2"}},
+		},
+		{
+			name:               "DaemonSet pods evicted best-effort don't split the nodes into batches",
+			fullDsEviction:     false,
+			disruptionsAllowed: 1,
+			wantBatches:        [][]string{{"n0", "n1", "n2"}},
+		},
+		{
+			name:               "DaemonSet pods that are not evicted don't split the nodes into batches",
+			fullDsEviction:     true,
+			dsEvictionDisabled: true,
+			disruptionsAllowed: 1,
+			wantBatches:        [][]string{{"n0", "n1", "n2"}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := config.DefaultAutoscalingOptions()
+			opts.DaemonSetEvictionForOccupiedNodes = !tc.dsEvictionDisabled
+			autoscalingCtx, err := NewScaleTestAutoscalingContext(opts, &fake.Clientset{}, nil, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatalf("NewScaleTestAutoscalingContext() failed: %v", err)
+			}
+			a := &Actuator{
+				autoscalingCtx:        &autoscalingCtx,
+				nodeDeletionScheduler: &GroupDeletionScheduler{evictor: Evictor{fullDsEviction: tc.fullDsEviction}},
+			}
+
+			// Every node has a workload pod that is not covered by any PDB, and a DaemonSet pod.
+			// All DaemonSet pods are covered by the same PDB.
+			var candidates []nodeDrainCandidate
+			for _, nodeName := range []string{"n0", "n1", "n2"} {
+				dsPod := generateDsPod("ds-pod", nodeName)
+				dsPod.Labels = map[string]string{"app": "ds"}
+				nodeInfo := framework.NewTestNodeInfo(generateNode(nodeName), removablePod(nodeName+"-pod", nodeName), dsPod)
+				candidates = append(candidates, a.newNodeDrainCandidate(nodeInfo))
+			}
+			dsPdb := &policyv1.PodDisruptionBudget{
+				ObjectMeta: metav1.ObjectMeta{Name: "ds-pdb", Namespace: "default"},
+				Spec: policyv1.PodDisruptionBudgetSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "ds"}},
+				},
+				Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: tc.disruptionsAllowed},
+			}
+
+			got := buildDrainBatches(candidates, []*policyv1.PodDisruptionBudget{dsPdb})
+			if diff := cmp.Diff(tc.wantBatches, drainBatchNodeNames(got)); diff != "" {
+				t.Errorf("buildDrainBatches diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func drainBatchNodeNames(batches [][]nodeDrainCandidate) [][]string {
+	var result [][]string
+	for _, batch := range batches {
+		var names []string
+		for _, c := range batch {
+			names = append(names, c.nodeInfo.Node().Name)
+		}
+		result = append(result, names)
+	}
+	return result
 }
