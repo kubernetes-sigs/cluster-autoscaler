@@ -47,41 +47,32 @@ func (ct snapshotClaimTracker) Get(namespace, claimName string) (*resourceapi.Re
 func (ct snapshotClaimTracker) ListAllAllocatedDevices() (sets.Set[structured.DeviceID], error) {
 	result := sets.New[structured.DeviceID]()
 	for _, claim := range ct.snapshot.listResourceClaims() {
-		foreachAllocatedDevice(claim,
+		structured.ForEachAllocatedDevice(claim.Status.Allocation,
 			func(deviceID structured.DeviceID) {
 				result.Insert(deviceID)
-			}, false, func(structured.SharedDeviceID) {}, func(capacity structured.DeviceConsumedCapacity) {})
+			}, false, func(structured.SharedDeviceID) {}, func(structured.DeviceConsumedCapacity) {})
 	}
 	return result, nil
 }
 
 func (ct snapshotClaimTracker) GatherAllocatedState() (*structured.AllocatedState, error) {
-	allocatedDevices := sets.New[structured.DeviceID]()
-	allocatedSharedDeviceIDs := sets.New[structured.SharedDeviceID]()
-	aggregatedCapacity := structured.NewConsumedCapacityCollection()
-
-	enabledConsumableCapacity := utilfeature.DefaultFeatureGate.Enabled(features.DRAConsumableCapacity)
-
-	for _, claim := range ct.snapshot.listResourceClaims() {
-		foreachAllocatedDevice(claim,
-			func(deviceID structured.DeviceID) {
-				allocatedDevices.Insert(deviceID)
-			},
-			enabledConsumableCapacity,
-			func(sharedDeviceID structured.SharedDeviceID) {
-				allocatedSharedDeviceIDs.Insert(sharedDeviceID)
-			},
-			func(capacity structured.DeviceConsumedCapacity) {
-				aggregatedCapacity.Insert(capacity)
-			},
-		)
-	}
-
-	return &structured.AllocatedState{
-		AllocatedDevices:         allocatedDevices,
-		AllocatedSharedDeviceIDs: allocatedSharedDeviceIDs,
-		AggregatedCapacity:       aggregatedCapacity,
-	}, nil
+	state := &structured.AllocatedState{}
+	claims := ct.snapshot.listResourceClaims()
+	structured.AddToAllocatedState(
+		state,
+		func(yield func(*resourceapi.AllocationResult) bool) {
+			for _, claim := range claims {
+				if !yield(claim.Status.Allocation) {
+					return
+				}
+			}
+		},
+		structured.Features{
+			ConsumableCapacity:       utilfeature.DefaultFeatureGate.Enabled(features.DRAConsumableCapacity),
+			SharedConsumableCapacity: utilfeature.DefaultFeatureGate.Enabled(features.DRASharedConsumableCapacity),
+		},
+	)
+	return state, nil
 }
 
 func (ct snapshotClaimTracker) SignalClaimPendingAllocation(claimUid types.UID, allocatedClaim *resourceapi.ResourceClaim) error {
@@ -131,40 +122,4 @@ func (ct snapshotClaimTracker) AssumedClaimRestore(namespace, claimName string) 
 	// This method is only called during the Bind phase of scheduler framework, which is never run by CA. We need to implement
 	// it to satisfy the interface, but it should never be called.
 	panic("snapshotClaimTracker.AssumedClaimRestore() was called - this should never happen")
-}
-
-// foreachAllocatedDevice invokes the provided callback for each
-// device in the claim's allocation result which was allocated
-// exclusively for the claim.
-//
-// This method is a fork of a corresponding scheduler logic
-func foreachAllocatedDevice(claim *resourceapi.ResourceClaim,
-	dedicatedDeviceCallback func(deviceID structured.DeviceID),
-	enabledConsumableCapacity bool,
-	sharedDeviceCallback func(structured.SharedDeviceID),
-	consumedCapacityCallback func(structured.DeviceConsumedCapacity)) {
-	if claim.Status.Allocation == nil {
-		return
-	}
-	for _, result := range claim.Status.Allocation.Devices.Results {
-		deviceID := structured.MakeDeviceID(result.Driver, result.Pool, result.Device)
-
-		// Execute sharedDeviceCallback and consumedCapacityCallback correspondingly
-		// if DRAConsumableCapacity feature is enabled
-		if enabledConsumableCapacity {
-			shared := result.ShareID != nil
-			if shared {
-				sharedDeviceID := structured.MakeSharedDeviceID(deviceID, result.ShareID)
-				sharedDeviceCallback(sharedDeviceID)
-				if result.ConsumedCapacity != nil {
-					deviceConsumedCapacity := structured.NewDeviceConsumedCapacity(deviceID, result.ConsumedCapacity)
-					consumedCapacityCallback(deviceConsumedCapacity)
-				}
-				continue
-			}
-		}
-
-		// Otherwise, execute dedicatedDeviceCallback
-		dedicatedDeviceCallback(deviceID)
-	}
 }
