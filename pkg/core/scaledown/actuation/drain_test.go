@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	core "k8s.io/client-go/testing"
 	"k8s.io/kubernetes/pkg/kubelet/types"
@@ -803,6 +804,183 @@ func dsPod(name string, evictable bool) *apiv1.Pod {
 		pod.Annotations = map[string]string{daemonset.EnableDsEvictionKey: "true"}
 	}
 	return pod
+}
+
+func TestEvictPodUIDPrecondition(t *testing.T) {
+	const podUID = "original-uid"
+	conflict := errors.NewConflict(apiv1.Resource("pods"), "p1", fmt.Errorf("the UID in the precondition does not match the UID in record"))
+	podWithUID := func(uid string) *apiv1.Pod {
+		pod := BuildTestPod("p1", 100, 0, WithNodeName("n1"))
+		pod.UID = apitypes.UID(uid)
+		return pod
+	}
+
+	testCases := []struct {
+		name        string
+		evictionErr error
+		// currentPod is the pod found under the name of the evicted pod. If nil, no pod is found.
+		currentPod  *apiv1.Pod
+		getErr      error
+		wantEvicted bool
+	}{
+		{
+			name:        "eviction succeeds",
+			wantEvicted: true,
+		},
+		{
+			name:        "conflict, name is used by a different pod",
+			evictionErr: conflict,
+			currentPod:  podWithUID("replacement-uid"),
+			wantEvicted: true,
+		},
+		{
+			name:        "conflict, pod is not found",
+			evictionErr: conflict,
+			wantEvicted: true,
+		},
+		{
+			name:        "conflict, the same pod still exists",
+			evictionErr: conflict,
+			currentPod:  podWithUID(podUID),
+			wantEvicted: false,
+		},
+		{
+			name:        "conflict, pod lookup fails",
+			evictionErr: conflict,
+			getErr:      fmt.Errorf("lookup failed"),
+			wantEvicted: false,
+		},
+		{
+			name:        "eviction blocked by a PDB",
+			evictionErr: errors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0),
+			currentPod:  podWithUID("replacement-uid"),
+			wantEvicted: false,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := podWithUID(podUID)
+			fakeClient := &fake.Clientset{}
+			var gotPreconditions []*metav1.Preconditions
+			fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+				eviction := action.(core.CreateAction).GetObject().(*policyv1beta1.Eviction)
+				gotPreconditions = append(gotPreconditions, eviction.DeleteOptions.Preconditions)
+				return true, nil, tc.evictionErr
+			})
+			fakeClient.AddReactor("get", "pods", func(core.Action) (bool, runtime.Object, error) {
+				if tc.getErr != nil {
+					return true, nil, tc.getErr
+				}
+				if tc.currentPod == nil {
+					return true, nil, errors.NewNotFound(apiv1.Resource("pods"), pod.Name)
+				}
+				return true, tc.currentPod, nil
+			})
+			autoscalingCtx, err := NewScaleTestAutoscalingContext(config.AutoscalingOptions{}, fakeClient, nil, nil, nil, nil, nil)
+			assert.NoError(t, err)
+			r := evRegister{}
+			evictor := Evictor{evictionRegister: &r}
+
+			// retryUntil is in the past, so the eviction is attempted once.
+			result := evictor.evictPod(context.Background(), &autoscalingCtx, pod, time.Now(), 0, true, false)
+
+			assert.Equal(t, tc.wantEvicted, result.WasEvictionSuccessful())
+			wantPreconditions := []*metav1.Preconditions{{UID: &pod.UID}}
+			if diff := cmp.Diff(wantPreconditions, gotPreconditions); diff != "" {
+				t.Errorf("evictPod() eviction preconditions diff (-want +got):\n%s", diff)
+			}
+			if tc.wantEvicted {
+				assert.Equal(t, []*apiv1.Pod{pod}, r.pods)
+			} else {
+				assert.Empty(t, r.pods)
+			}
+		})
+	}
+}
+
+// TestEvictPodWithoutUID verifies that an eviction of a pod without a UID is sent without
+// a precondition, and that a conflict is not taken as a sign that the pod is gone.
+func TestEvictPodWithoutUID(t *testing.T) {
+	pod := BuildTestPod("p1", 100, 0, WithNodeName("n1"))
+	pod.UID = ""
+	current := pod.DeepCopy()
+	current.UID = "some-uid"
+
+	fakeClient := &fake.Clientset{}
+	var gotPreconditions []*metav1.Preconditions
+	fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+		eviction := action.(core.CreateAction).GetObject().(*policyv1beta1.Eviction)
+		gotPreconditions = append(gotPreconditions, eviction.DeleteOptions.Preconditions)
+		return true, nil, errors.NewConflict(apiv1.Resource("pods"), pod.Name, fmt.Errorf("the object has been modified"))
+	})
+	fakeClient.AddReactor("get", "pods", func(core.Action) (bool, runtime.Object, error) {
+		return true, current, nil
+	})
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(config.AutoscalingOptions{}, fakeClient, nil, nil, nil, nil, nil)
+	assert.NoError(t, err)
+	r := evRegister{}
+	evictor := Evictor{evictionRegister: &r}
+
+	// retryUntil is in the past, so the eviction is attempted once.
+	result := evictor.evictPod(context.Background(), &autoscalingCtx, pod, time.Now(), 0, true, false)
+
+	assert.False(t, result.WasEvictionSuccessful())
+	assert.Equal(t, []*metav1.Preconditions{nil}, gotPreconditions)
+	assert.Empty(t, r.pods)
+}
+
+func TestForceDeletePodUIDPrecondition(t *testing.T) {
+	const podUID = "original-uid"
+	conflict := errors.NewConflict(apiv1.Resource("pods"), "p1", fmt.Errorf("the UID in the precondition does not match the UID in record"))
+
+	testCases := []struct {
+		name       string
+		deleteErr  error
+		currentUID string
+		wantErr    bool
+	}{
+		{
+			name: "deletion succeeds",
+		},
+		{
+			name:       "conflict, name is used by a different pod",
+			deleteErr:  conflict,
+			currentUID: "replacement-uid",
+		},
+		{
+			name:       "conflict, the same pod still exists",
+			deleteErr:  conflict,
+			currentUID: podUID,
+			wantErr:    true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := BuildTestPod("p1", 100, 0, WithNodeName("n1"))
+			pod.UID = podUID
+			fakeClient := &fake.Clientset{}
+			var gotPreconditions []*metav1.Preconditions
+			fakeClient.AddReactor("delete", "pods", func(action core.Action) (bool, runtime.Object, error) {
+				gotPreconditions = append(gotPreconditions, action.(core.DeleteAction).GetDeleteOptions().Preconditions)
+				return true, nil, tc.deleteErr
+			})
+			fakeClient.AddReactor("get", "pods", func(core.Action) (bool, runtime.Object, error) {
+				current := pod.DeepCopy()
+				current.UID = apitypes.UID(tc.currentUID)
+				return true, current, nil
+			})
+			autoscalingCtx, err := NewScaleTestAutoscalingContext(config.AutoscalingOptions{}, fakeClient, nil, nil, nil, nil, nil)
+			assert.NoError(t, err)
+
+			err = forceDeletePod(context.Background(), &autoscalingCtx, pod)
+
+			assert.Equal(t, tc.wantErr, err != nil, "forceDeletePod() error: %v", err)
+			wantPreconditions := []*metav1.Preconditions{{UID: &pod.UID}}
+			if diff := cmp.Diff(wantPreconditions, gotPreconditions); diff != "" {
+				t.Errorf("forceDeletePod() deletion preconditions diff (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 type evRegister struct {

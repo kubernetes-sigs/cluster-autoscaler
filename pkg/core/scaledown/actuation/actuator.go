@@ -468,6 +468,18 @@ func (a *Actuator) deleteNodesAsync(ctx context.Context, bucket *budgets.NodeGro
 
 	batches := buildDrainBatches(candidates, pdbs)
 	for i, batch := range batches {
+		if i > 0 {
+			// The candidates were captured before the first batch, and the earlier batches could
+			// have taken minutes to drain.
+			refreshed, ok := a.refreshDrainCandidates(ctx, batch, nodeGroup.Id(), registry, remainingPdbTracker)
+			if !ok {
+				for _, remainingBatch := range batches[i+1:] {
+					a.abortCandidatesForFailedGroup(ctx, remainingBatch, nodeGroup.Id(), drain)
+				}
+				return
+			}
+			batch = refreshed
+		}
 		errs := make([]error, len(batch))
 		var wg sync.WaitGroup
 		for j, candidate := range batch {
@@ -490,6 +502,50 @@ func (a *Actuator) deleteNodesAsync(ctx context.Context, bucket *budgets.NodeGro
 type nodeDrainCandidate struct {
 	nodeInfo *framework.NodeInfo
 	pods     []*apiv1.Pod
+}
+
+// refreshDrainCandidates reads the pods of the nodes in the batch again and checks again that the
+// nodes can be drained. In the time since the candidates were captured, pods could have been
+// deleted, recreated on a different node under the same name, or bound to the nodes in the batch.
+func (a *Actuator) refreshDrainCandidates(ctx context.Context, batch []nodeDrainCandidate, nodeGroupId string, registry kube_util.ListerRegistry, remainingPdbTracker pdb.RemainingPdbTracker) ([]nodeDrainCandidate, bool) {
+	const drain = true
+	nodes := make([]*apiv1.Node, len(batch))
+	for i, candidate := range batch {
+		nodes[i] = candidate.nodeInfo.Node()
+	}
+	clusterSnapshot, err := a.createSnapshot(ctx, nodes)
+	if err != nil {
+		nodeDeleteResult := status.NodeDeleteResult{ResultType: status.NodeDeleteErrorInternal, Err: errors.NewAutoscalerErrorf(errors.InternalError, "createSnapshot returned error %v", err)}
+		for _, node := range nodes {
+			a.nodeDeletionScheduler.AbortNodeDeletionDueToError(ctx, node, nodeGroupId, drain, "failed to create delete snapshot", nodeDeleteResult)
+		}
+		return nil, false
+	}
+
+	refreshed := make([]nodeDrainCandidate, 0, len(batch))
+	for _, node := range nodes {
+		nodeInfo, err := clusterSnapshot.GetNodeInfo(node.Name)
+		if err != nil {
+			nodeDeleteResult := status.NodeDeleteResult{ResultType: status.NodeDeleteErrorInternal, Err: errors.NewAutoscalerErrorf(errors.InternalError, "nodeInfos.Get for %q returned error: %v", node.Name, err)}
+			a.nodeDeletionScheduler.AbortNodeDeletionDueToError(ctx, node, nodeGroupId, drain, "failed to get node info", nodeDeleteResult)
+			continue
+		}
+		podMoveInfo, err := simulator.GetPodsToMove(ctx, nodeInfo, a.deleteOptions, a.drainabilityRules, registry, remainingPdbTracker, time.Now())
+		if err != nil {
+			nodeDeleteResult := status.NodeDeleteResult{ResultType: status.NodeDeleteErrorInternal, Err: errors.NewAutoscalerErrorf(errors.InternalError, "GetPodsToMove for %q returned error: %v", node.Name, err)}
+			a.nodeDeletionScheduler.AbortNodeDeletion(ctx, node, nodeGroupId, drain, "failed to get pods to move on node", nodeDeleteResult, true)
+			continue
+		}
+		refreshed = append(refreshed, nodeDrainCandidate{
+			nodeInfo: nodeInfo,
+			pods:     podMoveInfo.Pods,
+		})
+	}
+	if len(refreshed) != len(batch) {
+		a.abortCandidatesForFailedGroup(ctx, refreshed, nodeGroupId, drain)
+		return nil, false
+	}
+	return refreshed, true
 }
 
 // scheduleDeletionAsync schedules deletion of a node without waiting for the result. The returned
