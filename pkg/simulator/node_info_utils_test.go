@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/daemonset"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/errors"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/labels"
+	podutils "sigs.k8s.io/cluster-autoscaler/pkg/utils/pod"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/taints"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
@@ -166,7 +167,7 @@ func TestSanitizedTemplateNodeInfoFromNodeGroup(t *testing.T) {
 			// Pass empty string as nameSuffix so that it's auto-determined from the sanitized templateNodeInfo, because
 			// TemplateNodeInfoFromNodeGroupTemplate randomizes the suffix.
 			// Pass non-empty expectedPods to verify that the set of pods is changed as expected (e.g. DS pods added, non-DS/deleted pods removed).
-			if err := verifyNodeInfoSanitization(tc.nodeGroup.templateNodeInfoResult, templateNodeInfo, tc.wantPods, "template-node-for-"+tc.nodeGroup.id, "", true, nil, true, false /*wantsCSINode*/); err != nil {
+			if err := verifyNodeInfoSanitization(tc.nodeGroup.templateNodeInfoResult, templateNodeInfo, toPodInfos(tc.wantPods, nil), "template-node-for-"+tc.nodeGroup.id, "", true, nil, true, false /*wantsCSINode*/); err != nil {
 				t.Fatalf("TemplateNodeInfoFromExampleNodeInfo(): NodeInfo wasn't properly sanitized: %v", err)
 			}
 		})
@@ -185,12 +186,103 @@ func TestSanitizedTemplateNodeInfoFromNodeInfo(t *testing.T) {
 	}
 	exampleNode.Status.DeclaredFeatures = []string{"RestartAllContainersOnContainerExits"}
 
+	nodeName := "n"
+	localResourceSlices := []*resourceapi.ResourceSlice{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "slice1", UID: "slice1Uid"},
+			Spec: resourceapi.ResourceSliceSpec{
+				NodeName: &nodeName,
+				Pool: resourceapi.ResourcePool{
+					Name:               "pool1",
+					ResourceSliceCount: 1,
+				},
+			},
+		},
+	}
+	globalAllocation := &resourceapi.AllocationResult{
+		Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "req1", Driver: "driver.example.com", Pool: "global-pool", Device: "device1"},
+			},
+		},
+	}
+	multiNodeAllocation := &resourceapi.AllocationResult{
+		Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "req1", Driver: "driver.example.com", Pool: "pool1", Device: "device1"},
+			},
+		},
+		NodeSelector: &apiv1.NodeSelector{
+			NodeSelectorTerms: []apiv1.NodeSelectorTerm{{
+				MatchExpressions: []apiv1.NodeSelectorRequirement{
+					{Key: "topology.kubernetes.io/zone", Operator: apiv1.NodeSelectorOpIn, Values: []string{"us-central1-a"}},
+				},
+			}},
+		},
+	}
+	nodeLocalAllocation := &resourceapi.AllocationResult{
+		Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "req1", Driver: "driver.example.com", Pool: "pool1", Device: "device1"},
+			},
+		},
+		NodeSelector: &apiv1.NodeSelector{
+			NodeSelectorTerms: []apiv1.NodeSelectorTerm{{
+				MatchFields: []apiv1.NodeSelectorRequirement{
+					{Key: "metadata.name", Operator: apiv1.NodeSelectorOpIn, Values: []string{nodeName}},
+				},
+			}},
+		},
+	}
+	buildOwnedClaim := func(pod *apiv1.Pod, claimName string, alloc *resourceapi.AllocationResult) *resourceapi.ResourceClaim {
+		claim := &resourceapi.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      claimName,
+				UID:       types.UID(claimName + "-uid"),
+				Namespace: pod.Namespace,
+			},
+		}
+		return drautils.TestClaimWithPodReservations(
+			drautils.TestClaimWithAllocation(
+				drautils.TestClaimWithPodOwnership(pod, claim),
+				alloc,
+			),
+			pod,
+		)
+	}
+
+	globalDRAPod := BuildTestPod("p-global-dra", 100, 1, WithNodeName(nodeName), WithResourceClaim("claim1", "global-claim", "global-template"))
+	multiNodeDRAPod := BuildTestPod("p-multinode-dra", 100, 1, WithNodeName(nodeName), WithResourceClaim("claim1", "multinode-claim", "multinode-template"))
+
+	deletingDSWithGlobalDRA := buildDSPod(ds1, nodeName)
+	deletingDSWithGlobalDRA.UID = "deleting-ds1-uid"
+	WithResourceClaim("claim1", "deleting-ds-global-claim", "global-template")(deletingDSWithGlobalDRA)
+	setDeletionTimestamp(deletingDSWithGlobalDRA)
+
+	deletingMirrorWithGlobalDRA := SetMirrorPodSpec(BuildTestPod("mirror-deleting-dra", 100, 1, WithNodeName(nodeName), WithResourceClaim("claim1", "deleting-mirror-global-claim", "global-template")))
+	setDeletionTimestamp(deletingMirrorWithGlobalDRA)
+
+	activeDSWithLocalDRA := buildDSPod(ds1, nodeName)
+	activeDSWithLocalDRA.UID = "active-ds1-local-dra-uid"
+	WithResourceClaim("claim1", "ds1-local-claim", "local-template")(activeDSWithLocalDRA)
+
+	annotatedDSPod := BuildTestPod("annotated-ds-pod", 100, 1, WithNodeName(nodeName))
+	annotatedDSPod.Annotations = map[string]string{podutils.DaemonSetPodAnnotationKey: "true"}
+
+	activeMirrorPod := SetMirrorPodSpec(BuildTestPod("active-mirror-pod", 100, 1, WithNodeName(nodeName)))
+
+	activeDSWithGlobalDRA := buildDSPod(ds1, nodeName)
+	activeDSWithGlobalDRA.UID = "active-ds1-global-dra-uid"
+	WithResourceClaim("claim1", "ds1-global-claim", "global-template")(activeDSWithGlobalDRA)
+
 	testCases := []struct {
-		name       string
-		pods       []*apiv1.Pod
-		daemonSets []*appsv1.DaemonSet
-		forceDS    bool
-		csiNode    *storagev1.CSINode
+		name           string
+		pods           []*apiv1.Pod
+		podClaims      map[string][]*resourceapi.ResourceClaim
+		resourceSlices []*resourceapi.ResourceSlice
+		daemonSets     []*appsv1.DaemonSet
+		forceDS        bool
+		csiNode        *storagev1.CSINode
 
 		wantPods    []*apiv1.Pod
 		wantCSINode bool
@@ -355,14 +447,94 @@ func TestSanitizedTemplateNodeInfoFromNodeInfo(t *testing.T) {
 			},
 			wantCSINode: true,
 		},
+		{
+			name: "node with a non-DS pod with a global DRA allocation",
+			pods: []*apiv1.Pod{globalDRAPod},
+			podClaims: map[string][]*resourceapi.ResourceClaim{
+				globalDRAPod.Name: {buildOwnedClaim(globalDRAPod, "global-claim", globalAllocation)},
+			},
+			wantPods: []*apiv1.Pod{},
+		},
+		{
+			name:           "node with a non-DS pod with a multi-node DRA allocation",
+			pods:           []*apiv1.Pod{multiNodeDRAPod},
+			resourceSlices: localResourceSlices,
+			podClaims: map[string][]*resourceapi.ResourceClaim{
+				multiNodeDRAPod.Name: {buildOwnedClaim(multiNodeDRAPod, "multinode-claim", multiNodeAllocation)},
+			},
+			wantPods: []*apiv1.Pod{},
+		},
+		{
+			name: "node with deleting DS and mirror pods with global DRA allocations",
+			pods: []*apiv1.Pod{
+				deletingDSWithGlobalDRA,
+				deletingMirrorWithGlobalDRA,
+			},
+			podClaims: map[string][]*resourceapi.ResourceClaim{
+				deletingDSWithGlobalDRA.Name:     {buildOwnedClaim(deletingDSWithGlobalDRA, "deleting-ds-global-claim", globalAllocation)},
+				deletingMirrorWithGlobalDRA.Name: {buildOwnedClaim(deletingMirrorWithGlobalDRA, "deleting-mirror-global-claim", globalAllocation)},
+			},
+			daemonSets: []*appsv1.DaemonSet{ds1},
+			forceDS:    true,
+			wantPods: []*apiv1.Pod{
+				buildDSPod(ds1, nodeName),
+			},
+		},
+		{
+			name: "node with non-DS pod with global DRA allocation and DS pod with node-local DRA allocation",
+			pods: []*apiv1.Pod{
+				globalDRAPod,
+				activeDSWithLocalDRA,
+				annotatedDSPod,
+				activeMirrorPod,
+			},
+			resourceSlices: localResourceSlices,
+			podClaims: map[string][]*resourceapi.ResourceClaim{
+				globalDRAPod.Name:         {buildOwnedClaim(globalDRAPod, "global-claim", globalAllocation)},
+				activeDSWithLocalDRA.Name: {buildOwnedClaim(activeDSWithLocalDRA, "ds1-local-claim", nodeLocalAllocation)},
+			},
+			daemonSets: testDaemonSets,
+			forceDS:    true,
+			csiNode: &storagev1.CSINode{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: nodeName,
+					UID:  types.UID("original-csi-node-uid"),
+				},
+				Spec: storagev1.CSINodeSpec{
+					Drivers: []storagev1.CSINodeDriver{
+						{
+							Name:         "test-driver",
+							NodeID:       "test-node-id",
+							TopologyKeys: []string{"topology-key"},
+						},
+					},
+				},
+			},
+			wantPods: []*apiv1.Pod{
+				activeDSWithLocalDRA,
+				annotatedDSPod,
+				activeMirrorPod,
+				buildDSPod(ds2, nodeName),
+				buildDSPod(ds4, nodeName),
+			},
+			wantCSINode: true,
+		},
+		{
+			name: "node with an active DS pod with a global DRA allocation",
+			pods: []*apiv1.Pod{activeDSWithGlobalDRA},
+			podClaims: map[string][]*resourceapi.ResourceClaim{
+				activeDSWithGlobalDRA.Name: {buildOwnedClaim(activeDSWithGlobalDRA, "ds1-global-claim", globalAllocation)},
+			},
+			wantError: true,
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			nodeGroupId := "nodeGroupId"
-			exampleNodeInfo := framework.NewNodeInfo(exampleNode, nil)
+			exampleNodeInfo := framework.NewNodeInfo(exampleNode, tc.resourceSlices)
 			for _, pod := range tc.pods {
-				exampleNodeInfo.AddPod(framework.NewPodInfo(pod, nil))
+				exampleNodeInfo.AddPod(framework.NewPodInfo(pod, tc.podClaims[pod.Name]))
 			}
 			if tc.csiNode != nil {
 				exampleNodeInfo.SetCSINode(tc.csiNode)
@@ -370,14 +542,13 @@ func TestSanitizedTemplateNodeInfoFromNodeInfo(t *testing.T) {
 
 			templateNodeInfo, err := SanitizedTemplateNodeInfoFromNodeInfo(context.Background(), exampleNodeInfo, nodeGroupId, daemonset.CompileDaemonSets(tc.daemonSets), tc.forceDS, taints.TaintConfig{})
 			if tc.wantError {
-				if err == nil {
-					t.Fatal("TemplateNodeInfoFromExampleNodeInfo(): want error, but got nil")
-				} else {
-					return
+				if err == nil || err.Type() != errors.InternalError {
+					t.Fatalf("SanitizedTemplateNodeInfoFromNodeInfo(): want InternalError, but got: %v (%T)", err, err)
 				}
+				return
 			}
 			if err != nil {
-				t.Fatalf("TemplateNodeInfoFromExampleNodeInfo(): expected no error, but got %v", err)
+				t.Fatalf("SanitizedTemplateNodeInfoFromNodeInfo(): expected no error, but got %v", err)
 			}
 
 			// Verify that the taints are correctly sanitized.
@@ -385,8 +556,8 @@ func TestSanitizedTemplateNodeInfoFromNodeInfo(t *testing.T) {
 			// Pass empty string as nameSuffix so that it's auto-determined from the sanitized templateNodeInfo, because
 			// TemplateNodeInfoFromExampleNodeInfo randomizes the suffix.
 			// Pass non-empty expectedPods to verify that the set of pods is changed as expected (e.g. DS pods added, non-DS/deleted pods removed).
-			if err := verifyNodeInfoSanitization(exampleNodeInfo, templateNodeInfo, tc.wantPods, "template-node-for-"+nodeGroupId, "", false, nil, true, tc.wantCSINode); err != nil {
-				t.Fatalf("TemplateNodeInfoFromExampleNodeInfo(): NodeInfo wasn't properly sanitized: %v", err)
+			if err := verifyNodeInfoSanitization(exampleNodeInfo, templateNodeInfo, toPodInfos(tc.wantPods, tc.podClaims), "template-node-for-"+nodeGroupId, "", false, nil, true, tc.wantCSINode); err != nil {
+				t.Fatalf("SanitizedTemplateNodeInfoFromNodeInfo(): NodeInfo wasn't properly sanitized: %v", err)
 			}
 		})
 	}
@@ -519,13 +690,42 @@ func TestCreateSanitizedNodeInfo(t *testing.T) {
 		drautils.TestClaimWithPodReservations(drautils.TestClaimWithAllocation(sharedClaim2, nil), pod1WithClaims, pod2WithClaims),
 	}
 
+	podWithGlobalClaim := BuildTestPod("pod-global", 80, 0, WithNodeName(oldNodeName),
+		WithResourceClaim("claim1", "globalClaim1", "globalClaimTemplate"),
+	)
+	localDeviceAllocation := &resourceapi.AllocationResult{
+		Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "req1", Driver: "driver.example.com", Pool: "pool1", Device: "device1"},
+			},
+		},
+		NodeSelector: nodeAllocation.NodeSelector,
+	}
+	globalDeviceAllocation := &resourceapi.AllocationResult{
+		Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "req1", Driver: "driver.example.com", Pool: "global-pool", Device: "device1"},
+			},
+		},
+	}
+	pod1LocalClaim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Name: "pod1claim1", UID: "pod1localclaimUid", Namespace: "default"}}
+	pod1LocalResourceClaims := []*resourceapi.ResourceClaim{
+		drautils.TestClaimWithPodReservations(drautils.TestClaimWithAllocation(drautils.TestClaimWithPodOwnership(pod1WithClaims, pod1LocalClaim), localDeviceAllocation), pod1WithClaims),
+	}
+	globalClaim1 := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Name: "globalclaim1", UID: "globalclaim1Uid", Namespace: "default"}}
+	podGlobalResourceClaims := []*resourceapi.ResourceClaim{
+		drautils.TestClaimWithPodReservations(drautils.TestClaimWithAllocation(drautils.TestClaimWithPodOwnership(podWithGlobalClaim, globalClaim1), globalDeviceAllocation), podWithGlobalClaim),
+	}
+
 	tests := []struct {
 		testName string
 
 		nodeInfo                     *framework.NodeInfo
 		taintConfig                  *taints.TaintConfig
+		shouldKeepPod                func(*apiv1.Pod) bool
 		nodeDeclaredFeaturesDisabled bool
 		wantTaints                   []apiv1.Taint
+		wantPods                     []*framework.PodInfo
 	}{
 		{
 			testName: "sanitize node",
@@ -574,6 +774,19 @@ func TestCreateSanitizedNodeInfo(t *testing.T) {
 			nodeInfo:                     framework.NewNodeInfo(nodeWithDeclaredFeatures, resourceSlices, framework.NewPodInfo(pod1WithClaims, pod1ResourceClaims), framework.NewPodInfo(pod2WithClaims, pod2ResourceClaims)),
 			nodeDeclaredFeaturesDisabled: true,
 		},
+		{
+			testName: "sanitize pods with filter skipping pod with global ResourceClaim",
+			nodeInfo: framework.NewNodeInfo(basicNode, resourceSlices,
+				framework.NewPodInfo(pod1WithClaims, pod1LocalResourceClaims),
+				framework.NewPodInfo(podWithGlobalClaim, podGlobalResourceClaims),
+			),
+			shouldKeepPod: func(pod *apiv1.Pod) bool {
+				return pod.Name != podWithGlobalClaim.Name
+			},
+			wantPods: []*framework.PodInfo{
+				framework.NewPodInfo(pod1WithClaims, pod1LocalResourceClaims),
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.testName, func(t *testing.T) {
@@ -585,15 +798,26 @@ func TestCreateSanitizedNodeInfo(t *testing.T) {
 
 			newNameBase := "node"
 			suffix := "abc"
-			nodeInfo, err := createSanitizedNodeInfo(context.Background(), tc.nodeInfo, newNameBase, suffix, tc.taintConfig)
+			nodeInfo, err := createSanitizedNodeInfo(context.Background(), tc.nodeInfo, newNameBase, suffix, tc.taintConfig, tc.shouldKeepPod)
 			if err != nil {
-				t.Fatalf("sanitizeNodeInfo(): want nil error, got %v", err)
+				t.Fatalf("createSanitizedNodeInfo(): want nil error, got %v", err)
 			}
-			if err := verifyNodeInfoSanitization(tc.nodeInfo, nodeInfo, nil, newNameBase, suffix, false, tc.wantTaints, !tc.nodeDeclaredFeaturesDisabled, false /*wantCSINode*/); err != nil {
-				t.Fatalf("sanitizeNodeInfo(): NodeInfo wasn't properly sanitized: %v", err)
+			if err := verifyNodeInfoSanitization(tc.nodeInfo, nodeInfo, tc.wantPods, newNameBase, suffix, false, tc.wantTaints, !tc.nodeDeclaredFeaturesDisabled, false /*wantCSINode*/); err != nil {
+				t.Fatalf("createSanitizedNodeInfo(): NodeInfo wasn't properly sanitized: %v", err)
 			}
 		})
 	}
+}
+
+func toPodInfos(pods []*apiv1.Pod, podClaims map[string][]*resourceapi.ResourceClaim) []*framework.PodInfo {
+	if pods == nil {
+		return nil
+	}
+	result := make([]*framework.PodInfo, 0, len(pods))
+	for _, pod := range pods {
+		result = append(result, framework.NewPodInfo(pod, podClaims[pod.Name]))
+	}
+	return result
 }
 
 // verifyNodeInfoSanitization verifies whether sanitizedNodeInfo was correctly sanitized starting from initialNodeInfo, with the provided
@@ -604,7 +828,7 @@ func TestCreateSanitizedNodeInfo(t *testing.T) {
 //
 // If expectedPods is nil, the set of pods is expected not to change between initialNodeInfo and sanitizedNodeInfo. If the sanitization is
 // expected to change the set of pods, the expected set should be passed to expectedPods.
-func verifyNodeInfoSanitization(initialNodeInfo, sanitizedNodeInfo *framework.NodeInfo, expectedPods []*apiv1.Pod, nameBase, nameSuffix string, wantDeprecatedLabels bool, wantTaints []apiv1.Taint, nodeDeclaredFeaturesEnabled bool, wantsCSINode bool) error {
+func verifyNodeInfoSanitization(initialNodeInfo, sanitizedNodeInfo *framework.NodeInfo, expectedPods []*framework.PodInfo, nameBase, nameSuffix string, wantDeprecatedLabels bool, wantTaints []apiv1.Taint, nodeDeclaredFeaturesEnabled bool, wantsCSINode bool) error {
 	if nameSuffix == "" {
 		// Determine the suffix from the provided sanitized NodeInfo - it should be the last part of a dash-separated name.
 		nameParts := strings.Split(sanitizedNodeInfo.Node().Name, "-")
@@ -620,10 +844,7 @@ func verifyNodeInfoSanitization(initialNodeInfo, sanitizedNodeInfo *framework.No
 	if expectedPods != nil {
 		// If the sanitization is expected to change the set of pods, hack the initial NodeInfo to have the expected pods.
 		// Then we can just compare things pod-by-pod as if the set didn't change.
-		initialNodeInfo = framework.NewNodeInfo(initialNodeInfo.Node(), nil)
-		for _, pod := range expectedPods {
-			initialNodeInfo.AddPod(framework.NewPodInfo(pod, nil))
-		}
+		initialNodeInfo = framework.NewNodeInfo(initialNodeInfo.Node(), initialNodeInfo.LocalResourceSlices, expectedPods...)
 	}
 
 	// Verification below assumes the same set of pods between initialNodeInfo and sanitizedNodeInfo.
@@ -898,19 +1119,19 @@ func (f *fakeNodeGroup) TemplateNodeInfo(ctx context.Context) (*framework.NodeIn
 	return f.templateNodeInfoResult, f.templateNodeInfoErr
 }
 
-func TestPodsExpectedOnFreshNodeReturnsIndependentPods(t *testing.T) {
+func TestMissingDaemonSetPodsReturnsIndependentPods(t *testing.T) {
 	ctx := GetTestContext(t)
 	compiled := daemonset.CompileDaemonSets([]*appsv1.DaemonSet{ds1})
 	nodeA := framework.NewNodeInfo(BuildTestNode("node-a", 1000, 1000), nil)
 	nodeB := framework.NewNodeInfo(BuildTestNode("node-b", 1000, 1000), nil)
 
-	podsA := podsExpectedOnFreshNode(ctx, nodeA, compiled, true, "a")
-	podsB := podsExpectedOnFreshNode(ctx, nodeB, compiled, true, "b")
+	podsA := missingDaemonSetPods(ctx, nodeA, compiled, true, "a")
+	podsB := missingDaemonSetPods(ctx, nodeB, compiled, true, "b")
 	if len(podsA) != 1 {
-		t.Fatalf("podsExpectedOnFreshNode() wrong number of pods for node %s, want 1 got %d", nodeA.GetName(), len(podsA))
+		t.Fatalf("missingDaemonSetPods() wrong number of pods for node %s, want 1 got %d", nodeA.GetName(), len(podsA))
 	}
 	if len(podsB) != 1 {
-		t.Fatalf("podsExpectedOnFreshNode() wrong number of pods for node %s, want 1 got %d", nodeB.GetName(), len(podsB))
+		t.Fatalf("missingDaemonSetPods() wrong number of pods for node %s, want 1 got %d", nodeB.GetName(), len(podsB))
 	}
 
 	assert.Equal(t, "node-a", podsA[0].Spec.NodeName)
@@ -923,4 +1144,12 @@ func TestPodsExpectedOnFreshNodeReturnsIndependentPods(t *testing.T) {
 	podsA[0].Spec.Tolerations[0].Key = "changed"
 	assert.Equal(t, originalTolerationKey, podsB[0].Spec.Tolerations[0].Key)
 	assert.Equal(t, originalTolerationKey, compiled[0].TemplatePod().Spec.Tolerations[0].Key)
+
+	// A node already running ds1 should not have ds1 re-added.
+	nodeWithRunningDS := framework.NewNodeInfo(BuildTestNode("node-c", 1000, 1000), nil, framework.NewPodInfo(buildDSPod(ds1, "node-c"), nil))
+	assert.Empty(t, missingDaemonSetPods(ctx, nodeWithRunningDS, compiled, true, "c"))
+
+	// A deleting ds1 pod should not prevent ds1 from being re-added.
+	nodeWithDeletingDS := framework.NewNodeInfo(BuildTestNode("node-d", 1000, 1000), nil, framework.NewPodInfo(setDeletionTimestamp(buildDSPod(ds1, "node-d")), nil))
+	assert.Len(t, missingDaemonSetPods(ctx, nodeWithDeletingDS, compiled, true, "d"), 1)
 }
