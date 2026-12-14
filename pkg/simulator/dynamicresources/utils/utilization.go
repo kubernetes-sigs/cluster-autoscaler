@@ -162,8 +162,11 @@ func calculateConsumedCounters(devices []resourceapi.Device) map[string]map[stri
 }
 
 // addCounterSetToMapping updates existingMapping with the provided counters under the specified counterSetName.
-func addCounterSetToMapping(counterSetName string, counters map[string]resourceapi.Counter, existingMapping map[string]map[string]resource.Quantity) map[string]map[string]resource.Quantity {
+func addCounterSetToMapping(counterSetName string, counters map[string]resourceapi.CounterRequirement, existingMapping map[string]map[string]resource.Quantity) map[string]map[string]resource.Quantity {
 	for counterName, counter := range counters {
+		if counter.Value == nil {
+			continue
+		}
 		if _, ok := existingMapping[counterSetName]; !ok {
 			existingMapping[counterSetName] = map[string]resource.Quantity{}
 		}
@@ -171,7 +174,7 @@ func addCounterSetToMapping(counterSetName string, counters map[string]resourcea
 			existingMapping[counterSetName][counterName] = resource.Quantity{}
 		}
 		v := existingMapping[counterSetName][counterName]
-		v.Add(counter.Value)
+		v.Add(*counter.Value)
 		existingMapping[counterSetName][counterName] = v
 	}
 	return existingMapping
