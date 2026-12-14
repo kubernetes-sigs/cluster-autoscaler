@@ -18,6 +18,7 @@ package eligibility
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/unremovable"
@@ -95,6 +97,12 @@ type testCase struct {
 	// nodeGroupTargetSize overrides the target size of the custom-options node group.
 	// Defaults to len(nodes) when zero.
 	nodeGroupTargetSize int
+	// nodeGroupTargetSizeErr, if set, is returned when the target size of the custom-options
+	// node group is read.
+	nodeGroupTargetSizeErr error
+	// nodeGroupNodesErr, if set, is returned when the instances of the custom-options node
+	// group are listed.
+	nodeGroupNodesErr error
 }
 
 // suite is a group of testCases that share the same default option patches.
@@ -171,6 +179,10 @@ func getTestCases(now time.Time) []testCase {
 	SetNodeReadyState(atomicNode1, true, time.Time{})
 	atomicNode2 := BuildTestNode("atomic2", 1000, 10)
 	SetNodeReadyState(atomicNode2, true, time.Time{})
+	atomicNode3 := BuildTestNode("atomic3", 1000, 10)
+	SetNodeReadyState(atomicNode3, true, time.Time{})
+	atomicNode4 := BuildTestNode("atomic4", 1000, 10)
+	SetNodeReadyState(atomicNode4, true, time.Time{})
 
 	atomicUtilizedPod := BuildTestPod("atomicUtilizedPod", 600, 0)
 	atomicUtilizedPod.Spec.NodeName = "atomic2"
@@ -298,6 +310,91 @@ func getTestCases(now time.Time) []testCase {
 			},
 		},
 		{
+			desc:         "atomic node group: all underutilized nodes are filtered out when the target size can't be read",
+			nodes:        []*apiv1.Node{atomicNode1, atomicNode2},
+			wantUnneeded: []string{},
+			wantUnremovable: []*simulator.UnremovableNode{
+				{Node: atomicNode1, Reason: simulator.UnexpectedError},
+				{Node: atomicNode2, Reason: simulator.UnexpectedError},
+			},
+			nodeGroupTargetSizeErr: errors.New("target size error"),
+			nodeGroupOpts: &config.NodeGroupAutoscalingOptions{
+				ZeroOrMaxNodeScaling: true,
+			},
+		},
+		{
+			desc:         "atomic node group: underutilized nodes in incomplete atomic group are filtered out when the target size can't be read",
+			nodes:        []*apiv1.Node{atomicNode1, atomicNode2},
+			pods:         []*apiv1.Pod{atomicUtilizedPod},
+			wantUnneeded: []string{},
+			wantUnremovable: []*simulator.UnremovableNode{
+				{Node: atomicNode2, Reason: simulator.NotUnderutilized},
+				{Node: atomicNode1, Reason: simulator.UnexpectedError},
+			},
+			nodeGroupTargetSizeErr: errors.New("target size error"),
+			nodeGroupOpts: &config.NodeGroupAutoscalingOptions{
+				ZeroOrMaxNodeScaling: true,
+			},
+		},
+		{
+			desc:         "atomic node group without AllowNonAtomicScaleUpToMax: more unneeded nodes than target size, not all registered nodes unneeded, nodes are filtered out",
+			nodes:        []*apiv1.Node{atomicNode1, atomicNode2, atomicNode3, atomicNode4},
+			pods:         []*apiv1.Pod{atomicUtilizedPod},
+			wantUnneeded: []string{},
+			wantUnremovable: []*simulator.UnremovableNode{
+				{Node: atomicNode2, Reason: simulator.NotUnderutilized},
+				{Node: atomicNode1, Reason: simulator.AtomicScaleDownFailed},
+				{Node: atomicNode3, Reason: simulator.AtomicScaleDownFailed},
+				{Node: atomicNode4, Reason: simulator.AtomicScaleDownFailed},
+			},
+			nodeGroupTargetSize: 2,
+			nodeGroupOpts: &config.NodeGroupAutoscalingOptions{
+				ZeroOrMaxNodeScaling: true,
+			},
+		},
+		{
+			desc:         "atomic node group with AllowNonAtomicScaleUpToMax: more unneeded nodes than target size, not all registered nodes unneeded, nodes are filtered out",
+			nodes:        []*apiv1.Node{atomicNode1, atomicNode2, atomicNode3, atomicNode4},
+			pods:         []*apiv1.Pod{atomicUtilizedPod},
+			wantUnneeded: []string{},
+			wantUnremovable: []*simulator.UnremovableNode{
+				{Node: atomicNode2, Reason: simulator.NotUnderutilized},
+				{Node: atomicNode1, Reason: simulator.AtomicScaleDownFailed},
+				{Node: atomicNode3, Reason: simulator.AtomicScaleDownFailed},
+				{Node: atomicNode4, Reason: simulator.AtomicScaleDownFailed},
+			},
+			nodeGroupTargetSize: 2,
+			nodeGroupOpts: &config.NodeGroupAutoscalingOptions{
+				ZeroOrMaxNodeScaling:       true,
+				AllowNonAtomicScaleUpToMax: true,
+			},
+		},
+		{
+			desc:                "atomic node group without AllowNonAtomicScaleUpToMax: all registered nodes unneeded, target size lower, nodes stay",
+			nodes:               []*apiv1.Node{atomicNode1, atomicNode2, atomicNode3},
+			wantUnneeded:        []string{"atomic1", "atomic2", "atomic3"},
+			wantUnremovable:     []*simulator.UnremovableNode{},
+			nodeGroupTargetSize: 2,
+			nodeGroupOpts: &config.NodeGroupAutoscalingOptions{
+				ZeroOrMaxNodeScaling: true,
+			},
+		},
+		{
+			desc:         "atomic node group: more unneeded nodes than target size, registered nodes can't be counted, nodes are filtered out",
+			nodes:        []*apiv1.Node{atomicNode1, atomicNode2, atomicNode3},
+			wantUnneeded: []string{},
+			wantUnremovable: []*simulator.UnremovableNode{
+				{Node: atomicNode1, Reason: simulator.AtomicScaleDownFailed},
+				{Node: atomicNode2, Reason: simulator.AtomicScaleDownFailed},
+				{Node: atomicNode3, Reason: simulator.AtomicScaleDownFailed},
+			},
+			nodeGroupTargetSize: 2,
+			nodeGroupNodesErr:   errors.New("nodes error"),
+			nodeGroupOpts: &config.NodeGroupAutoscalingOptions{
+				ZeroOrMaxNodeScaling: true,
+			},
+		},
+		{
 			desc:            "Node is not filtered out because of DRA issues if DRA is disabled",
 			nodes:           []*apiv1.Node{regularNode},
 			pods:            []*apiv1.Pod{smallPod},
@@ -364,6 +461,27 @@ func getTestCases(now time.Time) []testCase {
 	return all
 }
 
+// errorNodeGroup is a node group that fails to return its target size or its instances.
+type errorNodeGroup struct {
+	cloudprovider.NodeGroup
+	targetSizeErr error
+	nodesErr      error
+}
+
+func (ng *errorNodeGroup) TargetSize(ctx context.Context) (int, error) {
+	if ng.targetSizeErr != nil {
+		return 0, ng.targetSizeErr
+	}
+	return ng.NodeGroup.TargetSize(ctx)
+}
+
+func (ng *errorNodeGroup) Nodes(ctx context.Context) ([]cloudprovider.Instance, error) {
+	if ng.nodesErr != nil {
+		return nil, ng.nodesErr
+	}
+	return ng.NodeGroup.Nodes(ctx)
+}
+
 func TestFilterOutUnremovable(t *testing.T) {
 	now := time.Now()
 	for _, tc := range getTestCases(now) {
@@ -382,6 +500,9 @@ func TestFilterOutUnremovable(t *testing.T) {
 					targetSize = len(tc.nodes)
 				}
 				provider.AddNodeGroupWithCustomOptions("ng1", 0, 10, targetSize, tc.nodeGroupOpts)
+				if tc.nodeGroupTargetSizeErr != nil || tc.nodeGroupNodesErr != nil {
+					provider.InsertNodeGroup(&errorNodeGroup{NodeGroup: provider.GetNodeGroup("ng1"), targetSizeErr: tc.nodeGroupTargetSizeErr, nodesErr: tc.nodeGroupNodesErr})
+				}
 			} else {
 				provider.AddNodeGroup("ng1", 1, 10, 2)
 			}
