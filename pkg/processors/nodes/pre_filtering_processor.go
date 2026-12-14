@@ -29,7 +29,7 @@ import (
 
 // PreFilteringScaleDownNodeProcessor filters out scale down candidates from nodegroup with
 // size <= minimum number of nodes for that nodegroup and filters out node from non-autoscaled
-// nodegroups
+// nodegroups and from nodegroups with an operation in progress
 type PreFilteringScaleDownNodeProcessor struct {
 }
 
@@ -56,6 +56,10 @@ func (n *PreFilteringScaleDownNodeProcessor) GetScaleDownCandidates(ctx context.
 		}
 		if nodeGroup == nil {
 			logger.V(5).Info("Node should not be processed by cluster autoscaler (no node group config)", "node", klog.KObj(node))
+			continue
+		}
+		if autoscalingCtx.NodeGroupOperations.InProgress(nodeGroup.Id()) {
+			logger.V(1).Info("Skipping node - node group operation in progress", "node", klog.KObj(node), "nodeGroupId", nodeGroup.Id())
 			continue
 		}
 		size, found := nodeGroupSize[nodeGroup.Id()]

@@ -140,3 +140,11 @@ func WithMaxNodeProvisionTime(d time.Duration) AutoscalingOptionOverride {
 		o.NodeGroupDefaults.MaxNodeProvisionTime = d
 	}
 }
+
+// WithAsyncNodesCleanup sets whether long unregistered nodes and failed nodes are deleted asynchronously, without
+// waiting for the cloud provider in the main loop.
+func WithAsyncNodesCleanup(enabled bool) AutoscalingOptionOverride {
+	return func(o *config.AutoscalingOptions) {
+		o.AsyncNodesCleanupEnabled = enabled
+	}
+}

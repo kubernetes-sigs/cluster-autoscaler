@@ -335,6 +335,10 @@ type AutoscalingOptions struct {
 	ForceDeleteLongUnregisteredNodes bool
 	// ForceDeleteFailedNodes is used to enable/disable ignoring min size constraints during removal of failed nodes
 	ForceDeleteFailedNodes bool
+	// AsyncNodesCleanupEnabled tells if CA deletes long unregistered nodes and failed nodes asynchronously, without
+	// waiting for the cloud provider in the main loop. A node group is not scaled up or down while such a deletion
+	// is in progress.
+	AsyncNodesCleanupEnabled bool
 	// DynamicResourceAllocationEnabled configures whether logic for handling DRA objects is enabled.
 	DynamicResourceAllocationEnabled bool
 	// CSINodeAwareSchedulingEnabled configures whether logic for handling CSINode objects is enabled.

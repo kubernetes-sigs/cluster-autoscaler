@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -51,6 +52,7 @@ import (
 	mockprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/mocks"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/nodegroupoperations"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	clusterstate_utils "sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -428,6 +430,19 @@ func setupAutoscaler(config *autoscalerSetupConfig) (*StaticAutoscaler, error) {
 	}
 
 	return autoscaler, nil
+}
+
+// runAndWaitForAsyncOps runs f in a synctest bubble and returns once the background node group
+// operations started by f have finished, so that their results can be asserted deterministically.
+// It then forgets the finished operations, like the next loop iteration does before refreshing
+// the cloud provider, so that operations can be started on the same node groups again.
+func runAndWaitForAsyncOps(t *testing.T, autoscaler *StaticAutoscaler, f func()) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		f()
+		synctest.Wait()
+	})
+	autoscaler.NodeGroupOperations.ForgetFinished()
 }
 
 func TestStaticAutoscalerRunOnceContinuesScalingAfterError(t *testing.T) {
@@ -1061,6 +1076,14 @@ func TestStaticAutoscalerRunOnceWithAutoprovisionedEnabled(t *testing.T) {
 }
 
 func TestStaticAutoscalerRunOnceWithALongUnregisteredNode(t *testing.T) {
+	for _, asyncDeletion := range []bool{false, true} {
+		t.Run(fmt.Sprintf("asyncDeletion=%t", asyncDeletion), func(t *testing.T) {
+			testStaticAutoscalerRunOnceWithALongUnregisteredNode(t, asyncDeletion)
+		})
+	}
+}
+
+func testStaticAutoscalerRunOnceWithALongUnregisteredNode(t *testing.T, asyncDeletion bool) {
 	for _, forceDeleteLongUnregisteredNodes := range []bool{false, true} {
 		t.Run(fmt.Sprintf("forceDeleteLongUnregisteredNodes=%v", forceDeleteLongUnregisteredNodes), func(t *testing.T) {
 			readyNodeLister := kubernetes.NewTestNodeLister(nil)
@@ -1113,6 +1136,7 @@ func TestStaticAutoscalerRunOnceWithALongUnregisteredNode(t *testing.T) {
 			options.MaxCoresTotal = 10
 			options.MaxMemoryTotal = 100000
 			options.ForceDeleteLongUnregisteredNodes = forceDeleteLongUnregisteredNodes
+			options.AsyncNodesCleanupEnabled = asyncDeletion
 
 			processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
@@ -1908,6 +1932,14 @@ func TestStaticAutoscalerRunOnceWithExistingDeletionCandidateNodes(t *testing.T)
 }
 
 func TestStaticAutoscalerInstanceCreationErrors(t *testing.T) {
+	for _, asyncDeletion := range []bool{false, true} {
+		t.Run(fmt.Sprintf("asyncDeletion=%t", asyncDeletion), func(t *testing.T) {
+			testStaticAutoscalerInstanceCreationErrors(t, asyncDeletion)
+		})
+	}
+}
+
+func testStaticAutoscalerInstanceCreationErrors(t *testing.T, asyncDeletion bool) {
 	testCases := []struct {
 		forceDeleteEnabled     bool
 		forceDeleteImplemented bool
@@ -1941,6 +1973,7 @@ func TestStaticAutoscalerInstanceCreationErrors(t *testing.T) {
 			options.MaxMemoryTotal = 100000
 			options.ExpendablePodsPriorityCutoff = 10
 			options.ForceDeleteFailedNodes = tc.forceDeleteEnabled
+			options.AsyncNodesCleanupEnabled = asyncDeletion
 
 			processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 			var deleteMethod string
@@ -2071,7 +2104,7 @@ func TestStaticAutoscalerInstanceCreationErrors(t *testing.T) {
 			assert.NoError(t, clusterState.UpdateNodes(context.Background(), []*apiv1.Node{}, now))
 
 			// delete nodes with create errors
-			autoscaler.deleteCreatedNodesWithErrors(context.Background())
+			runAndWaitForAsyncOps(t, autoscaler, func() { autoscaler.deleteCreatedNodesWithErrors(context.Background()) })
 
 			// nodes should be deleted
 			expectedDeleteCalls := 1
@@ -2106,7 +2139,7 @@ func TestStaticAutoscalerInstanceCreationErrors(t *testing.T) {
 			assert.NoError(t, clusterState.UpdateNodes(context.Background(), []*apiv1.Node{}, now))
 
 			// delete nodes with create errors
-			autoscaler.deleteCreatedNodesWithErrors(context.Background())
+			runAndWaitForAsyncOps(t, autoscaler, func() { autoscaler.deleteCreatedNodesWithErrors(context.Background()) })
 
 			// nodes should be deleted again
 			expectedDeleteCalls += 1
@@ -2179,7 +2212,7 @@ func TestStaticAutoscalerInstanceCreationErrors(t *testing.T) {
 			assert.NoError(t, clusterState.UpdateNodes(context.Background(), []*apiv1.Node{}, now))
 
 			// delete nodes with create errors
-			autoscaler.deleteCreatedNodesWithErrors(context.Background())
+			runAndWaitForAsyncOps(t, autoscaler, func() { autoscaler.deleteCreatedNodesWithErrors(context.Background()) })
 
 			// we expect no more Delete Nodes, don't increase expectedDeleteCalls
 			if tc.forceDeleteEnabled {
@@ -2227,7 +2260,7 @@ func TestStaticAutoscalerInstanceCreationErrors(t *testing.T) {
 			assert.NoError(t, clusterState.UpdateNodes(context.Background(), []*apiv1.Node{}, time.Now()))
 
 			// No nodes are deleted when failed nodes don't have matching node groups
-			autoscaler.deleteCreatedNodesWithErrors(context.Background())
+			runAndWaitForAsyncOps(t, autoscaler, func() { autoscaler.deleteCreatedNodesWithErrors(context.Background()) })
 			nodeGroupC.AssertNumberOfCalls(t, deleteMethod, 0)
 
 			// Node group with getOptions error gets no deletes.
@@ -2276,11 +2309,100 @@ func TestStaticAutoscalerInstanceCreationErrors(t *testing.T) {
 			assert.NoError(t, clusterState.UpdateNodes(context.Background(), []*apiv1.Node{}, now))
 
 			// delete nodes with create errors
-			autoscaler.deleteCreatedNodesWithErrors(context.Background())
+			runAndWaitForAsyncOps(t, autoscaler, func() { autoscaler.deleteCreatedNodesWithErrors(context.Background()) })
 
 			nodeGroupError.AssertNumberOfCalls(t, deleteMethod, 0)
 		})
 	}
+}
+
+func TestDeleteCreatedNodesWithErrorsAsync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		deleteStarted := make(chan struct{}, 10)
+		unblockDelete := make(chan struct{})
+		deletedNodes := make(chan []*apiv1.Node, 10)
+
+		nodeGroup := &mockprovider.NodeGroup{}
+		nodeGroup.On("Exist").Return(true)
+		nodeGroup.On("Autoprovisioned").Return(false)
+		nodeGroup.On("TargetSize").Return(2, nil)
+		nodeGroup.On("Id").Return("ng1")
+		nodeGroup.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{}, nil)
+		nodeGroup.On("Nodes").Return([]cloudprovider.Instance{
+			{
+				Id:     "ng1-1",
+				Status: &cloudprovider.InstanceStatus{State: cloudprovider.InstanceRunning},
+			},
+			{
+				Id: "ng1-2",
+				Status: &cloudprovider.InstanceStatus{
+					State: cloudprovider.InstanceCreating,
+					ErrorInfo: &cloudprovider.InstanceErrorInfo{
+						ErrorClass: cloudprovider.OutOfResourcesErrorClass,
+						ErrorCode:  "RESOURCE_POOL_EXHAUSTED",
+					},
+				},
+			},
+		}, nil)
+		nodeGroup.On("DeleteNodes", mock.Anything).Return(func(nodes []*apiv1.Node) error {
+			deleteStarted <- struct{}{}
+			<-unblockDelete
+			deletedNodes <- nodes
+			return nil
+		})
+		provider := &mockprovider.CloudProvider{}
+		provider.On("NodeGroups").Return([]cloudprovider.NodeGroup{nodeGroup})
+		provider.On("NodeGroupForNode", mock.Anything).Return(nodeGroup, nil)
+
+		fakeClient := &fake.Clientset{}
+		fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+
+		autoscalingCtx := &ca_context.AutoscalingContext{
+			AutoscalingOptions: config.AutoscalingOptions{
+				NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
+					MaxNodeProvisionTime: 45 * time.Minute,
+				},
+				AsyncNodesCleanupEnabled: true,
+			},
+			CloudProvider:       provider,
+			NodeGroupOperations: nodegroupoperations.NewTracker(),
+		}
+
+		clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
+			MaxTotalUnreadyPercentage: 10,
+			OkTotalUnreadyCount:       1,
+		}))
+		clusterState.RefreshCloudProviderNodeInstancesCache()
+		err := clusterState.UpdateNodes(context.Background(), []*apiv1.Node{}, time.Now())
+		assert.NoError(t, err)
+
+		autoscaler := &StaticAutoscaler{
+			AutoscalingContext:   autoscalingCtx,
+			clusterStateRegistry: clusterState,
+		}
+
+		// The deletion is started in the background, even though the cloud provider call blocks.
+		autoscaler.deleteCreatedNodesWithErrors(context.Background())
+		<-deleteStarted
+
+		// While the deletion is in progress, it isn't started again for the same node group.
+		autoscaler.deleteCreatedNodesWithErrors(context.Background())
+		synctest.Wait()
+		nodeGroup.AssertNumberOfCalls(t, "DeleteNodes", 1)
+
+		close(unblockDelete)
+		synctest.Wait()
+		nodes := <-deletedNodes
+		assert.Len(t, nodes, 1)
+		assert.Equal(t, "ng1-2", nodes[0].Spec.ProviderID)
+
+		// Once the deletion finishes and the cloud provider is refreshed, the next one can be
+		// started for the node group.
+		autoscalingCtx.NodeGroupOperations.ForgetFinished()
+		autoscaler.deleteCreatedNodesWithErrors(context.Background())
+		synctest.Wait()
+		nodeGroup.AssertNumberOfCalls(t, "DeleteNodes", 2)
+	})
 }
 
 func mockDeleteNodes(nodeGroup *mockprovider.NodeGroup, forceDeleteEnabled, forceDeleteImplemented bool) {
@@ -2365,6 +2487,14 @@ func setupTestStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t *testi
 }
 
 func TestStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t *testing.T) {
+	for _, asyncDeletion := range []bool{false, true} {
+		t.Run(fmt.Sprintf("asyncDeletion=%t", asyncDeletion), func(t *testing.T) {
+			testStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t, asyncDeletion)
+		})
+	}
+}
+
+func testStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t *testing.T, asyncDeletion bool) {
 	// Case 1: zero or max scale-up should remove all nodes in case when only some them have creation errors and AllowNonAtomicScaleUpToMax IS NOT set
 	autoscaler, nodeGroupAtomic := setupTestStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t, []cloudprovider.Instance{
 		{
@@ -2390,8 +2520,9 @@ func TestStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t *testing.T)
 			},
 		},
 	}, false)
+	autoscaler.AsyncNodesCleanupEnabled = asyncDeletion
 
-	autoscaler.deleteCreatedNodesWithErrors(context.Background())
+	runAndWaitForAsyncOps(t, autoscaler, func() { autoscaler.deleteCreatedNodesWithErrors(context.Background()) })
 
 	nodeGroupAtomic.AssertCalled(t, "DeleteNodes", mock.MatchedBy(
 		func(nodes []*apiv1.Node) bool {
@@ -2430,8 +2561,9 @@ func TestStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t *testing.T)
 			},
 		},
 	}, true)
+	autoscaler.AsyncNodesCleanupEnabled = asyncDeletion
 
-	autoscaler.deleteCreatedNodesWithErrors(context.Background())
+	runAndWaitForAsyncOps(t, autoscaler, func() { autoscaler.deleteCreatedNodesWithErrors(context.Background()) })
 
 	nodeGroupAtomic.AssertNumberOfCalls(t, "DeleteNodes", 0)
 
@@ -2468,8 +2600,9 @@ func TestStaticAutoscalerInstanceCreationErrorsForZeroOrMaxScaling(t *testing.T)
 			},
 		},
 	}, true)
+	autoscaler.AsyncNodesCleanupEnabled = asyncDeletion
 
-	autoscaler.deleteCreatedNodesWithErrors(context.Background())
+	runAndWaitForAsyncOps(t, autoscaler, func() { autoscaler.deleteCreatedNodesWithErrors(context.Background()) })
 
 	nodeGroupAtomic.AssertCalled(t, "DeleteNodes", mock.MatchedBy(
 		func(nodes []*apiv1.Node) bool {
@@ -2745,6 +2878,62 @@ func TestRemoveFixNodeTargetSize(t *testing.T) {
 	assert.Equal(t, "ng1/-2", change)
 }
 
+func TestFixNodeGroupSizeSkipsNodeGroupWithOperationInProgress(t *testing.T) {
+	sizeChanges := make(chan string, 10)
+	now := time.Now()
+
+	ng1_1 := BuildTestNode("ng1-1", 1000, 1000)
+	ng1_1.Spec.ProviderID = "ng1-1"
+	ng2_1 := BuildTestNode("ng2-1", 1000, 1000)
+	ng2_1.Spec.ProviderID = "ng2-1"
+	provider := testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(func(nodegroup string, delta int) error {
+		sizeChanges <- fmt.Sprintf("%s/%d", nodegroup, delta)
+		return nil
+	}).Build()
+	provider.AddNodeGroup("ng1", 1, 10, 3)
+	provider.AddNode("ng1", ng1_1)
+	provider.AddNodeGroup("ng2", 1, 10, 3)
+	provider.AddNode("ng2", ng2_1)
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+
+	autoscalingCtx := &ca_context.AutoscalingContext{
+		AutoscalingOptions: config.AutoscalingOptions{
+			NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
+				MaxNodeProvisionTime: 45 * time.Minute,
+			},
+		},
+		CloudProvider:       provider,
+		NodeGroupOperations: nodegroupoperations.NewTracker(),
+	}
+
+	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
+		MaxTotalUnreadyPercentage: 10,
+		OkTotalUnreadyCount:       1,
+	}))
+	assert.NoError(t, clusterState.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng2_1}, now.Add(-time.Hour)))
+
+	// ng1 is skipped while it has an operation in progress; ng2 is still fixed.
+	finished, ok := autoscalingCtx.NodeGroupOperations.Register("ng1")
+	assert.True(t, ok)
+	fixed, err := fixNodeGroupSize(context.Background(), autoscalingCtx, clusterState, now)
+	assert.NoError(t, err)
+	assert.True(t, fixed)
+	assert.Equal(t, "ng2/-2", core_utils.GetStringFromChan(sizeChanges))
+	assert.Equal(t, core_utils.NothingReturned, core_utils.GetStringFromChanImmediately(sizeChanges))
+
+	// ng1 is fixed after the first cloud provider refresh since the operation finished.
+	finished()
+	autoscalingCtx.NodeGroupOperations.ForgetFinished()
+	assert.NoError(t, clusterState.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng2_1}, now.Add(-time.Hour)))
+	fixed, err = fixNodeGroupSize(context.Background(), autoscalingCtx, clusterState, now)
+	assert.NoError(t, err)
+	assert.True(t, fixed)
+	assert.Equal(t, "ng1/-2", core_utils.GetStringFromChan(sizeChanges))
+	assert.Equal(t, core_utils.NothingReturned, core_utils.GetStringFromChanImmediately(sizeChanges))
+}
+
 func TestRemoveOldUnregisteredNodes(t *testing.T) {
 	deletedNodes := make(chan string, 10)
 
@@ -2800,10 +2989,200 @@ func TestRemoveOldUnregisteredNodes(t *testing.T) {
 	assert.Equal(t, "ng1/ng1-2", deletedNode)
 }
 
+func TestRemoveOldUnregisteredNodesAsync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		deletedNodes := make(chan string, 10)
+		deleteStarted := make(chan struct{}, 10)
+		unblockDelete := make(chan struct{})
+		deleteErrors := make(chan error, 1)
+
+		now := time.Now()
+
+		ng1_1 := BuildTestNode("ng1-1", 1000, 1000)
+		ng1_1.Spec.ProviderID = "ng1-1"
+		ng1_2 := BuildTestNode("ng1-2", 1000, 1000)
+		ng1_2.Spec.ProviderID = "ng1-2"
+		provider := testprovider.NewTestCloudProviderBuilder().WithOnScaleDown(func(nodegroup string, node string) error {
+			deleteStarted <- struct{}{}
+			<-unblockDelete
+			select {
+			case err := <-deleteErrors:
+				return err
+			default:
+			}
+			deletedNodes <- fmt.Sprintf("%s/%s", nodegroup, node)
+			return nil
+		}).Build()
+		// Min size 0 and a target size of 4, so that the min size constraint doesn't prevent removing the
+		// node repeatedly below.
+		provider.AddNodeGroup("ng1", 0, 10, 4)
+		provider.AddNode("ng1", ng1_1)
+		provider.AddNode("ng1", ng1_2)
+
+		fakeClient := &fake.Clientset{}
+		fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+
+		autoscalingCtx := &ca_context.AutoscalingContext{
+			AutoscalingOptions: config.AutoscalingOptions{
+				NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
+					MaxNodeProvisionTime: 45 * time.Minute,
+				},
+				AsyncNodesCleanupEnabled: true,
+			},
+			CloudProvider:       provider,
+			NodeGroupOperations: nodegroupoperations.NewTracker(),
+		}
+		clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
+			MaxTotalUnreadyPercentage: 10,
+			OkTotalUnreadyCount:       1,
+		}))
+		err := clusterState.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1}, now.Add(-time.Hour))
+		assert.NoError(t, err)
+
+		unregisteredNodes := clusterState.GetUnregisteredNodes()
+		assert.Equal(t, 1, len(unregisteredNodes))
+
+		autoscaler := &StaticAutoscaler{
+			AutoscalingContext:   autoscalingCtx,
+			clusterStateRegistry: clusterState,
+		}
+
+		removeOldUnregisteredNodes := func() {
+			removed, err := autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, clusterState, now, fakeLogRecorder)
+			assert.NoError(t, err)
+			assert.False(t, removed)
+		}
+
+		// The removal is started in the background, even though the cloud provider call blocks.
+		removeOldUnregisteredNodes()
+		<-deleteStarted
+
+		// While the removal is in progress, it isn't started again for the same node group.
+		removeOldUnregisteredNodes()
+		synctest.Wait()
+		assert.Empty(t, deleteStarted)
+
+		close(unblockDelete)
+		synctest.Wait()
+		assert.Equal(t, "ng1/ng1-2", core_utils.GetStringFromChan(deletedNodes))
+		assert.Equal(t, core_utils.NothingReturned, core_utils.GetStringFromChan(deletedNodes))
+
+		// Once the removal has finished and the cloud provider is refreshed, it can be started again.
+		autoscalingCtx.NodeGroupOperations.ForgetFinished()
+		removeOldUnregisteredNodes()
+		synctest.Wait()
+		assert.Equal(t, "ng1/ng1-2", core_utils.GetStringFromChan(deletedNodes))
+
+		// The same goes for a removal that failed.
+		deleteErrors <- fmt.Errorf("the cloud provider failed to delete the node")
+		autoscalingCtx.NodeGroupOperations.ForgetFinished()
+		removeOldUnregisteredNodes()
+		synctest.Wait()
+		assert.Empty(t, deletedNodes)
+		autoscalingCtx.NodeGroupOperations.ForgetFinished()
+		removeOldUnregisteredNodes()
+		synctest.Wait()
+		assert.Equal(t, "ng1/ng1-2", core_utils.GetStringFromChan(deletedNodes))
+	})
+}
+
+// TestRemoveOldUnregisteredNodesReportsOutcome verifies that the outcome of removing a node that failed to register
+// within maxNodeProvisionTime is reported in an event, and that a removal that failed is retried.
+func TestRemoveOldUnregisteredNodesReportsOutcome(t *testing.T) {
+	for _, asyncDeletion := range []bool{false, true} {
+		t.Run(fmt.Sprintf("asyncDeletion=%t", asyncDeletion), func(t *testing.T) {
+			deleteErr := fmt.Errorf("the cloud provider failed to delete the node")
+			deleteErrors := make(chan error, 1)
+
+			now := time.Now()
+
+			ng1_1 := BuildTestNode("ng1-1", 1000, 1000)
+			ng1_1.Spec.ProviderID = "ng1-1"
+			ng1_2 := BuildTestNode("ng1-2", 1000, 1000)
+			ng1_2.Spec.ProviderID = "ng1-2"
+			provider := testprovider.NewTestCloudProviderBuilder().WithOnScaleDown(func(nodegroup string, node string) error {
+				select {
+				case err := <-deleteErrors:
+					return err
+				default:
+					return nil
+				}
+			}).Build()
+			// Min size 0 and a target size of 4, so that the min size constraint doesn't prevent removing the
+			// node repeatedly below.
+			provider.AddNodeGroup("ng1", 0, 10, 4)
+			provider.AddNode("ng1", ng1_1)
+			provider.AddNode("ng1", ng1_2)
+
+			fakeClient := &fake.Clientset{}
+			fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+			// The events of the removal are recorded separately from the ones of the cluster state registry.
+			eventRecorder := kube_record.NewFakeRecorder(5)
+			removalLogRecorder, err := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", eventRecorder, true, "my-cool-configmap")
+			assert.NoError(t, err)
+
+			autoscalingCtx := &ca_context.AutoscalingContext{
+				AutoscalingOptions: config.AutoscalingOptions{
+					NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
+						MaxNodeProvisionTime: 45 * time.Minute,
+					},
+					AsyncNodesCleanupEnabled: asyncDeletion,
+				},
+				CloudProvider:       provider,
+				NodeGroupOperations: nodegroupoperations.NewTracker(),
+			}
+			clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
+				MaxTotalUnreadyPercentage: 10,
+				OkTotalUnreadyCount:       1,
+			}))
+			err = clusterState.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1}, now.Add(-time.Hour))
+			assert.NoError(t, err)
+			unregisteredNodes := clusterState.GetUnregisteredNodes()
+			assert.Equal(t, 1, len(unregisteredNodes))
+
+			autoscaler := &StaticAutoscaler{
+				AutoscalingContext:   autoscalingCtx,
+				clusterStateRegistry: clusterState,
+			}
+
+			// The cloud provider fails to remove the node. Only a synchronous removal returns the error.
+			deleteErrors <- deleteErr
+			var removed bool
+			runAndWaitForAsyncOps(t, autoscaler, func() {
+				removed, err = autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, clusterState, now, removalLogRecorder)
+			})
+			if asyncDeletion {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, deleteErr)
+			}
+			assert.False(t, removed)
+			assert.Equal(t, "Warning DeleteUnregisteredFailed Failed to remove node ng1-2: the cloud provider failed to delete the node", core_utils.GetStringFromChan(eventRecorder.Events))
+
+			// The removal is retried, and succeeds. Only a synchronous removal is over when
+			// removeOldUnregisteredNodes returns.
+			runAndWaitForAsyncOps(t, autoscaler, func() {
+				removed, err = autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, clusterState, now, removalLogRecorder)
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, !asyncDeletion, removed)
+			assert.Equal(t, "Normal DeleteUnregistered Removed unregistered node ng1-2", core_utils.GetStringFromChan(eventRecorder.Events))
+		})
+	}
+}
+
 // TestRemoveOldUnregisteredNodesRegistersFailedScaleUp verifies that removing nodes that failed to register within
 // maxNodeProvisionTime is registered as a failed scale-up, so that the node group gets backed off even if its
 // scale-up request looks fulfilled after the removal.
 func TestRemoveOldUnregisteredNodesRegistersFailedScaleUp(t *testing.T) {
+	for _, asyncDeletion := range []bool{false, true} {
+		t.Run(fmt.Sprintf("asyncDeletion=%t", asyncDeletion), func(t *testing.T) {
+			testRemoveOldUnregisteredNodesRegistersFailedScaleUp(t, asyncDeletion)
+		})
+	}
+}
+
+func testRemoveOldUnregisteredNodesRegistersFailedScaleUp(t *testing.T, asyncDeletion bool) {
 	deletedNodes := make(chan string, 10)
 
 	now := time.Now()
@@ -2826,11 +3205,13 @@ func TestRemoveOldUnregisteredNodesRegistersFailedScaleUp(t *testing.T) {
 
 	opts := config.DefaultAutoscalingOptions()
 	opts.NodeGroupDefaults.MaxNodeProvisionTime = 45 * time.Minute
+	opts.AsyncNodesCleanupEnabled = asyncDeletion
 
 	autoscalingCtx := &ca_context.AutoscalingContext{
 		AutoscalingOptions: opts,
 		CloudProvider:      provider,
 	}
+	autoscalingCtx.NodeGroupOperations = nodegroupoperations.NewTracker()
 	scaleStateNotifier := nodegroupchange.NewNodeGroupChangeObserversList()
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
 	scaleStateNotifier.Register(scaleUpFailuresRegistry)
@@ -2846,9 +3227,13 @@ func TestRemoveOldUnregisteredNodesRegistersFailedScaleUp(t *testing.T) {
 		AutoscalingContext:   autoscalingCtx,
 		clusterStateRegistry: clusterState,
 	}
-	removed, err := autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, clusterState, now, fakeLogRecorder)
+	var removed bool
+	runAndWaitForAsyncOps(t, autoscaler, func() {
+		removed, err = autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, clusterState, now, fakeLogRecorder)
+	})
 	assert.NoError(t, err)
-	assert.True(t, removed)
+	// An asynchronous removal isn't over when removeOldUnregisteredNodes returns.
+	assert.Equal(t, !asyncDeletion, removed)
 	assert.Equal(t, "ng1/ng1-2", core_utils.GetStringFromChan(deletedNodes))
 
 	assert.False(t, clusterState.HasNodeGroupStartedScaleUp("ng1"))
@@ -2904,9 +3289,19 @@ func setupTestRemoveOldUnregisteredNodesAtomic(t *testing.T, now time.Time, allo
 }
 
 func TestRemoveOldUnregisteredNodesAtomic(t *testing.T) {
+	for _, asyncDeletion := range []bool{false, true} {
+		t.Run(fmt.Sprintf("asyncDeletion=%t", asyncDeletion), func(t *testing.T) {
+			testRemoveOldUnregisteredNodesAtomic(t, asyncDeletion)
+		})
+	}
+}
+
+func testRemoveOldUnregisteredNodesAtomic(t *testing.T, asyncDeletion bool) {
 	// Case 1: AllowNonAtomicScaleUpToMax is NOT set
 	now := time.Now()
 	clusterState, autoscalingCtx, fakeLogRecorder, deletedNodes := setupTestRemoveOldUnregisteredNodesAtomic(t, now, false)
+	autoscalingCtx.AsyncNodesCleanupEnabled = asyncDeletion
+	autoscalingCtx.NodeGroupOperations = nodegroupoperations.NewTracker()
 
 	unregisteredNodes := clusterState.GetUnregisteredNodes()
 	assert.Equal(t, 9, len(unregisteredNodes))
@@ -2917,15 +3312,22 @@ func TestRemoveOldUnregisteredNodesAtomic(t *testing.T) {
 	}
 
 	// Nothing should be removed. The unregistered node is not old enough.
-	removed, err := autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, clusterState, now.Add(-50*time.Minute), fakeLogRecorder)
+	var removed bool
+	var err error
+	runAndWaitForAsyncOps(t, autoscaler, func() {
+		removed, err = autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, clusterState, now.Add(-50*time.Minute), fakeLogRecorder)
+	})
 	assert.NoError(t, err)
 	assert.False(t, removed)
 
 	// unregNode is long unregistered, so all of the nodes should be removed due to ZeroOrMaxNodeScaling option
-	removed, err = autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, clusterState, now, fakeLogRecorder)
+	runAndWaitForAsyncOps(t, autoscaler, func() {
+		removed, err = autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, clusterState, now, fakeLogRecorder)
+	})
 
 	assert.NoError(t, err)
-	assert.True(t, removed)
+	// An asynchronous removal isn't over when removeOldUnregisteredNodes returns.
+	assert.Equal(t, !asyncDeletion, removed)
 
 	wantNames, deletedNames := []string{}, []string{}
 	for i := 0; i < 10; i++ {
@@ -2938,6 +3340,8 @@ func TestRemoveOldUnregisteredNodesAtomic(t *testing.T) {
 	// Case 2: AllowNonAtomicScaleUpToMax IS set
 	now = time.Now()
 	clusterState, autoscalingCtx, fakeLogRecorder, deletedNodes = setupTestRemoveOldUnregisteredNodesAtomic(t, now, true)
+	autoscalingCtx.AsyncNodesCleanupEnabled = asyncDeletion
+	autoscalingCtx.NodeGroupOperations = nodegroupoperations.NewTracker()
 
 	unregisteredNodes = clusterState.GetUnregisteredNodes()
 	assert.Equal(t, 9, len(unregisteredNodes))
@@ -2948,7 +3352,9 @@ func TestRemoveOldUnregisteredNodesAtomic(t *testing.T) {
 	}
 
 	// nodes are long unregistered, but not all of them, so all should be kept for ZeroOrMaxNodeScaling
-	removed, err = autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, autoscaler.clusterStateRegistry, now, fakeLogRecorder)
+	runAndWaitForAsyncOps(t, autoscaler, func() {
+		removed, err = autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, autoscaler.clusterStateRegistry, now, fakeLogRecorder)
+	})
 	assert.NoError(t, err)
 	assert.False(t, removed)
 
@@ -2959,9 +3365,11 @@ func TestRemoveOldUnregisteredNodesAtomic(t *testing.T) {
 	assert.Equal(t, 10, len(unregisteredNodes))
 
 	// all nodes are long unregistered, so all should be removed for ZeroOrMaxNodeScaling
-	removed, err = autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, autoscaler.clusterStateRegistry, now, fakeLogRecorder)
+	runAndWaitForAsyncOps(t, autoscaler, func() {
+		removed, err = autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, autoscaler.clusterStateRegistry, now, fakeLogRecorder)
+	})
 	assert.NoError(t, err)
-	assert.True(t, removed)
+	assert.Equal(t, !asyncDeletion, removed)
 
 	wantNames, deletedNames = []string{}, []string{}
 	for i := 0; i < 10; i++ {
