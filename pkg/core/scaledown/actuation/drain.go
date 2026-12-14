@@ -91,11 +91,20 @@ func (e Evictor) drainNodeForce(ctx context.Context, autoscalingCtx *ca_context.
 // determining whether to forcefully delete pods upon eviction failure.
 func (e Evictor) drainNode(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, nodeInfo *framework.NodeInfo, force bool) (map[string]status.PodEvictionResult, error) {
 	node := nodeInfo.Node()
+	fullEvictionPods, bestEffortEvictionPods := e.podsToDrain(autoscalingCtx, nodeInfo)
+	return e.drainNodeWithPodsBasedOnPodPriority(ctx, autoscalingCtx, node, fullEvictionPods, bestEffortEvictionPods, force)
+}
+
+// podsToDrain returns the pods that are evicted when the node is drained. The drain fails if any of
+// fullEvictionPods can't be evicted. Eviction of bestEffortEvictionPods is attempted, but its failure
+// doesn't fail the drain. DaemonSet pods are evicted best-effort, unless the evictor is set up to fully
+// evict them.
+func (e Evictor) podsToDrain(autoscalingCtx *ca_context.AutoscalingContext, nodeInfo *framework.NodeInfo) (fullEvictionPods, bestEffortEvictionPods []*apiv1.Pod) {
 	dsPods, pods := podsToEvict(nodeInfo, autoscalingCtx.DaemonSetEvictionForOccupiedNodes)
 	if e.fullDsEviction {
-		return e.drainNodeWithPodsBasedOnPodPriority(ctx, autoscalingCtx, node, append(pods, dsPods...), nil, force)
+		return append(pods, dsPods...), nil
 	}
-	return e.drainNodeWithPodsBasedOnPodPriority(ctx, autoscalingCtx, node, pods, dsPods, force)
+	return pods, dsPods
 }
 
 // EvictDaemonSetPods creates eviction objects for all DaemonSet pods on the node.

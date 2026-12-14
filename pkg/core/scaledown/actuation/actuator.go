@@ -444,10 +444,7 @@ func (a *Actuator) deleteNodesAsync(ctx context.Context, bucket *budgets.NodeGro
 			continue
 		}
 
-		candidates = append(candidates, nodeDrainCandidate{
-			nodeInfo: nodeInfo,
-			pods:     podMoveInfo.Pods,
-		})
+		candidates = append(candidates, a.newNodeDrainCandidate(nodeInfo))
 	}
 
 	if !isAtomic {
@@ -501,7 +498,15 @@ func (a *Actuator) deleteNodesAsync(ctx context.Context, bucket *budgets.NodeGro
 
 type nodeDrainCandidate struct {
 	nodeInfo *framework.NodeInfo
-	pods     []*apiv1.Pod
+	// pods are the pods that have to be evicted for the drain of the node to succeed.
+	pods []*apiv1.Pod
+}
+
+// newNodeDrainCandidate returns a drain candidate with the pods that the evictor has to evict for
+// the drain of the node to succeed
+func (a *Actuator) newNodeDrainCandidate(nodeInfo *framework.NodeInfo) nodeDrainCandidate {
+	pods, _ := a.nodeDeletionScheduler.evictor.podsToDrain(a.autoscalingCtx, nodeInfo)
+	return nodeDrainCandidate{nodeInfo: nodeInfo, pods: pods}
 }
 
 // refreshDrainCandidates reads the pods of the nodes in the batch again and checks again that the
@@ -530,16 +535,12 @@ func (a *Actuator) refreshDrainCandidates(ctx context.Context, batch []nodeDrain
 			a.nodeDeletionScheduler.AbortNodeDeletionDueToError(ctx, node, nodeGroupId, drain, "failed to get node info", nodeDeleteResult)
 			continue
 		}
-		podMoveInfo, err := simulator.GetPodsToMove(ctx, nodeInfo, a.deleteOptions, a.drainabilityRules, registry, remainingPdbTracker, time.Now())
-		if err != nil {
+		if _, err := simulator.GetPodsToMove(ctx, nodeInfo, a.deleteOptions, a.drainabilityRules, registry, remainingPdbTracker, time.Now()); err != nil {
 			nodeDeleteResult := status.NodeDeleteResult{ResultType: status.NodeDeleteErrorInternal, Err: errors.NewAutoscalerErrorf(errors.InternalError, "GetPodsToMove for %q returned error: %v", node.Name, err)}
 			a.nodeDeletionScheduler.AbortNodeDeletion(ctx, node, nodeGroupId, drain, "failed to get pods to move on node", nodeDeleteResult, true)
 			continue
 		}
-		refreshed = append(refreshed, nodeDrainCandidate{
-			nodeInfo: nodeInfo,
-			pods:     podMoveInfo.Pods,
-		})
+		refreshed = append(refreshed, a.newNodeDrainCandidate(nodeInfo))
 	}
 	if len(refreshed) != len(batch) {
 		a.abortCandidatesForFailedGroup(ctx, refreshed, nodeGroupId, drain)

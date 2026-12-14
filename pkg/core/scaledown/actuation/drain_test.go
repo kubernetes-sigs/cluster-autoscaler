@@ -759,6 +759,53 @@ func TestPodsToEvict(t *testing.T) {
 	}
 }
 
+func TestPodsToDrain(t *testing.T) {
+	workloadPod := regularPod("workload-pod")
+	daemonSetPod := dsPod("ds-pod", false)
+
+	for tn, tc := range map[string]struct {
+		fullDsEviction     bool
+		dsEvictionDisabled bool
+		wantFullEviction   []*apiv1.Pod
+		wantBestEffort     []*apiv1.Pod
+	}{
+		"DaemonSet pods are evicted best-effort by default": {
+			wantFullEviction: []*apiv1.Pod{workloadPod},
+			wantBestEffort:   []*apiv1.Pod{daemonSetPod},
+		},
+		"DaemonSet pods are fully evicted if the evictor is set up for it": {
+			fullDsEviction:   true,
+			wantFullEviction: []*apiv1.Pod{workloadPod, daemonSetPod},
+		},
+		"DaemonSet pods are not returned if their eviction is disabled": {
+			dsEvictionDisabled: true,
+			wantFullEviction:   []*apiv1.Pod{workloadPod},
+		},
+		"DaemonSet pods are not returned if their eviction is disabled, with full DaemonSet eviction": {
+			fullDsEviction:     true,
+			dsEvictionDisabled: true,
+			wantFullEviction:   []*apiv1.Pod{workloadPod},
+		},
+	} {
+		t.Run(tn, func(t *testing.T) {
+			options := config.DefaultAutoscalingOptions()
+			options.DaemonSetEvictionForOccupiedNodes = !tc.dsEvictionDisabled
+			autoscalingCtx := &ca_context.AutoscalingContext{AutoscalingOptions: options}
+			nodeInfo := framework.NewTestNodeInfo(BuildTestNode("test-node", 1000, 1000), workloadPod, daemonSetPod)
+			evictor := Evictor{fullDsEviction: tc.fullDsEviction}
+
+			gotFullEviction, gotBestEffort := evictor.podsToDrain(autoscalingCtx, nodeInfo)
+
+			if diff := cmp.Diff(tc.wantFullEviction, gotFullEviction, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("podsToDrain fullEvictionPods diff (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantBestEffort, gotBestEffort, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("podsToDrain bestEffortEvictionPods diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func regularPod(name string) *apiv1.Pod {
 	return &apiv1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
