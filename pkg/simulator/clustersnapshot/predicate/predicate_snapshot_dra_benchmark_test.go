@@ -26,9 +26,6 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apiserver/pkg/util/feature"
-	featuretesting "k8s.io/component-base/featuregate/testing"
-	"k8s.io/kubernetes/pkg/features"
 	drasnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources/snapshot"
 	drautils "sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
@@ -181,8 +178,6 @@ func selectorForNode(node string) *apiv1.NodeSelector {
 // - Adding nodes with DRA resources to the snapshot.
 // - The overhead of snapshot Fork, Commit, and Revert operations, especially in scenarios involving DRA objects.
 func BenchmarkScheduleRevert(b *testing.B) {
-	featuretesting.SetFeatureGateDuringTest(b, feature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
-
 	const maxNodesCount = 100
 	const devicesPerSlice = 100
 	const maxPodsCount = 100
