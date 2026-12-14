@@ -23,6 +23,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/structured"
 	fwk "k8s.io/kube-scheduler/framework"
 )
@@ -115,7 +116,7 @@ func (ct noOpResourceClaimTracker) AssumedClaimRestore(namespace, claimName stri
 }
 
 // ListWithDeviceTaintRules is a no-op implementation of the ListWithDeviceTaintRules method on fwk.ResourceSliceLister.
-func (sl noOpResourceSliceLister) ListWithDeviceTaintRules() ([]*resourceapi.ResourceSlice, error) {
+func (sl noOpResourceSliceLister) ListWithDeviceTaintRules() ([]*draapi.ResourceSlice, error) {
 	return nil, nil
 }
 
