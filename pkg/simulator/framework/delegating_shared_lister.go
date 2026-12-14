@@ -21,7 +21,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
-	schedulingalpha "k8s.io/api/scheduling/v1alpha3"
 	schedulingbeta "k8s.io/api/scheduling/v1beta1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -226,7 +225,7 @@ func (l *unsetPodGroupLister) Get(namespace, podGroupName string) (*schedulingbe
 	return nil, fmt.Errorf("lister not set in delegate")
 }
 
-func (l *unsetCompositePodGroupLister) Get(namespace, name string) (*schedulingalpha.CompositePodGroup, error) {
+func (l *unsetCompositePodGroupLister) Get(namespace, name string) (*schedulingbeta.CompositePodGroup, error) {
 	return nil, fmt.Errorf("lister not set in delegate")
 }
 
