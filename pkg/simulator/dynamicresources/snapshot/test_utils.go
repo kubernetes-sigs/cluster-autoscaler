@@ -33,12 +33,15 @@ func CloneTestSnapshot(snapshot *Snapshot) *Snapshot {
 	cloneResourceClaimId := func(rc ResourceClaimId) ResourceClaimId { return rc }
 	cloneDeviceClass := func(dc *resourceapi.DeviceClass) *resourceapi.DeviceClass { return dc.DeepCopy() }
 	cloneResourceClaim := func(rc *resourceapi.ResourceClaim) *resourceapi.ResourceClaim { return rc.DeepCopy() }
-	cloneResourceSlices := func(rcs []*resourceapi.ResourceSlice) []*resourceapi.ResourceSlice {
-		clone := make([]*resourceapi.ResourceSlice, len(rcs))
-		for i := range rcs {
-			clone[i] = rcs[i].DeepCopy()
+	cloneResourceSlices := func(entry *resourceSliceEntry) *resourceSliceEntry {
+		if entry == nil {
+			return nil
 		}
-		return clone
+		clone := make([]*resourceapi.ResourceSlice, len(entry.v1Slices))
+		for i := range entry.v1Slices {
+			clone[i] = entry.v1Slices[i].DeepCopy()
+		}
+		return newResourceSliceEntry(clone)
 	}
 
 	deviceClasses := common.ClonePatchSet(snapshot.deviceClasses, cloneString, cloneDeviceClass)
@@ -63,7 +66,12 @@ func SnapshotFlattenedComparer() cmp.Option {
 		}
 
 		devicesEqual := cmp.Equal(a.deviceClasses.AsMap(), b.deviceClasses.AsMap())
-		slicesEqual := cmp.Equal(a.resourceSlices.AsMap(), b.resourceSlices.AsMap())
+		slicesEqual := cmp.Equal(a.resourceSlices.AsMap(), b.resourceSlices.AsMap(), cmp.Comparer(func(x, y *resourceSliceEntry) bool {
+			if x == nil || y == nil {
+				return x == y
+			}
+			return cmp.Equal(x.v1Slices, y.v1Slices)
+		}))
 		claimsEqual := cmp.Equal(a.resourceClaims.AsMap(), b.resourceClaims.AsMap())
 
 		return devicesEqual && slicesEqual && claimsEqual
