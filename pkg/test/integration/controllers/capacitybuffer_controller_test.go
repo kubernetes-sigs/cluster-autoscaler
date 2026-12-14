@@ -261,6 +261,8 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			bSupported := testutil.NewBuffer(
 				testutil.WithName("supported"),
 				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithPodTemplateRef("pod-temp"),
+				testutil.WithReplicas(2),
 				testutil.WithActiveProvisioningStrategy(),
 			)
 			bSupported, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, bSupported, metav1.CreateOptions{})
@@ -270,6 +272,8 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			bUnsupported := testutil.NewBuffer(
 				testutil.WithName("unsupported"),
 				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithPodTemplateRef("pod-temp"),
+				testutil.WithReplicas(2),
 				func(buffer *v1beta1.CapacityBuffer) {
 					buffer.Spec.ProvisioningStrategy = new("unsupported-strategy")
 				},
@@ -488,6 +492,8 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			buffer := testutil.NewBuffer(
 				testutil.WithName("b1"),
 				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithPodTemplateRef("pod-temp"),
+				testutil.WithReplicas(2),
 				testutil.WithActiveProvisioningStrategy(),
 			)
 			buffer, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, buffer, metav1.CreateOptions{})
