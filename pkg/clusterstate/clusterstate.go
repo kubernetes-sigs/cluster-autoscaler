@@ -92,6 +92,10 @@ type ClusterStateRegistryConfig struct {
 	// Minimum number of nodes that must be unready for MaxTotalUnreadyPercentage to apply.
 	// This is to ensure that in very small clusters (e.g. 2 nodes) a single node's failure doesn't disable autoscaling.
 	OkTotalUnreadyCount int
+	// MaxNodeStartupTime is the default maximum time from node registration to readiness
+	// used when a node does not belong to any node group or its node group options cannot be read.
+	// If unset (<= 0), the package MaxNodeStartupTime constant (15m) is used.
+	MaxNodeStartupTime time.Duration
 }
 
 // IncorrectNodeGroupSize contains information about how much the current size of the node group
@@ -763,8 +767,12 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 	logger := klog.FromContext(ctx)
 	perNodeGroup := make(map[string]Readiness)
 	total := Readiness{Time: currentTime}
-	maxNodeStartupTime := MaxNodeStartupTime
+	defaultMaxNodeStartupTime := csr.config.MaxNodeStartupTime
+	if defaultMaxNodeStartupTime <= 0 {
+		defaultMaxNodeStartupTime = MaxNodeStartupTime
+	}
 	update := func(current Readiness, node *apiv1.Node, nr kube_util.NodeReadiness) Readiness {
+		maxNodeStartupTime := defaultMaxNodeStartupTime
 		nodeGroup, errNg := csr.cloudProvider.NodeGroupForNode(ctx, node)
 		if errNg == nil && nodeGroup != nil {
 			if startupTime, err := csr.nodeGroupConfigProcessor.GetMaxNodeStartupTime(ctx, nodeGroup); err == nil {

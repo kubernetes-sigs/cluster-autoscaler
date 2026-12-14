@@ -2957,3 +2957,71 @@ func TestUpdateNodesContinuesWhenOneNodeGroupTargetSizeFails(t *testing.T) {
 	_, targetSize := clusterstate.GetAutoscaledNodesCount()
 	assert.Equal(t, 5, targetSize)
 }
+
+func TestUpdateReadinessStatsMaxNodeStartupTimeUsesFlagDefaultWithoutLeak(t *testing.T) {
+	now := time.Now()
+	// 20m is past both the 5m per-group override and the 15m hardcoded constant,
+	// but still within the 25m configured --max-node-startup-time default.
+	createdAt := now.Add(-20 * time.Minute)
+
+	newUnreadyNode := func(name string) *apiv1.Node {
+		node := BuildTestNode(name, 1000, 1000)
+		node.CreationTimestamp = metav1.NewTime(createdAt)
+		SetNodeReadyState(node, false, createdAt)
+		return node
+	}
+
+	ngShortNode := newUnreadyNode("ng-short-node")
+	unmanagedNode := newUnreadyNode("unmanaged-node")
+	ngErrNode := newUnreadyNode("ng-err-node")
+
+	provider := testprovider.NewTestCloudProviderBuilder().
+		WithHasInstance(func(string) (bool, error) { return true, nil }).
+		Build()
+
+	shortOpts := config.DefaultNodeGroupAutoscalingOptions()
+	shortOpts.MaxNodeStartupTime = 5 * time.Minute
+	provider.AddNodeGroupWithCustomOptions("ng-short", 1, 10, 1, &shortOpts)
+	provider.AddNode("ng-short", ngShortNode)
+
+	ngErr := &mockprovider.NodeGroup{}
+	ngErr.On("Id").Return("ng-err")
+	ngErr.On("TargetSize").Return(1, nil)
+	ngErr.On("Nodes").Return([]cloudprovider.Instance{
+		{Id: ngErrNode.Spec.ProviderID, Status: &cloudprovider.InstanceStatus{State: cloudprovider.InstanceRunning}},
+	}, nil)
+	ngErr.On("Autoprovisioned").Return(false)
+	ngErr.On("GetOptions", mock.Anything).Return(nil, fmt.Errorf("failed to get node group options"))
+	provider.InsertNodeGroup(ngErr)
+	provider.AddNode("ng-err", ngErrNode)
+
+	defaultOpts := config.DefaultNodeGroupAutoscalingOptions()
+	defaultOpts.MaxNodeStartupTime = 25 * time.Minute
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	csr := NewClusterStateRegistry(
+		provider,
+		fakeLogRecorder,
+		newBackoff(),
+		nodegroupconfig.NewDefaultNodeGroupConfigProcessor(defaultOpts),
+		&emptyTemplateNodeInfoRegistry{},
+		WithConfig(ClusterStateRegistryConfig{
+			MaxNodeStartupTime: defaultOpts.MaxNodeStartupTime,
+		}),
+	)
+
+	err := csr.UpdateNodes(context.Background(), []*apiv1.Node{ngShortNode, unmanagedNode, ngErrNode}, now)
+	assert.NoError(t, err)
+
+	perNg := csr.GetPerNodeGroupReadiness()
+	assert.Empty(t, perNg["ng-short"].NotStarted)
+	assert.Equal(t, []string{"ng-short-node"}, perNg["ng-short"].Unready)
+
+	assert.Equal(t, []string{"ng-err-node"}, perNg["ng-err"].NotStarted)
+	assert.Empty(t, perNg["ng-err"].Unready)
+
+	total := csr.GetClusterReadiness()
+	assert.Equal(t, []string{"unmanaged-node", "ng-err-node"}, total.NotStarted)
+	assert.Equal(t, []string{"ng-short-node"}, total.Unready)
+}

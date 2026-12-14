@@ -178,6 +178,7 @@ func NewStaticAutoscaler(
 	clusterStateConfig := clusterstate.ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: opts.MaxTotalUnreadyPercentage,
 		OkTotalUnreadyCount:       opts.OkTotalUnreadyCount,
+		MaxNodeStartupTime:        opts.NodeGroupDefaults.MaxNodeStartupTime,
 	}
 	// Register the scale up failures registry before CSR so that it is updated before the node group is sent to the backoff.
 	processors.ScaleStateNotifier.Register(scaleUpFailuresRegistry)
