@@ -26,6 +26,7 @@ updates:
     - dependency-name: "k8s.io/kubernetes"
     # Maintain k8s.io staging dependencies manually.
     - dependency-name: "k8s.io/api"
+    - dependency-name: "k8s.io/apiextensions-api"
     - dependency-name: "k8s.io/apiextensions-apiserver"
     - dependency-name: "k8s.io/apimachinery"
     - dependency-name: "k8s.io/apiserver"
@@ -39,11 +40,13 @@ updates:
     - dependency-name: "k8s.io/controller-manager"
     - dependency-name: "k8s.io/cri-api"
     - dependency-name: "k8s.io/cri-client"
+    - dependency-name: "k8s.io/cri-streaming"
     - dependency-name: "k8s.io/csi-translation-lib"
     - dependency-name: "k8s.io/dynamic-resource-allocation"
     - dependency-name: "k8s.io/endpointslice"
     - dependency-name: "k8s.io/externaljwt"
     - dependency-name: "k8s.io/kms"
+    - dependency-name: "k8s.io/ktesting"
     - dependency-name: "k8s.io/kube-aggregator"
     - dependency-name: "k8s.io/kube-controller-manager"
     - dependency-name: "k8s.io/kube-proxy"
@@ -56,6 +59,11 @@ updates:
     - dependency-name: "k8s.io/sample-apiserver"
     - dependency-name: "k8s.io/sample-cli-plugin"
     - dependency-name: "k8s.io/sample-controller"
+    - dependency-name: "k8s.io/streaming"
+    # Pinned to a main pseudo-version (v0.25.1-0.20261126201048-1e19b8e06116) for k8s 1.38 compatibility;
+    # ignore 0.25.x releases until v0.26.0 is released so Dependabot does not downgrade off main.
+    - dependency-name: "sigs.k8s.io/controller-runtime"
+      versions: ["0.25.x"]
   labels:
     - "area/cluster-autoscaler"
     - "area/dependency"
