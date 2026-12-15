@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuretesting "k8s.io/component-base/featuregate/testing"
@@ -151,6 +152,44 @@ func assertLayerConsistent(t *testing.T, step string, data *internalDeltaSnapsho
 				assert.Equal(t, i, idx, "%s: wrong index for %s", step, ni.Node().Name)
 			}
 		}
+	}
+	podCaches := []struct {
+		name      string
+		list      []schedulerinterface.NodeInfo
+		positions []int32
+	}{
+		{"havePodsWithAffinity", data.havePodsWithAffinity, data.havePodsWithAffinityPositions},
+		{"havePodsWithRequiredAntiAffinity", data.havePodsWithRequiredAntiAffinity, data.havePodsWithRequiredAntiAffinityPositions},
+		{"havePodsWithRequiredNonHostScopedAntiAffinity", data.havePodsWithRequiredNonHostScopedAntiAffinity, data.havePodsWithRequiredNonHostScopedAntiAffinityPositions},
+	}
+	for _, pc := range podCaches {
+		if pc.list == nil {
+			assert.Nil(t, pc.positions, "%s: %sPositions must only exist alongside a built list", step, pc.name)
+			continue
+		}
+		if !assert.NotNil(t, pc.positions, "%s: %s is built without %sPositions", step, pc.name, pc.name) {
+			continue
+		}
+		for i, ni := range pc.list {
+			// Entries must be the layer's current NodeInfos, not copies replaced by a modification.
+			current, found := data.getNodeInfo(ni.Node().Name)
+			if assert.True(t, found, "%s: %s lists %s, which isn't in the layer", step, pc.name, ni.Node().Name) {
+				assert.Same(t, current, ni, "%s: %s holds a stale NodeInfo for %s", step, pc.name, ni.Node().Name)
+			}
+			idx, found := data.getNodeIndex(ni.Node().Name)
+			if assert.True(t, found, "%s: no node position for %s", step, ni.Node().Name) &&
+				assert.Less(t, idx, len(pc.positions), "%s: %sPositions doesn't cover %s", step, pc.name, ni.Node().Name) {
+				assert.Equal(t, int32(i), pc.positions[idx], "%s: wrong %sPositions entry for %s", step, pc.name, ni.Node().Name)
+			}
+		}
+		// The entries checked above must be the only ones set, so nodes not in the list have -1.
+		set := 0
+		for _, p := range pc.positions {
+			if p >= 0 {
+				set++
+			}
+		}
+		assert.Equal(t, len(pc.list), set, "%s: %sPositions has entries for nodes not in the list", step, pc.name)
 	}
 }
 
@@ -308,10 +347,20 @@ func TestDeltaSnapshotStoreDifferentialMultiDepth(t *testing.T) {
 		steps = append(steps, addNodeStep("depth1-add-"+nodeName, func() *framework.NodeInfo { return buildTestNodeInfo(nodeName) }))
 	}
 	steps = append(steps,
+		// A node added after the pod caches were built joins them. The removal below can move it.
+		addPodStep("depth1-addpod-affinity-added-node-10", test.BuildTestPod("pod-d1-10", 100, 128, test.WithPodAffinity(affinityLabels, hostnameTopologyKey)), "node-10"),
 		// Removes a node added in the same layer.
 		removeNodeStep(t.Context(), "depth1-remove-added-node-11", "node-11"),
 		differentialStep{name: "depth1-removepod-0", op: func(s clustersnapshot.ClusterSnapshotStore) error {
 			return s.RemovePodInfo("default", "pod-d0-0", "node-0")
+		}},
+		// More nodes lose their last affinity pod, so entries moved into freed slots are moved again.
+		differentialStep{name: "depth1-removepod-2", op: func(s clustersnapshot.ClusterSnapshotStore) error {
+			return s.RemovePodInfo("default", "pod-d0-2", "node-2")
+		}},
+		addPodStep("depth1-addpod-affinity-1", test.BuildTestPod("pod-d1-1", 100, 128, test.WithPodAffinity(affinityLabels, hostnameTopologyKey)), "node-1"),
+		differentialStep{name: "depth1-removepod-5", op: func(s clustersnapshot.ClusterSnapshotStore) error {
+			return s.RemovePodInfo("default", "pod-d1-5", "node-5")
 		}},
 	)
 
@@ -320,6 +369,16 @@ func TestDeltaSnapshotStoreDifferentialMultiDepth(t *testing.T) {
 		forkStep("fork-to-depth2"),
 		addPodStep("depth2-addpod-parent-added-node-13",
 			test.BuildTestPod("pod-d2-13", 400, 512, test.WithPodAntiAffinity(antiAffinityLabels, zoneTopologyKey), test.WithPVC("pvc-0")), "node-13"),
+		// The first change to a base node in the pod caches replaces its entries. node-9 is in all three.
+		addPodStep("depth2-addpod-plain-4", test.BuildTestPod("pod-d2-4", 100, 128), "node-4"),
+		addPodStep("depth2-addpod-plain-9", test.BuildTestPod("pod-d2-9", 100, 128), "node-9"),
+		differentialStep{name: "depth2-removepod-4", op: func(s clustersnapshot.ClusterSnapshotStore) error {
+			return s.RemovePodInfo("default", "pod-d0-4", "node-4")
+		}},
+		// Replaces node-1 with a copy without pods, like scale-down's ghost nodes. The re-add shifts
+		// the positions of the nodes after node-1 while the pod caches are built.
+		removeNodeStep(t.Context(), "depth2-remove-node-1", "node-1"),
+		addNodeStep("depth2-readd-node-1-without-pods", func() *framework.NodeInfo { return buildTestNodeInfo("node-1") }),
 		removeNodeStep(t.Context(), "depth2-remove-node-2", "node-2"),
 		// Re-adds a node deleted in the same layer.
 		addNodeStep("depth2-readd-node-2", func() *framework.NodeInfo {
@@ -845,4 +904,259 @@ func TestDeltaSnapshotStoreSpreadsGroupedNodes(t *testing.T) {
 	// About nodesPerGroup expected (half of the 2*nodesPerGroup committed nodes); 0 if appended.
 	assert.Greater(t, committedInFirstHalf, nodesPerGroup/2, "committed nodes should be spread over the root list")
 	assertDeltaInternalsConsistent(t, "after commit", delta)
+}
+
+func buildCaches(t *testing.T, store *DeltaSnapshotStore) {
+	t.Helper()
+	lister := (*deltaSnapshotStoreNodeLister)(store)
+	_, err := lister.HavePodsWithAffinityList()
+	require.NoError(t, err)
+	_, err = lister.HavePodsWithRequiredAntiAffinityList()
+	require.NoError(t, err)
+}
+
+func TestPodCacheSurvivesAddWithoutAffinity(t *testing.T) {
+	nodes := clustersnapshot.CreateTestNodes(2)
+	store := NewDeltaSnapshotStore()
+	for _, node := range nodes {
+		require.NoError(t, store.StoreNodeInfo(framework.NewNodeInfo(node, nil)))
+	}
+
+	buildCaches(t, store)
+	assert.NotNil(t, store.data.havePodsWithAffinity)
+	assert.NotNil(t, store.data.havePodsWithRequiredAntiAffinity)
+
+	pod := test.BuildTestPod("plain-pod", 100, 100)
+	pod.Spec.NodeName = nodes[0].Name
+	require.NoError(t, store.StorePodInfo(framework.NewPodInfo(pod, nil), nodes[0].Name))
+
+	assert.NotNil(t, store.data.havePodsWithAffinity, "cache should not be cleared when adding pod without affinity")
+	assert.NotNil(t, store.data.havePodsWithRequiredAntiAffinity, "cache should not be cleared when adding pod without affinity")
+	assert.Empty(t, store.data.havePodsWithAffinity)
+	assert.Empty(t, store.data.havePodsWithRequiredAntiAffinity)
+}
+
+func TestPodCacheUpdatedOnAffinityPodAdd(t *testing.T) {
+	nodes := clustersnapshot.CreateTestNodes(2)
+	store := NewDeltaSnapshotStore()
+	for _, node := range nodes {
+		require.NoError(t, store.StoreNodeInfo(framework.NewNodeInfo(node, nil)))
+	}
+
+	buildCaches(t, store)
+	assert.Empty(t, store.data.havePodsWithAffinity)
+
+	pod := test.BuildTestPod("affinity-pod", 100, 100)
+	pod.Spec.Affinity = &apiv1.Affinity{
+		PodAffinity: &apiv1.PodAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []apiv1.PodAffinityTerm{
+				{TopologyKey: "kubernetes.io/hostname"},
+			},
+		},
+	}
+	require.NoError(t, store.StorePodInfo(framework.NewPodInfo(pod, nil), nodes[0].Name))
+
+	assert.NotNil(t, store.data.havePodsWithAffinity)
+	assert.Len(t, store.data.havePodsWithAffinity, 1)
+	assert.Equal(t, nodes[0].Name, store.data.havePodsWithAffinity[0].Node().Name)
+}
+
+func TestPodCacheUpdatedOnRequiredAntiAffinityPodAdd(t *testing.T) {
+	nodes := clustersnapshot.CreateTestNodes(2)
+	store := NewDeltaSnapshotStore()
+	for _, node := range nodes {
+		require.NoError(t, store.StoreNodeInfo(framework.NewNodeInfo(node, nil)))
+	}
+
+	buildCaches(t, store)
+	assert.Empty(t, store.data.havePodsWithRequiredAntiAffinity)
+
+	pod := test.BuildTestPod("anti-affinity-pod", 100, 100, test.WithPodHostnameAntiAffinity(map[string]string{"app": "test"}))
+	require.NoError(t, store.StorePodInfo(framework.NewPodInfo(pod, nil), nodes[0].Name))
+
+	assert.NotNil(t, store.data.havePodsWithRequiredAntiAffinity)
+	assert.Len(t, store.data.havePodsWithRequiredAntiAffinity, 1)
+	assert.Equal(t, nodes[0].Name, store.data.havePodsWithRequiredAntiAffinity[0].Node().Name)
+
+	// Should also be in havePodsWithAffinity (PodAntiAffinity counts)
+	assert.Len(t, store.data.havePodsWithAffinity, 1)
+}
+
+func TestPodCacheUpdatedOnPodRemove(t *testing.T) {
+	nodes := clustersnapshot.CreateTestNodes(2)
+	store := NewDeltaSnapshotStore()
+	for _, node := range nodes {
+		require.NoError(t, store.StoreNodeInfo(framework.NewNodeInfo(node, nil)))
+	}
+
+	pod := test.BuildTestPod("anti-affinity-pod", 100, 100, test.WithPodHostnameAntiAffinity(map[string]string{"app": "test"}))
+	require.NoError(t, store.StorePodInfo(framework.NewPodInfo(pod, nil), nodes[0].Name))
+
+	buildCaches(t, store)
+	assert.Len(t, store.data.havePodsWithAffinity, 1)
+	assert.Len(t, store.data.havePodsWithRequiredAntiAffinity, 1)
+
+	require.NoError(t, store.RemovePodInfo(pod.Namespace, pod.Name, nodes[0].Name))
+
+	assert.NotNil(t, store.data.havePodsWithAffinity, "cache should not be nil after remove")
+	assert.NotNil(t, store.data.havePodsWithRequiredAntiAffinity, "cache should not be nil after remove")
+	assert.Empty(t, store.data.havePodsWithAffinity)
+	assert.Empty(t, store.data.havePodsWithRequiredAntiAffinity)
+}
+
+func TestPodCacheNotBuiltPrematurely(t *testing.T) {
+	nodes := clustersnapshot.CreateTestNodes(2)
+	store := NewDeltaSnapshotStore()
+	for _, node := range nodes {
+		require.NoError(t, store.StoreNodeInfo(framework.NewNodeInfo(node, nil)))
+	}
+
+	// Don't build caches - they should be nil
+	assert.Nil(t, store.data.havePodsWithAffinity)
+	assert.Nil(t, store.data.havePodsWithRequiredAntiAffinity)
+
+	pod := test.BuildTestPod("affinity-pod", 100, 100, test.WithPodHostnameAntiAffinity(map[string]string{"app": "test"}))
+	require.NoError(t, store.StorePodInfo(framework.NewPodInfo(pod, nil), nodes[0].Name))
+
+	// Cache should still be nil - not built prematurely
+	assert.Nil(t, store.data.havePodsWithAffinity, "cache should stay nil when not previously built")
+	assert.Nil(t, store.data.havePodsWithRequiredAntiAffinity, "cache should stay nil when not previously built")
+
+	// But when we build it now, it should reflect the added pod
+	buildCaches(t, store)
+	assert.Len(t, store.data.havePodsWithAffinity, 1)
+	assert.Len(t, store.data.havePodsWithRequiredAntiAffinity, 1)
+}
+
+func TestPodCacheCorrectAfterForkAndAddPod(t *testing.T) {
+	nodes := clustersnapshot.CreateTestNodes(3)
+	store := NewDeltaSnapshotStore()
+	for _, node := range nodes {
+		require.NoError(t, store.StoreNodeInfo(framework.NewNodeInfo(node, nil)))
+	}
+
+	// Add a pod with affinity to base
+	pod1 := test.BuildTestPod("base-affinity-pod", 100, 100, test.WithPodHostnameAntiAffinity(map[string]string{"app": "test"}))
+	require.NoError(t, store.StorePodInfo(framework.NewPodInfo(pod1, nil), nodes[0].Name))
+	buildCaches(t, store)
+	assert.Len(t, store.data.havePodsWithAffinity, 1)
+
+	// Fork and add another affinity pod on a different node
+	store.Fork()
+	pod2 := test.BuildTestPod("fork-affinity-pod", 100, 100, test.WithPodHostnameAntiAffinity(map[string]string{"app": "test2"}))
+	require.NoError(t, store.StorePodInfo(framework.NewPodInfo(pod2, nil), nodes[1].Name))
+
+	// The forked layer's cache should reflect both nodes
+	lister := (*deltaSnapshotStoreNodeLister)(store)
+	affinityList, err := lister.HavePodsWithAffinityList()
+	require.NoError(t, err)
+	assert.Len(t, affinityList, 2)
+
+	// Revert and check base is unchanged
+	store.Revert()
+	assert.Len(t, store.data.havePodsWithAffinity, 1)
+	assert.Equal(t, nodes[0].Name, store.data.havePodsWithAffinity[0].Node().Name)
+}
+
+func TestPodCacheNodeNotDuplicatedOnMultipleAdds(t *testing.T) {
+	nodes := clustersnapshot.CreateTestNodes(1)
+	store := NewDeltaSnapshotStore()
+	require.NoError(t, store.StoreNodeInfo(framework.NewNodeInfo(nodes[0], nil)))
+
+	buildCaches(t, store)
+
+	// Add two affinity pods to the same node
+	pod1 := test.BuildTestPod("affinity-pod-1", 100, 100, test.WithPodHostnameAntiAffinity(map[string]string{"app": "a"}))
+	require.NoError(t, store.StorePodInfo(framework.NewPodInfo(pod1, nil), nodes[0].Name))
+	pod2 := test.BuildTestPod("affinity-pod-2", 100, 100, test.WithPodHostnameAntiAffinity(map[string]string{"app": "b"}))
+	require.NoError(t, store.StorePodInfo(framework.NewPodInfo(pod2, nil), nodes[0].Name))
+
+	assert.Len(t, store.data.havePodsWithAffinity, 1, "node should appear only once even with multiple affinity pods")
+	assert.Len(t, store.data.havePodsWithRequiredAntiAffinity, 1)
+}
+
+func TestPodCacheRemoveMovesLastEntry(t *testing.T) {
+	nodes := clustersnapshot.CreateTestNodes(3)
+	store := NewDeltaSnapshotStore()
+	podOnNode := map[string]*apiv1.Pod{}
+	for i, node := range nodes {
+		pod := test.BuildTestPod(fmt.Sprintf("affinity-pod-%d", i), 100, 100, test.WithNodeName(node.Name),
+			test.WithPodHostnameAntiAffinity(map[string]string{"app": "test"}))
+		podOnNode[node.Name] = pod
+		require.NoError(t, store.StoreNodeInfo(framework.NewNodeInfo(node, nil, framework.NewPodInfo(pod, nil))))
+	}
+
+	buildCaches(t, store)
+	require.Len(t, store.data.havePodsWithAffinity, 3)
+	first := store.data.havePodsWithAffinity[0].Node().Name
+	middle := store.data.havePodsWithAffinity[1].Node().Name
+	last := store.data.havePodsWithAffinity[2].Node().Name
+
+	pod := podOnNode[first]
+	require.NoError(t, store.RemovePodInfo(pod.Namespace, pod.Name, first))
+	assert.Equal(t, []string{last, middle}, nodeNamesInOrder(store.data.havePodsWithAffinity), "the last entry should move into the freed slot")
+	assertLayerConsistent(t, "remove first", store.data)
+
+	// Removing the moved node must use its new position.
+	pod = podOnNode[last]
+	require.NoError(t, store.RemovePodInfo(pod.Namespace, pod.Name, last))
+	assert.Equal(t, []string{middle}, nodeNamesInOrder(store.data.havePodsWithAffinity))
+	assert.Equal(t, []string{middle}, nodeNamesInOrder(store.data.havePodsWithRequiredAntiAffinity))
+	assertLayerConsistent(t, "remove moved", store.data)
+}
+
+// TestPodCachePositionsFollowAddedNodeMoves checks that the pod cache positions follow nodes in the
+// caches when inserting or removing other added nodes moves them, in the root and in a fork with
+// deletions, and that nodes added after the caches were built can join them.
+func TestPodCachePositionsFollowAddedNodeMoves(t *testing.T) {
+	r := &scriptedRand{t: t}
+	delta := newDeltaSnapshotStore(r.intN)
+	pods := map[string]*apiv1.Pod{}
+	add := func(name string) func() error {
+		return func() error { return delta.StoreNodeInfo(buildTestNodeInfo(name)) }
+	}
+	addPod := func(nodeName string) func() error {
+		return func() error {
+			pods[nodeName] = test.BuildTestPod("affinity-pod-"+nodeName, 100, 100, test.WithPodHostnameAntiAffinity(map[string]string{"app": "test"}))
+			return delta.StorePodInfo(framework.NewPodInfo(pods[nodeName], nil), nodeName)
+		}
+	}
+	removePod := func(nodeName string) func() error {
+		return func() error { return delta.RemovePodInfo(pods[nodeName].Namespace, pods[nodeName].Name, nodeName) }
+	}
+	step := func(name string, positions []int, op func() error, wantOrder, wantInCaches []string) {
+		t.Helper()
+		r.next = positions
+		require.NoError(t, op(), name)
+		assert.Empty(t, r.next, "%s: unused scripted positions", name)
+		list, err := delta.NodeInfos().List()
+		require.NoError(t, err, name)
+		assert.Equal(t, wantOrder, nodeNamesInOrder(list), name)
+		assert.NotNil(t, delta.data.havePodsWithAffinityPositions, "%s: the pod caches should be kept", name)
+		assert.ElementsMatch(t, wantInCaches, nodeNamesInOrder(delta.data.havePodsWithAffinity), name)
+		assert.ElementsMatch(t, wantInCaches, nodeNamesInOrder(delta.data.havePodsWithRequiredAntiAffinity), name)
+		assertDeltaInternalsConsistent(t, name, delta)
+	}
+
+	// Root, with the caches built while it's empty, so every node is added after them.
+	buildCaches(t, delta)
+	step("root add a", []int{0}, add("a"), []string{"a"}, nil)
+	step("root add b at the end", []int{1}, add("b"), []string{"a", "b"}, nil)
+	step("root pod on b", nil, addPod("b"), []string{"a", "b"}, []string{"b"})
+	// Inserting c at 1 moves b to the end.
+	step("root add c at 1", []int{1}, add("c"), []string{"a", "c", "b"}, []string{"b"})
+	step("root pod on c", nil, addPod("c"), []string{"a", "c", "b"}, []string{"b", "c"})
+	// Removing a moves b, the last added node, into its slot.
+	step("root remove a", nil, func() error { return delta.RemoveNodeInfo(t.Context(), "a") }, []string{"b", "c"}, []string{"b", "c"})
+	step("root remove pod from moved b", nil, removePod("b"), []string{"b", "c"}, []string{"c"})
+
+	// Depth 1, with a deletion, so added nodes come after the one surviving base node.
+	delta.Fork()
+	require.NoError(t, delta.RemoveNodeInfo(t.Context(), "b"))
+	buildCaches(t, delta)
+	step("depth1 add e", []int{0}, add("e"), []string{"c", "e"}, []string{"c"})
+	step("depth1 pod on e", nil, addPod("e"), []string{"c", "e"}, []string{"c", "e"})
+	// Inserting f at 0 among the added nodes moves e to the end.
+	step("depth1 add f at 0", []int{0}, add("f"), []string{"c", "f", "e"}, []string{"c", "e"})
+	step("depth1 remove pod from moved e", nil, removePod("e"), []string{"c", "f", "e"}, []string{"c"})
 }
