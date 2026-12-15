@@ -126,7 +126,8 @@ func (s *PredicateSnapshot) SetClusterState(ctx context.Context, nodes []*apiv1.
 }
 
 func (s *PredicateSnapshot) setClusterStatePods(ctx context.Context, nodeInfos []*framework.NodeInfo, nodeNameToIdx map[string]int, scheduledPods []*apiv1.Pod) error {
-	loggingQuota := klogx.PodsLoggingQuota()
+	missingNodeLoggingQuota := klogx.PodsLoggingQuota()
+	missingClaimsLoggingQuota := klogx.PodsLoggingQuota()
 	podInfosForNode := make([][]*framework.PodInfo, len(nodeInfos))
 	for _, pod := range scheduledPods {
 		nodeName := pod.Spec.NodeName
@@ -135,16 +136,25 @@ func (s *PredicateSnapshot) setClusterStatePods(ctx context.Context, nodeInfos [
 		}
 		nodeIdx, ok := nodeNameToIdx[nodeName]
 		if !ok {
-			klogx.V(1).UpTo(loggingQuota).Warningf("SetClusterState: node %q bound or nominated by pod \"%s/%s\" does not exist in the snapshot", nodeName, pod.Namespace, pod.Name)
+			klogx.V(1).UpTo(missingNodeLoggingQuota).Warningf("SetClusterState: node %q bound or nominated by pod \"%s/%s\" does not exist in the snapshot", nodeName, pod.Namespace, pod.Name)
 			continue
 		}
 
 		var claims []*resourceapi.ResourceClaim
 		if s.draEnabled && s.draSnapshot != nil {
+			// A scheduled or nominated pod can legitimately reference a ResourceClaim that is absent
+			// from the DRA snapshot (e.g., garbage-collected while the pod stays Terminating, or
+			// informer cache skew). Tolerate missing/unresolved claims rather than aborting the
+			// autoscaling loop, while keeping tracked claims so DRA utilization remains accurate.
 			var err error
 			claims, err = s.draSnapshot.PodClaims(pod)
 			if err != nil {
-				return fmt.Errorf("couldn't obtain pod %s/%s claims: %v", pod.Namespace, pod.Name, err)
+				if errors.Is(err, drasnapshot.ErrResourceClaimNotFound) || errors.Is(err, drasnapshot.ErrResourceClaimNameUnresolved) {
+					klogx.V(1).UpTo(missingClaimsLoggingQuota).Warningf("SetClusterState: couldn't obtain all ResourceClaims for pod \"%s/%s\", continuing with tracked claims only: %v", pod.Namespace, pod.Name, err)
+					claims = s.draSnapshot.TrackedPodClaims(pod)
+				} else {
+					return fmt.Errorf("couldn't obtain pod %s/%s claims: %w", pod.Namespace, pod.Name, err)
+				}
 			}
 		}
 
@@ -152,7 +162,8 @@ func (s *PredicateSnapshot) setClusterStatePods(ctx context.Context, nodeInfos [
 		podInfosForNode[nodeIdx] = append(podInfosForNode[nodeIdx], podInfo)
 	}
 
-	klogx.V(1).Over(loggingQuota).Warningf("Other %d pods were bound to or nominated non-existing node", -loggingQuota.Left())
+	klogx.V(1).Over(missingNodeLoggingQuota).Warningf("Other %d pods were bound to or nominated non-existing node", -missingNodeLoggingQuota.Left())
+	klogx.V(1).Over(missingClaimsLoggingQuota).Warningf("Other %d pods were missing some ResourceClaims in the DRA snapshot", -missingClaimsLoggingQuota.Left())
 
 	workqueue.ParallelizeUntil(ctx, s.parallelism, len(nodeInfos), func(nodeIdx int) {
 		nodeInfo := nodeInfos[nodeIdx]

@@ -102,7 +102,7 @@ func TestSnapshotResourceClaims(t *testing.T) {
 				GetClaimId(pod1OwnClaim1): pod1OwnClaim1.DeepCopy(),
 			},
 			pod:              pod1,
-			wantPodClaimsErr: cmpopts.AnyError,
+			wantPodClaimsErr: ErrResourceClaimNotFound,
 		},
 		{
 			testName: "PodClaims(): missing shared claim referenced by pod is an error",
@@ -113,7 +113,7 @@ func TestSnapshotResourceClaims(t *testing.T) {
 				GetClaimId(pod1OwnClaim2): pod1OwnClaim2.DeepCopy(),
 			},
 			pod:              pod1,
-			wantPodClaimsErr: cmpopts.AnyError,
+			wantPodClaimsErr: ErrResourceClaimNotFound,
 		},
 		{
 			testName: "PodClaims(): claim template set but no claim name in status is an error",
@@ -125,7 +125,7 @@ func TestSnapshotResourceClaims(t *testing.T) {
 				GetClaimId(pod1OwnClaim2): pod1OwnClaim2.DeepCopy(),
 			},
 			pod:              pod1NoClaimsInStatus,
-			wantPodClaimsErr: cmpopts.AnyError,
+			wantPodClaimsErr: ErrResourceClaimNameUnresolved,
 		},
 		{
 			testName: "PodClaims(): all shared and pod-owned claims are returned for a pod",
@@ -432,6 +432,72 @@ func TestSnapshotResourceClaims(t *testing.T) {
 				if diff := cmp.Diff(tc.wantAllClaims, allClaims, cmpopts.EquateEmpty(), test.IgnoreObjectOrder[*resourceapi.ResourceClaim]()); diff != "" {
 					t.Errorf("Snapshot: unexpected ResourceClaim state (-want +got): %s", diff)
 				}
+			}
+		})
+	}
+}
+
+func TestSnapshotTrackedPodClaims(t *testing.T) {
+	pod1NoClaimsInStatus := pod1.DeepCopy()
+	pod1NoClaimsInStatus.Status.ResourceClaimStatuses = nil
+
+	for _, tc := range []struct {
+		testName   string
+		claims     map[ResourceClaimId]*resourceapi.ResourceClaim
+		pod        *apiv1.Pod
+		wantClaims []*resourceapi.ResourceClaim
+	}{
+		{
+			testName: "returns all claims when all are tracked",
+			claims: map[ResourceClaimId]*resourceapi.ResourceClaim{
+				GetClaimId(sharedClaim1):  sharedClaim1.DeepCopy(),
+				GetClaimId(sharedClaim2):  sharedClaim2.DeepCopy(),
+				GetClaimId(pod1OwnClaim1): pod1OwnClaim1.DeepCopy(),
+				GetClaimId(pod1OwnClaim2): pod1OwnClaim2.DeepCopy(),
+			},
+			pod:        pod1,
+			wantClaims: []*resourceapi.ResourceClaim{sharedClaim1, sharedClaim2, pod1OwnClaim1, pod1OwnClaim2},
+		},
+		{
+			testName: "skips missing pod-owned claim and returns remaining tracked claims",
+			claims: map[ResourceClaimId]*resourceapi.ResourceClaim{
+				GetClaimId(sharedClaim1):  sharedClaim1.DeepCopy(),
+				GetClaimId(sharedClaim2):  sharedClaim2.DeepCopy(),
+				GetClaimId(pod1OwnClaim1): pod1OwnClaim1.DeepCopy(),
+			},
+			pod:        pod1,
+			wantClaims: []*resourceapi.ResourceClaim{sharedClaim1, sharedClaim2, pod1OwnClaim1},
+		},
+		{
+			testName: "skips missing shared claim and returns remaining tracked claims",
+			claims: map[ResourceClaimId]*resourceapi.ResourceClaim{
+				GetClaimId(sharedClaim1):  sharedClaim1.DeepCopy(),
+				GetClaimId(pod1OwnClaim1): pod1OwnClaim1.DeepCopy(),
+				GetClaimId(pod1OwnClaim2): pod1OwnClaim2.DeepCopy(),
+			},
+			pod:        pod1,
+			wantClaims: []*resourceapi.ResourceClaim{sharedClaim1, pod1OwnClaim1, pod1OwnClaim2},
+		},
+		{
+			testName: "skips unresolved template claims and returns directly referenced tracked claims",
+			claims: map[ResourceClaimId]*resourceapi.ResourceClaim{
+				GetClaimId(sharedClaim1):  sharedClaim1.DeepCopy(),
+				GetClaimId(pod1OwnClaim1): pod1OwnClaim1.DeepCopy(),
+			},
+			pod:        pod1NoClaimsInStatus,
+			wantClaims: []*resourceapi.ResourceClaim{sharedClaim1},
+		},
+		{
+			testName: "returns empty when no referenced claims are tracked",
+			claims:   map[ResourceClaimId]*resourceapi.ResourceClaim{},
+			pod:      pod1,
+		},
+	} {
+		t.Run(tc.testName, func(t *testing.T) {
+			snapshot := NewSnapshot(tc.claims, nil, nil, nil)
+			gotClaims := snapshot.TrackedPodClaims(tc.pod)
+			if diff := cmp.Diff(tc.wantClaims, gotClaims, cmpopts.EquateEmpty(), test.IgnoreObjectOrder[*resourceapi.ResourceClaim]()); diff != "" {
+				t.Errorf("Snapshot.TrackedPodClaims(): unexpected output (-want +got): %s", diff)
 			}
 		})
 	}
