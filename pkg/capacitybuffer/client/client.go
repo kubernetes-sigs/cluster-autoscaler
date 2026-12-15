@@ -26,8 +26,6 @@ import (
 	autoscalingapi "k8s.io/api/autoscaling/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -309,6 +307,20 @@ func (c *CapacityBufferClient) GetCapacityBuffer(namespace, name string) (*v1.Ca
 	return buffer.DeepCopy(), nil
 }
 
+// GetCapacityBufferDirect fetches the live CapacityBuffer directly from the API server,
+// bypassing the informer cache.
+func (c *CapacityBufferClient) GetCapacityBufferDirect(ctx context.Context, namespace, name string) (*v1.CapacityBuffer, error) {
+	if c.buffersClient == nil {
+		return nil, fmt.Errorf("capacity buffer client is not configured to get capacity buffers directly")
+	}
+
+	buffer, err := c.buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get CapacityBuffer directly: %w", err)
+	}
+	return buffer.DeepCopy(), nil
+}
+
 // ListResourceQuotas lists all resource quotas in the passed namespace
 func (c *CapacityBufferClient) ListResourceQuotas(namespace string) ([]*corev1.ResourceQuota, error) {
 	if c.rqLister != nil {
@@ -360,11 +372,11 @@ func (c *CapacityBufferClient) UpdateCapacityBuffer(buffer *v1.CapacityBuffer) (
 }
 
 // CreatePodTemplate creates a pod template
-func (c *CapacityBufferClient) CreatePodTemplate(podTemplate *corev1.PodTemplate) (*corev1.PodTemplate, error) {
+func (c *CapacityBufferClient) CreatePodTemplate(ctx context.Context, podTemplate *corev1.PodTemplate) (*corev1.PodTemplate, error) {
 	if c.kubernetesClient == nil {
 		return nil, fmt.Errorf("Capacity buffer client is not configured for creating pod template")
 	}
-	template, err := c.kubernetesClient.CoreV1().PodTemplates(podTemplate.Namespace).Create(context.TODO(), podTemplate, metav1.CreateOptions{})
+	template, err := c.kubernetesClient.CoreV1().PodTemplates(podTemplate.Namespace).Create(ctx, podTemplate, metav1.CreateOptions{})
 	if err == nil {
 		return template.DeepCopy(), nil
 	}
@@ -372,38 +384,15 @@ func (c *CapacityBufferClient) CreatePodTemplate(podTemplate *corev1.PodTemplate
 }
 
 // UpdatePodTemplate updates the pod template
-func (c *CapacityBufferClient) UpdatePodTemplate(podTemplate *corev1.PodTemplate) (*corev1.PodTemplate, error) {
+func (c *CapacityBufferClient) UpdatePodTemplate(ctx context.Context, podTemplate *corev1.PodTemplate) (*corev1.PodTemplate, error) {
 	if c.kubernetesClient == nil {
 		return nil, fmt.Errorf("Capacity buffer client is not configured for updating pod template")
 	}
-	template, err := c.kubernetesClient.CoreV1().PodTemplates(podTemplate.Namespace).Update(context.TODO(), podTemplate, metav1.UpdateOptions{})
+	template, err := c.kubernetesClient.CoreV1().PodTemplates(podTemplate.Namespace).Update(ctx, podTemplate, metav1.UpdateOptions{})
 	if err == nil {
 		return template.DeepCopy(), nil
 	}
 	return nil, err
-}
-
-// EnsurePodTemplate upserts a pod template.
-func (c *CapacityBufferClient) EnsurePodTemplate(ctx context.Context, podTemplate *corev1.PodTemplate) (*corev1.PodTemplate, error) {
-	if c.kubernetesClient == nil {
-		return nil, fmt.Errorf("capacity buffer client is not configured for applying pod template")
-	}
-
-	// Try to use the lister first to avoid unnecessary API calls.
-	existing, err := c.GetPodTemplate(podTemplate.Namespace, podTemplate.Name)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return c.kubernetesClient.CoreV1().PodTemplates(podTemplate.Namespace).Create(ctx, podTemplate, metav1.CreateOptions{})
-		}
-		return nil, err
-	}
-	if equality.Semantic.DeepEqual(existing.Template, podTemplate.Template) &&
-		equality.Semantic.DeepEqual(existing.OwnerReferences, podTemplate.OwnerReferences) {
-		return existing, nil
-	}
-	existing.OwnerReferences = podTemplate.OwnerReferences
-	existing.Template = podTemplate.Template
-	return c.kubernetesClient.CoreV1().PodTemplates(podTemplate.Namespace).Update(ctx, existing, metav1.UpdateOptions{})
 }
 
 // GetDeployment fetches the cached object using a lister object in the client
