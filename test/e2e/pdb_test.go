@@ -52,7 +52,7 @@ func TestScaleDownReschedulingPodAllowedByPDB(t *testing.T) {
 
 	fillerPod := NewTestPodWithResourceFraction("filler-pod", ns, 0.80, 0.02)
 
-	minAvailable := intstr.FromInt(1)
+	minAvailable := intstr.FromInt32(1)
 	pdb := &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pdb-test-budget",
@@ -165,7 +165,7 @@ func TestScaleDownReschedulingPodPreventedByPDB(t *testing.T) {
 
 	fillerPod := NewTestPodWithResourceFraction("pdb-prev-filler-pod", ns, 0.80, 0.02)
 
-	minAvailable := intstr.FromInt(2)
+	minAvailable := intstr.FromInt32(2)
 	pdb := &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pdb-prev-test-budget",
@@ -274,7 +274,7 @@ func TestScaleDownDrainingMultiplePodsOneByOnePDB(t *testing.T) {
 	fillerPod := NewTestPodWithResourceFraction("pdb-multidrain-filler", ns, 0.80, 0.02)
 
 	// minAvailable: 1 out of 2 pods means at most 1 disruption is allowed at a time.
-	minAvailable := intstr.FromInt(1)
+	minAvailable := intstr.FromInt32(1)
 	pdb := &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pdb-multidrain-budget",
@@ -409,7 +409,7 @@ func TestScaleDownDrainingSystemPodsWithPDB(t *testing.T) {
 	// forcing systemPod (20% CPU) onto a second node.
 	fillerPod := NewTestPodWithResourceFraction("system-pdb-filler-pod", testNs, 0.80, 0.02)
 
-	minAvailable := intstr.FromInt(0)
+	minAvailable := intstr.FromInt32(0)
 	pdb := &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "system-pdb-budget",

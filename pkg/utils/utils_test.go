@@ -187,8 +187,8 @@ func TestSanitizePodSpec(t *testing.T) {
 			inputPodSpec: apiv1.PodSpec{
 				NodeSelector: map[string]string{"foo": "bar"},
 				Volumes: []apiv1.Volume{
-					{Name: "volume-nz94a", VolumeSource: apiv1.VolumeSource{FlexVolume: &apiv1.FlexVolumeSource{Driver: "testDriver"}}},
-					{Name: "volume-nz94b", VolumeSource: apiv1.VolumeSource{FlexVolume: &apiv1.FlexVolumeSource{Driver: "testDriver"}}},
+					{Name: "volume-nz94a", VolumeSource: apiv1.VolumeSource{CSI: &apiv1.CSIVolumeSource{Driver: "testDriver"}}},
+					{Name: "volume-nz94b", VolumeSource: apiv1.VolumeSource{CSI: &apiv1.CSIVolumeSource{Driver: "testDriver"}}},
 				},
 				Containers: []apiv1.Container{
 					{Image: "foo/bar", Name: "foobar", VolumeMounts: []apiv1.VolumeMount{{Name: "volume-nz94a"}}},
@@ -198,8 +198,8 @@ func TestSanitizePodSpec(t *testing.T) {
 			outputPodSpec: apiv1.PodSpec{
 				NodeSelector: map[string]string{"foo": "bar"},
 				Volumes: []apiv1.Volume{
-					{Name: "volume-nz94a", VolumeSource: apiv1.VolumeSource{FlexVolume: &apiv1.FlexVolumeSource{Driver: "testDriver"}}},
-					{Name: "volume-nz94b", VolumeSource: apiv1.VolumeSource{FlexVolume: &apiv1.FlexVolumeSource{Driver: "testDriver"}}},
+					{Name: "volume-nz94a", VolumeSource: apiv1.VolumeSource{CSI: &apiv1.CSIVolumeSource{Driver: "testDriver"}}},
+					{Name: "volume-nz94b", VolumeSource: apiv1.VolumeSource{CSI: &apiv1.CSIVolumeSource{Driver: "testDriver"}}},
 				},
 				Containers: []apiv1.Container{
 					{Image: "foo/bar", Name: "foobar", VolumeMounts: []apiv1.VolumeMount{{Name: "volume-nz94a"}}},
@@ -212,7 +212,7 @@ func TestSanitizePodSpec(t *testing.T) {
 			inputPodSpec: apiv1.PodSpec{
 				NodeSelector: map[string]string{"foo": "bar"},
 				Volumes: []apiv1.Volume{
-					{Name: "volume-nz94b", VolumeSource: apiv1.VolumeSource{FlexVolume: &apiv1.FlexVolumeSource{Driver: "testDriver"}}},
+					{Name: "volume-nz94b", VolumeSource: apiv1.VolumeSource{CSI: &apiv1.CSIVolumeSource{Driver: "testDriver"}}},
 					{Name: "kube-api-access-nz94a", VolumeSource: apiv1.VolumeSource{Projected: projectedSAVol}},
 					{Name: "projected2", VolumeSource: apiv1.VolumeSource{Projected: projectedSAVol}},
 					{Name: "empty-dir", VolumeSource: apiv1.VolumeSource{EmptyDir: &apiv1.EmptyDirVolumeSource{Medium: ""}}},
@@ -226,7 +226,7 @@ func TestSanitizePodSpec(t *testing.T) {
 			outputPodSpec: apiv1.PodSpec{
 				NodeSelector: map[string]string{"foo": "bar"},
 				Volumes: []apiv1.Volume{
-					{Name: "volume-nz94b", VolumeSource: apiv1.VolumeSource{FlexVolume: &apiv1.FlexVolumeSource{Driver: "testDriver"}}},
+					{Name: "volume-nz94b", VolumeSource: apiv1.VolumeSource{CSI: &apiv1.CSIVolumeSource{Driver: "testDriver"}}},
 					{Name: "empty-dir", VolumeSource: apiv1.VolumeSource{EmptyDir: &apiv1.EmptyDirVolumeSource{Medium: ""}}},
 				},
 				Containers: []apiv1.Container{

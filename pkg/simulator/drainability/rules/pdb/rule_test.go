@@ -31,7 +31,7 @@ import (
 )
 
 func TestDrainable(t *testing.T) {
-	one := intstr.FromInt(1)
+	one := intstr.FromInt32(1)
 
 	for desc, tc := range map[string]struct {
 		pod         *apiv1.Pod
