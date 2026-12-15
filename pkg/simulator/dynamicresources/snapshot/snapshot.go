@@ -48,6 +48,31 @@ type Snapshot struct {
 	resourceClaims *common.PatchSet[ResourceClaimId, *resourceapi.ResourceClaim]
 	resourceSlices *common.PatchSet[string, []*resourceapi.ResourceSlice]
 	deviceClasses  *common.PatchSet[string, *resourceapi.DeviceClass]
+
+	// allocatedStateTracker is derived from resourceClaims and maintained as they change, so
+	// that the scheduler can be answered without walking every claim on every attempt.
+	// It's nil until first needed - access it through ensureAllocatedStateTracker(). A Snapshot
+	// can also be built as a struct literal (see CloneTestSnapshot) and leave this nil.
+	//
+	// Once created, the tracker is subscribed to resourceClaims via SetOnChange, so every
+	// change of an effective claim - from any write, or from a Revert - reaches it without
+	// the write sites having to know about it.
+	allocatedStateTracker *allocatedStateTracker
+}
+
+// ensureAllocatedStateTracker returns the tracker holding the state derived from the
+// ResourceClaims, creating it if needed. Creating it walks all the claims once, and
+// subscribes the tracker to every subsequent change of them.
+//
+// Until this is first called, the Snapshot pays nothing for the tracker, which is the case
+// for the whole life of a snapshot whenever DRA is disabled.
+func (s *Snapshot) ensureAllocatedStateTracker() *allocatedStateTracker {
+	if s.allocatedStateTracker == nil {
+		tracker := newAllocatedStateTracker(s.resourceClaims.Values())
+		s.resourceClaims.SetOnChange(tracker.onClaimChange)
+		s.allocatedStateTracker = tracker
+	}
+	return s.allocatedStateTracker
 }
 
 // nonNodeLocalResourceSlicesIdentifier is a special key used in the resourceSlices patchSet
@@ -239,8 +264,8 @@ func (s *Snapshot) Commit() {
 // any modifications or deletions recorded there.
 func (s *Snapshot) Revert() {
 	s.deviceClasses.Revert()
-	s.resourceClaims.Revert()
 	s.resourceSlices.Revert()
+	s.resourceClaims.Revert()
 }
 
 // Fork adds a new, empty patch layer to the top of the stack for all
