@@ -393,7 +393,7 @@ func (a *StaticAutoscaler) initializeLoopState(ctx context.Context, state *loopS
 	stateUpdateStart := time.Now()
 
 	var draSnapshot *drasnapshot.Snapshot
-	if a.DynamicResourceAllocationEnabled && a.DraProvider != nil {
+	if a.DraProvider != nil {
 		var err error
 		draSnapshot, err = a.DraProvider.Snapshot()
 		if err != nil {

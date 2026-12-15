@@ -229,9 +229,6 @@ func (p *AutoscalingFlags) AddFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&p.o.InterPodAffinityHostnameFastPath, "enable-inter-pod-affinity-hostname-fast-path", p.o.InterPodAffinityHostnameFastPath, "Enable the InterPodAffinityHostnameFastPath scheduler feature gate.")
 	fs.BoolVar(&p.o.ScaleDownEnabled, "scale-down-enabled", p.o.ScaleDownEnabled, "Should CA scale down the cluster")
 
-	// Deprecated flags
-	fs.BoolVar(&p.o.DynamicResourceAllocationEnabled, "enable-dynamic-resource-allocation", p.o.DynamicResourceAllocationEnabled, "Handle DRA (Dynamic Resource Allocation) objects, locked to true.")
-
 	// Properties specific to the cloud provider, but kept for the sake of POC
 	fs.StringArrayVar(&p.o.NodeGroups, "nodes", p.o.NodeGroups, "sets min,max size and other configuration data for a node group in a format accepted by cloud provider. Can be used multiple times. Format: <min>:<max>:<other...>")
 	fs.StringArrayVar(&p.o.NodeGroupAutoDiscovery, "node-group-auto-discovery", p.o.NodeGroupAutoDiscovery, "One or more definition(s) of node group auto-discovery. "+
@@ -307,10 +304,6 @@ func (p *AutoscalingFlags) Options() (config.AutoscalingOptions, error) {
 
 	if p.o.MaxConcurrentNodesTainting < 1 {
 		return zero, fmt.Errorf("invalid value for --max-concurrent-nodes-tainting flag: %d", p.o.MaxConcurrentNodesTainting)
-	}
-
-	if !p.o.DynamicResourceAllocationEnabled {
-		return zero, fmt.Errorf("--enable-dynamic-resource-allocation flag must be true: %t", p.o.DynamicResourceAllocationEnabled)
 	}
 
 	allowedSchedulers, err := parseAllowedSchedulers(p.allowedSchedulers, p.bypassedSchedulers)
