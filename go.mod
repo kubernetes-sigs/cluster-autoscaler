@@ -19,7 +19,7 @@ require (
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/inf.v0 v0.9.1
 	k8s.io/api v0.38.0-rc.1
-	k8s.io/apiextensions-apiserver v0.38.0-rc.1
+	k8s.io/apiextensions-api v0.38.0-rc.1
 	k8s.io/apimachinery v0.38.0-rc.1
 	k8s.io/apiserver v0.38.0-rc.1
 	k8s.io/autoscaler/cluster-autoscaler/apis v0.0.0-20261214172825-cba8cd22e716
@@ -112,7 +112,7 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
 	gopkg.in/evanphx/json-patch.v4 v4.13.0 // indirect
-	k8s.io/apiextensions-api v0.38.0-rc.1 // indirect
+	k8s.io/apiextensions-apiserver v0.38.0-rc.1 // indirect
 	k8s.io/code-generator v0.38.0-rc.1 // indirect
 	k8s.io/controller-manager v0.38.0-rc.1 // indirect
 	k8s.io/cri-api v0.38.0-rc.1 // indirect
