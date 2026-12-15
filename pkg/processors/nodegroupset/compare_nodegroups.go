@@ -116,7 +116,7 @@ func IsCloudProviderNodeInfoSimilar(
 			allocatable[res] = append(allocatable[res], quantity)
 		}
 		for res, quantity := range scheduler.ResourceToResourceList(node.GetRequested()) {
-			freeRes := node.Node().Status.Allocatable[res].DeepCopy()
+			freeRes := node.Node().Status.Allocatable[res]
 			freeRes.Sub(quantity)
 			free[res] = append(free[res], freeRes)
 		}

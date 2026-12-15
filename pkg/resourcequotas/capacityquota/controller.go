@@ -198,7 +198,7 @@ func calculateResourceUsage(cq *v1beta1.CapacityQuota, matchingNodes []*corev1.N
 				usage.Add(quantity)
 			}
 		}
-		used[resName] = usage.DeepCopy()
+		used[resName] = *usage
 	}
 	return used
 }

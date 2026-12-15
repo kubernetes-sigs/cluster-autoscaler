@@ -170,7 +170,7 @@ func getMaxReplicasForQuota(quota *corev1.ResourceQuota, podReqs corev1.Resource
 		usedQuantity := quota.Status.Used[resName]
 		reservedQuantity := reserved[resName]
 
-		available := hardLimit.DeepCopy()
+		available := hardLimit
 		available.Sub(usedQuantity)
 		available.Sub(reservedQuantity)
 

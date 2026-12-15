@@ -1062,7 +1062,7 @@ func addPartitionableDeviceToResourceSlices(resourceSlices []*resourceapi.Resour
 	for i, cs := range countersResourceSlice.Spec.SharedCounters {
 		if cs.Name == counterSetName {
 			for name, qty := range additionalSharedCounters {
-				countersResourceSlice.Spec.SharedCounters[i].Counters[name] = resourceapi.Counter{Value: qty.DeepCopy()}
+				countersResourceSlice.Spec.SharedCounters[i].Counters[name] = resourceapi.Counter{Value: qty}
 			}
 			break
 		}

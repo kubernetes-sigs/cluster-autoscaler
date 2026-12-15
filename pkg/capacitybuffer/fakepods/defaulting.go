@@ -99,7 +99,7 @@ func defaultPodRequests(obj *corev1.Pod) {
 	for key, aggrCtrLim := range aggrCtrReqs {
 		// Default pod level requests for overcommittable resources from aggregated container requests.
 		if _, exists := podReqs[key]; !exists && resourcehelper.IsSupportedPodLevelResource(key) && strings.HasPrefix(string(key), corev1.ResourceHugePagesPrefix) {
-			podReqs[key] = aggrCtrLim.DeepCopy()
+			podReqs[key] = aggrCtrLim
 		}
 	}
 
@@ -110,7 +110,7 @@ func defaultPodRequests(obj *corev1.Pod) {
 	// if defaultHugePagePodLimits defined the limit, the request will be set here.
 	for key, podLim := range obj.Spec.Resources.Limits {
 		if _, exists := podReqs[key]; !exists && resourcehelper.IsSupportedPodLevelResource(key) {
-			podReqs[key] = podLim.DeepCopy()
+			podReqs[key] = podLim
 		}
 	}
 
