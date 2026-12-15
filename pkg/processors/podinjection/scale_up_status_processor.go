@@ -19,38 +19,26 @@ package podinjection
 import (
 	"context"
 	"strings"
-	"time"
 
 	apiv1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
-	podinjectionbackoff "sigs.k8s.io/cluster-autoscaler/pkg/processors/podinjection/backoff"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/fake"
 )
 
 // FakePodsScaleUpStatusProcessor is a ScaleUpStatusProcessor used for filtering out fake pods from scaleup status.
-type FakePodsScaleUpStatusProcessor struct {
-	fakePodControllerBackoffRegistry *podinjectionbackoff.ControllerRegistry
-}
+type FakePodsScaleUpStatusProcessor struct{}
 
 // NewFakePodsScaleUpStatusProcessor return an instance of FakePodsScaleUpStatusProcessor
-func NewFakePodsScaleUpStatusProcessor(fakePodRegistry *podinjectionbackoff.ControllerRegistry) *FakePodsScaleUpStatusProcessor {
-	return &FakePodsScaleUpStatusProcessor{
-		fakePodControllerBackoffRegistry: fakePodRegistry,
-	}
+func NewFakePodsScaleUpStatusProcessor() *FakePodsScaleUpStatusProcessor {
+	return &FakePodsScaleUpStatusProcessor{}
 }
 
 // Process updates scaleupStatus to remove all fake pods from
 // PodsRemainUnschedulable, PodsAwaitEvaluation & PodsTriggeredScaleup
 func (a *FakePodsScaleUpStatusProcessor) Process(ctx context.Context, _ *ca_context.AutoscalingContext, scaleUpStatus *status.ScaleUpStatus) {
-	controllersToBackoff := extractFakePodsControllersUIDs(scaleUpStatus.PodsRemainUnschedulable)
-	for uid := range controllersToBackoff {
-		a.fakePodControllerBackoffRegistry.BackoffController(uid, time.Now())
-	}
-
 	scaleUpStatus.PodsRemainUnschedulable = filterFakePods(ctx, scaleUpStatus.PodsRemainUnschedulable, func(noScaleUpInfo status.NoScaleUpInfo) *apiv1.Pod { return noScaleUpInfo.Pod }, "PodsRemainUnschedulable")
 	scaleUpStatus.PodsAwaitEvaluation = filterFakePods(ctx, scaleUpStatus.PodsAwaitEvaluation, func(pod *apiv1.Pod) *apiv1.Pod { return pod }, "PodsAwaitEvaluation")
 	scaleUpStatus.PodsTriggeredScaleUp = filterFakePods(ctx, scaleUpStatus.PodsTriggeredScaleUp, func(pod *apiv1.Pod) *apiv1.Pod { return pod }, "PodsTriggeredScaleUp")
@@ -83,17 +71,6 @@ func filterFakePods[T any](ctx context.Context, podsWrappers []T, getPod func(T)
 
 	logRemovedPods(ctx, removedPods, resourceName)
 	return filteredPodsSouces
-}
-
-// extractFakePodsControllersUIDs extracts the uids from NoScaleUpInfos with fake pods
-func extractFakePodsControllersUIDs(NoScaleUpInfos []status.NoScaleUpInfo) map[types.UID]bool {
-	uids := make(map[types.UID]bool)
-	for _, NoScaleUpInfo := range NoScaleUpInfos {
-		if fake.IsFake(NoScaleUpInfo.Pod) {
-			uids[NoScaleUpInfo.Pod.UID] = true
-		}
-	}
-	return uids
 }
 
 // logRemovedPods logs the removed pods from resourceName

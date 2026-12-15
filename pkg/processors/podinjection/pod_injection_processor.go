@@ -19,13 +19,10 @@ package podinjection
 import (
 	"context"
 	"fmt"
-	"time"
 
 	apiv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/klog/v2"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
-	podinjectionbackoff "sigs.k8s.io/cluster-autoscaler/pkg/processors/podinjection/backoff"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/fake"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
@@ -33,9 +30,7 @@ import (
 
 // PodInjectionPodListProcessor is a PodListProcessor used to inject fake pods to consider replica count in the respective controllers for the scale-up.
 // For each controller, #fake pods injected = #replicas specified the controller - #scheduled pods - #finished pods - #unschedulable pods
-type PodInjectionPodListProcessor struct {
-	fakePodControllerBackoffRegistry *podinjectionbackoff.ControllerRegistry
-}
+type PodInjectionPodListProcessor struct{}
 
 // controller is a struct that can be used to abstract different pod controllers
 type controller struct {
@@ -45,17 +40,14 @@ type controller struct {
 }
 
 // NewPodInjectionPodListProcessor return an instance of PodInjectionPodListProcessor
-func NewPodInjectionPodListProcessor(fakePodRegistry *podinjectionbackoff.ControllerRegistry) *PodInjectionPodListProcessor {
-	return &PodInjectionPodListProcessor{
-		fakePodControllerBackoffRegistry: fakePodRegistry,
-	}
+func NewPodInjectionPodListProcessor() *PodInjectionPodListProcessor {
+	return &PodInjectionPodListProcessor{}
 }
 
 // Process updates unschedulablePods by injecting fake pods to match target replica count
 func (p *PodInjectionPodListProcessor) Process(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, unschedulablePods []*apiv1.Pod) ([]*apiv1.Pod, error) {
 
 	controllers := listControllers(ctx, autoscalingCtx)
-	controllers = p.skipBackedoffControllers(ctx, controllers)
 
 	nodeInfos, err := autoscalingCtx.ClusterSnapshot.ListNodeInfos()
 	if err != nil {
@@ -131,19 +123,4 @@ func listControllers(ctx context.Context, autoscalingCtx *ca_context.Autoscaling
 	controllers = append(controllers, createJobControllers(ctx, autoscalingCtx)...)
 	controllers = append(controllers, createStatefulSetControllers(ctx, autoscalingCtx)...)
 	return controllers
-}
-
-func (p *PodInjectionPodListProcessor) skipBackedoffControllers(ctx context.Context, controllers []controller) []controller {
-	logger := klog.FromContext(ctx)
-	var filteredControllers []controller
-	backoffRegistry := p.fakePodControllerBackoffRegistry
-	now := time.Now()
-	for _, controller := range controllers {
-		if backoffUntil := backoffRegistry.BackOffUntil(controller.uid, now); backoffUntil.After(now) {
-			logger.Info("Skipping generating fake pods for controller in backoff until timeout", "timeout", backoffUntil.Format(time.TimeOnly), "controllerUid", controller.uid)
-			continue
-		}
-		filteredControllers = append(filteredControllers, controller)
-	}
-	return filteredControllers
 }
