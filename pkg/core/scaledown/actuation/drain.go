@@ -91,11 +91,20 @@ func (e Evictor) drainNodeForce(ctx context.Context, autoscalingCtx *ca_context.
 // determining whether to forcefully delete pods upon eviction failure.
 func (e Evictor) drainNode(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, nodeInfo *framework.NodeInfo, force bool) (map[string]status.PodEvictionResult, error) {
 	node := nodeInfo.Node()
+	fullEvictionPods, bestEffortEvictionPods := e.podsToDrain(autoscalingCtx, nodeInfo)
+	return e.drainNodeWithPodsBasedOnPodPriority(ctx, autoscalingCtx, node, fullEvictionPods, bestEffortEvictionPods, force)
+}
+
+// podsToDrain returns the pods that are evicted when the node is drained. The drain fails if any of
+// fullEvictionPods can't be evicted. Eviction of bestEffortEvictionPods is attempted, but its failure
+// doesn't fail the drain. DaemonSet pods are evicted best-effort, unless the evictor is set up to fully
+// evict them.
+func (e Evictor) podsToDrain(autoscalingCtx *ca_context.AutoscalingContext, nodeInfo *framework.NodeInfo) (fullEvictionPods, bestEffortEvictionPods []*apiv1.Pod) {
 	dsPods, pods := podsToEvict(nodeInfo, autoscalingCtx.DaemonSetEvictionForOccupiedNodes)
 	if e.fullDsEviction {
-		return e.drainNodeWithPodsBasedOnPodPriority(ctx, autoscalingCtx, node, append(pods, dsPods...), nil, force)
+		return append(pods, dsPods...), nil
 	}
-	return e.drainNodeWithPodsBasedOnPodPriority(ctx, autoscalingCtx, node, pods, dsPods, force)
+	return pods, dsPods
 }
 
 // EvictDaemonSetPods creates eviction objects for all DaemonSet pods on the node.
@@ -249,10 +258,11 @@ func (e Evictor) evictPod(ctx context.Context, autoscalingCtx *ca_context.Autosc
 			},
 			DeleteOptions: &metav1.DeleteOptions{
 				GracePeriodSeconds: &termination,
+				Preconditions:      uidPrecondition(podToEvict),
 			},
 		}
 		lastError = autoscalingCtx.ClientSet.CoreV1().Pods(podToEvict.Namespace).Evict(ctx, eviction)
-		if lastError == nil || kube_errors.IsNotFound(lastError) {
+		if lastError == nil || kube_errors.IsNotFound(lastError) || podGoneOnConflict(ctx, autoscalingCtx, podToEvict, lastError) {
 			if e.evictionRegister != nil {
 				e.evictionRegister.RegisterEviction(podToEvict)
 			}
@@ -297,12 +307,38 @@ func podsToEvict(nodeInfo *framework.NodeInfo, evictDsByDefault bool) (dsPods, n
 func forceDeletePod(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, pod *apiv1.Pod) error {
 	logger := klog.FromContext(ctx)
 	logger.Info("Starting force deletion of pod", "pod", klog.KObj(pod))
-	if err := autoscalingCtx.ClientSet.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+	err := autoscalingCtx.ClientSet.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: uidPrecondition(pod)})
+	if err != nil && !podGoneOnConflict(ctx, autoscalingCtx, pod, err) {
 		logger.Error(err, "Failed to forcefully delete pod", "pod", klog.KObj(pod))
 		autoscalingCtx.Recorder.Eventf(pod, apiv1.EventTypeWarning, "ScaleDownFailed", "failed to forcefully delete pod for ScaleDown")
 		return fmt.Errorf("failed to forcefully delete unevicted pod %s/%s (last error: %v)", pod.Namespace, pod.Name, err)
 	}
 	return nil
+}
+
+func uidPrecondition(pod *apiv1.Pod) *metav1.Preconditions {
+	if pod.UID == "" {
+		return nil
+	}
+	return &metav1.Preconditions{UID: &pod.UID}
+}
+
+// podGoneOnConflict reports whether err is a conflict caused by the pod being gone: its name is
+// either unused or taken by a pod with a different UID. Other conflicts are worth retrying.
+// A request for a pod without a UID carries no precondition, so a conflict says nothing about it.
+func podGoneOnConflict(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, pod *apiv1.Pod, err error) bool {
+	if pod.UID == "" || !kube_errors.IsConflict(err) {
+		return false
+	}
+	current, getErr := autoscalingCtx.ClientSet.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if kube_errors.IsNotFound(getErr) {
+		return true
+	}
+	if getErr != nil || current == nil || current.UID == pod.UID {
+		return false
+	}
+	klog.FromContext(ctx).V(2).Info("Pod was deleted and its name is used by a different pod, not evicting it", "pod", klog.KObj(pod), "uid", pod.UID, "currentUID", current.UID)
+	return true
 }
 
 type podEvictionGroup struct {
