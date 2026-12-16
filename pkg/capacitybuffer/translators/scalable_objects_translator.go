@@ -18,6 +18,7 @@ package translators
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -76,7 +77,7 @@ func (t *ScalableObjectsTranslator) useScaleResolver(buffer *apiv1.CapacityBuffe
 func (t *ScalableObjectsTranslator) Translate(buffers []*apiv1.CapacityBuffer) []error {
 	errors := []error{}
 	for _, buffer := range buffers {
-		if !isScalableObjectBuffer(buffer) {
+		if !isScalableObjectBuffer(buffer) || buffer.DeletionTimestamp != nil {
 			continue
 		}
 		if err := t.translateBuffer(context.TODO(), buffer); err != nil {
@@ -93,8 +94,11 @@ func (t *ScalableObjectsTranslator) translateBuffer(ctx context.Context, buffer 
 		return err
 	}
 
-	managedTemplate, err := t.ensureManagedPodTemplate(ctx, buffer, spec)
+	managedTemplate, err := ensureManagedPodTemplate(ctx, t.client, buffer, spec)
 	if err != nil {
+		if errors.Is(err, errBufferNotActive) {
+			return nil
+		}
 		common.SetBufferAsNotReadyForProvisioning(buffer, nil, nil, nil, buffer.Spec.ProvisioningStrategy, err)
 		return err
 	}
@@ -144,12 +148,6 @@ func (t *ScalableObjectsTranslator) resolveSpecAndReplicas(ctx context.Context, 
 	}
 	finalSpec := getPodTemplateSpecFromPod(fakePod)
 	return finalSpec, replicas, nil
-}
-
-func (t *ScalableObjectsTranslator) ensureManagedPodTemplate(ctx context.Context, buffer *apiv1.CapacityBuffer, spec *corev1.PodTemplateSpec) (*corev1.PodTemplate, error) {
-	targetPodTemplate := getPodTemplateFromSpec(spec, buffer)
-
-	return t.client.EnsurePodTemplate(ctx, targetPodTemplate)
 }
 
 func isScalableObjectBuffer(buffer *apiv1.CapacityBuffer) bool {

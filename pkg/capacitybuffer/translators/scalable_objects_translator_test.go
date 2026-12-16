@@ -18,18 +18,22 @@ package translators
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	v1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	buffersfake "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned/fake"
 	fakeclient "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
 	cbclient "sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/client"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/fakepods"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/testutil"
@@ -114,7 +118,7 @@ func TestScalableObjectsTranslator(t *testing.T) {
 				}, nil, ptr.To[int32](2)),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -128,7 +132,7 @@ func TestScalableObjectsTranslator(t *testing.T) {
 				}, ptr.To[int32](50), nil),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-pod-template"}, ptr.To[int32](5), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](5), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -142,7 +146,7 @@ func TestScalableObjectsTranslator(t *testing.T) {
 				}, ptr.To[int32](200), nil),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-pod-template"}, ptr.To[int32](20), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](20), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -156,7 +160,7 @@ func TestScalableObjectsTranslator(t *testing.T) {
 				}, ptr.To[int32](200), ptr.To[int32](15)),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-pod-template"}, ptr.To[int32](20), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](20), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -170,7 +174,7 @@ func TestScalableObjectsTranslator(t *testing.T) {
 				}, ptr.To[int32](50), ptr.To[int32](15)),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-pod-template"}, ptr.To[int32](15), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](15), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -185,7 +189,7 @@ func TestScalableObjectsTranslator(t *testing.T) {
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
 				testutil.GetBufferStatus(
-					&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-pod-template"}, nil, ptr.To[int64](0), nil, testutil.GetConditionNotReadyWithMessage(notReadyMsg),
+					&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, nil, ptr.To[int64](0), nil, testutil.GetConditionNotReadyWithMessage(notReadyMsg),
 				),
 			},
 			expectedNumberOfErrors: 0,
@@ -203,7 +207,7 @@ func TestScalableObjectsTranslator(t *testing.T) {
 				}),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -220,7 +224,7 @@ func TestScalableObjectsTranslator(t *testing.T) {
 				}),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -237,7 +241,7 @@ func TestScalableObjectsTranslator(t *testing.T) {
 				}),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-pod-template"}, ptr.To[int32](1), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](1), ptr.To[int64](0), nil, testutil.GetConditionReady()),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -254,7 +258,26 @@ func TestScalableObjectsTranslator(t *testing.T) {
 				}),
 			},
 			expectedStatus: []*v1.CapacityBufferStatus{
-				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+				testutil.GetBufferStatus(&v1.LocalObjectRef{Name: "capacitybuffer-buffer1-uid-managed-pod-template"}, ptr.To[int32](2), ptr.To[int64](0), nil, testutil.GetConditionReady()),
+			},
+			expectedNumberOfErrors: 0,
+		},
+		{
+			name: "Skips terminating scalableRef buffer",
+			buffers: []*v1.CapacityBuffer{
+				func() *v1.CapacityBuffer {
+					now := metav1.NewTime(time.Unix(1700000000, 0))
+					b := getTestBufferWithScalableAttributes("terminating-scalable", &v1.ScalableRef{
+						Name:     "replicaSet1",
+						Kind:     "ReplicaSet",
+						APIGroup: "apps",
+					}, nil, new(int32(2)))
+					b.DeletionTimestamp = &now
+					return b
+				}(),
+			},
+			expectedStatus: []*v1.CapacityBufferStatus{
+				testutil.GetBufferStatus(nil, nil, nil, nil, nil),
 			},
 			expectedNumberOfErrors: 0,
 		},
@@ -275,6 +298,57 @@ func TestScalableObjectsTranslator(t *testing.T) {
 	}
 }
 
+func TestScalableObjectsTranslator_SkipsAdoptionWhenLiveBufferDeleting(t *testing.T) {
+	now := metav1.NewTime(time.Unix(1700000000, 0))
+	managedName := "capacitybuffer-b1-uid-managed-pod-template"
+	replicaSet := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "replicaSet1",
+			Namespace: defaultNamespace,
+		},
+		Spec: appsv1.ReplicaSetSpec{
+			Replicas: new(int32(2)),
+		},
+	}
+	unownedManaged := testutil.NewPodTemplate(testutil.WithPodTemplateName(managedName))
+	scalableRef := &v1.ScalableRef{Name: "replicaSet1", Kind: "ReplicaSet", APIGroup: "apps"}
+	liveDeleting := getTestBufferWithScalableAttributes("b1", scalableRef, nil, new(int32(2)))
+	liveDeleting.DeletionTimestamp = &now
+
+	fakeBuffers := buffersfake.NewSimpleClientset(liveDeleting)
+	fakeK8s := fakeclient.NewSimpleClientset(replicaSet, unownedManaged)
+	cbClient, err := cbclient.NewCapacityBufferClientFromClients(fakeBuffers, fakeK8s, nil, nil)
+	if err != nil {
+		t.Fatalf("NewCapacityBufferClientFromClients() unexpected error: %v", err)
+	}
+	fakeK8s.ClearActions()
+
+	staleCached := getTestBufferWithScalableAttributes("b1", scalableRef, nil, new(int32(2)))
+	staleCached.Status = *testutil.GetBufferStatus(
+		&v1.LocalObjectRef{Name: managedName},
+		new(int32(2)),
+		new(int64(1)),
+		new(capacitybuffer.ActiveProvisioningStrategy),
+		testutil.GetConditionReady(),
+	)
+
+	translator := NewDefaultScalableObjectsTranslator(cbClient, fakepods.NewDefaultingResolver())
+	if errs := translator.Translate([]*v1.CapacityBuffer{staleCached}); len(errs) != 0 {
+		t.Fatalf("Translate() unexpected errors: %v", errs)
+	}
+	if !meta.IsStatusConditionPresentAndEqual(staleCached.Status.Conditions, capacitybuffer.ReadyForProvisioningCondition, metav1.ConditionTrue) {
+		t.Errorf("Translate() unexpectedly modified status conditions: %+v", staleCached.Status.Conditions)
+	}
+	if diff := cmp.Diff(&v1.LocalObjectRef{Name: managedName}, staleCached.Status.PodTemplateRef); diff != "" {
+		t.Errorf("Translate() unexpectedly modified status.podTemplateRef (-want +got):\n%s", diff)
+	}
+	for _, action := range fakeK8s.Actions() {
+		if action.GetVerb() == "update" || action.GetVerb() == "create" {
+			t.Errorf("Translate() performed unexpected write action: %+v", action)
+		}
+	}
+}
+
 func getTestBufferWithScalableAttributesAndLimits(bufferName string, scalableRef *v1.ScalableRef, percentage *int32, replicas *int32, limits *v1.ResourceList) *v1.CapacityBuffer {
 	buffer := getTestBufferWithScalableAttributes(bufferName, scalableRef, percentage, replicas)
 	buffer.Spec.Limits = limits
@@ -285,6 +359,7 @@ func getTestBufferWithScalableAttributes(bufferName string, scalableRef *v1.Scal
 	buffer := &v1.CapacityBuffer{}
 	buffer.Name = bufferName
 	buffer.Namespace = defaultNamespace
+	buffer.UID = types.UID(bufferName + "-uid")
 	buffer.Spec.ScalableRef = scalableRef
 	buffer.Spec.Percentage = percentage
 	buffer.Spec.Replicas = replicas

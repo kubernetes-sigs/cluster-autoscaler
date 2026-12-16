@@ -18,6 +18,7 @@ package translators
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -44,12 +45,17 @@ func NewPodTemplateBufferTranslator(client *cbclient.CapacityBufferClient, resol
 // Translate translates buffers podTemplateRef specs to fill their status.
 func (t *podTemplateBufferTranslator) Translate(buffers []*v1.CapacityBuffer) []error {
 	var errs []error
-	var podTemplateRef *v1.LocalObjectRef
 	for _, buffer := range buffers {
-		if !isPodTemplateBasedBuffer(buffer) {
+		if !isPodTemplateBasedBuffer(buffer) || buffer.DeletionTimestamp != nil {
 			continue
 		}
-		podTemplateRef = buffer.Spec.PodTemplateRef
+		podTemplateRef := buffer.Spec.PodTemplateRef
+		if common.HasManagedPodTemplateName(podTemplateRef.Name) {
+			conditionErr := fmt.Errorf("podTemplateRef %q cannot reference a CapacityBuffer-managed pod template", podTemplateRef.Name)
+			common.SetBufferAsNotReadyForProvisioning(buffer, nil, nil, nil, buffer.Spec.ProvisioningStrategy, conditionErr)
+			continue
+		}
+
 		sourcePodTemplate, err := t.client.GetPodTemplate(buffer.Namespace, podTemplateRef.Name)
 		if err != nil {
 			common.SetBufferAsNotReadyForProvisioning(buffer, nil, nil, nil, buffer.Spec.ProvisioningStrategy, err)
@@ -59,6 +65,9 @@ func (t *podTemplateBufferTranslator) Translate(buffers []*v1.CapacityBuffer) []
 
 		managedPodTemplate, err := t.ensureManagedPodTemplate(context.TODO(), buffer, sourcePodTemplate)
 		if err != nil {
+			if errors.Is(err, errBufferNotActive) {
+				continue
+			}
 			errs = append(errs, err)
 			common.SetBufferAsNotReadyForProvisioning(buffer, nil, nil, nil, buffer.Spec.ProvisioningStrategy, err)
 			continue
@@ -85,10 +94,9 @@ func (t *podTemplateBufferTranslator) ensureManagedPodTemplate(ctx context.Conte
 	}
 
 	newSpec := getPodTemplateSpecFromPod(fakePod)
-	targetPodTemplate := getPodTemplateFromSpec(newSpec, buffer)
-	managedPodTemplate, err := t.client.EnsurePodTemplate(ctx, targetPodTemplate)
+	managedPodTemplate, err := ensureManagedPodTemplate(ctx, t.client, buffer, newSpec)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create or update managed pod template: %v", err)
+		return nil, fmt.Errorf("failed to create or update managed pod template: %w", err)
 	}
 
 	return managedPodTemplate, nil
