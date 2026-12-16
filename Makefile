@@ -94,7 +94,8 @@ e2e-install-ca: image-kwok
 		--set extraArgs.enable-csi-node-aware-scheduling=false \
 		--set extraArgs.capacity-buffer-controller-enabled=true \
 		--set extraArgs.capacity-buffer-pod-injection-enabled=true \
-		--set extraArgs.bypassed-scheduler-names=non-existing-bypassed-scheduler
+		--set extraArgs.bypassed-scheduler-names=non-existing-bypassed-scheduler \
+		--set-file templateResourceSlices=test/e2e/testdata/dra-template-slice.yaml
 
 .PHONY: e2e-teardown
 e2e-teardown:

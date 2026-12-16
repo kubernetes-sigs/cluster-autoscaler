@@ -1,0 +1,25 @@
+# The DRA devices of a node in testCfg.DRANodeGroup (kind-worker2).
+#
+# The Makefile passes this file to the kwok chart as templateResourceSlices, so Cluster Autoscaler
+# simulates these devices for a node it has not created yet. The DRA tests read the same file and
+# publish a copy of its devices for every node Cluster Autoscaler creates in the group.
+apiVersion: resource.k8s.io/v1
+kind: ResourceSlice
+metadata:
+  name: kind-worker2-dra
+spec:
+  driver: dra.e2e.example.com
+  nodeName: kind-worker2
+  pool:
+    name: kind-worker2-pool
+    generation: 1
+    resourceSliceCount: 1
+  devices:
+  - name: dev-0
+    attributes:
+      model:
+        string: gpu-a
+  - name: dev-1
+    attributes:
+      model:
+        string: gpu-a

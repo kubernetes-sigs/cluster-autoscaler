@@ -24,6 +24,7 @@ By default, the E2E suite runs against a local Kind cluster backed by the KWOK (
   - Node group label: `kwok-nodegroup: kind-worker`
   - Node taint: `kwok-provider=true:NoSchedule`
   - Simulated node capacity / allocatable resources: `cpu: "12"` and `memory: 32781516Ki` (`~32Gi`), matching `KwokTestConfig()` in [`config.go`](./config.go).
+- DRA node group (`kind-worker2`, `DRANodeGroup` in [`config.go`](./config.go)): the Makefile passes [`testdata/dra-template-slice.yaml`](./testdata/dra-template-slice.yaml) to the chart as `templateResourceSlices`, so the template node advertises those devices. The group starts empty and Cluster Autoscaler plans DRA scale-ups from zero from the template. KWOK nodes have no DRA driver, so the DRA tests publish the same devices for every node Cluster Autoscaler creates.
 
 ## Running E2E Tests with KWOK (`Makefile`)
 

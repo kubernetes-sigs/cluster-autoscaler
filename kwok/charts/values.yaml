@@ -7,6 +7,11 @@ tolerations: []
 
 extraArgs: {}
 
+# DRA ResourceSlices advertised by the template nodes, as YAML documents or a List. Each one is
+# attached to the template node named by its spec.nodeName. Optional: leave empty if no workload
+# uses DRA. See pkg/cloudprovider/kwok/README.md.
+templateResourceSlices: ""
+
 commonLabels:
   app: cluster-autoscaler
   k8s-app: cluster-autoscaler
