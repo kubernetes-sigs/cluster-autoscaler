@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	apiv1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/rand"
 	klog "k8s.io/klog/v2"
@@ -226,8 +227,14 @@ func (nodeGroup *NodeGroup) Nodes(ctx context.Context) ([]cloudprovider.Instance
 
 // TemplateNodeInfo returns a node template for this node group.
 func (nodeGroup *NodeGroup) TemplateNodeInfo(ctx context.Context) (*framework.NodeInfo, error) {
+	// Copy the slices: the estimator sanitizes them per simulated node (renaming
+	// the pool), and the template must survive that to be reusable.
+	var slices []*resourceapi.ResourceSlice
+	for _, slice := range nodeGroup.resourceSlices {
+		slices = append(slices, slice.DeepCopy())
+	}
 	// Return a copy so that callers can't mutate the node group template.
-	nodeInfo := framework.NewNodeInfo(nodeGroup.nodeTemplate.DeepCopy(), nil, framework.NewPodInfo(cloudprovider.BuildKubeProxy(nodeGroup.Id()), nil))
+	nodeInfo := framework.NewNodeInfo(nodeGroup.nodeTemplate.DeepCopy(), slices, framework.NewPodInfo(cloudprovider.BuildKubeProxy(nodeGroup.Id()), nil))
 	return nodeInfo, nil
 }
 

@@ -83,6 +83,12 @@ Replace `template-nodes.yaml` with the path to your template nodes file.
 
 If you are using your template nodes in the `kwok-provider-templates` ConfigMap, make sure you have set the correct value for `nodegroups.fromNodeLabelKey`/`nodegroups.fromNodeAnnotationKey`. Not doing so will make CA not scale up nodes (it won't throw any error either).
 
+If your workloads use Dynamic Resource Allocation (DRA), add the `ResourceSlice`s a node of each node group would publish under the optional `resourceSlices` key of the same ConfigMap, either as separate YAML documents or as a `List`. Each `ResourceSlice` is attached to the template node whose name matches its `spec.nodeName`:
+```shell
+kubectl create configmap kwok-provider-templates --from-file=templates=template-nodes.yaml --from-file=resourceSlices=template-slices.yaml
+```
+CA builds a node group's template from one of its ready nodes when it has one, and only falls back to the kwok provider's template when it doesn't, for example when scaling from zero. Without these `ResourceSlice`s that template advertises no devices, so CA never scales such a node group up for a pod with a `ResourceClaim`. kwok nodes have no kubelet and no DRA driver, so the `ResourceSlice`s of the nodes the provider actually creates still have to be published by something else, for example your test harness.
+
 If you want to use dynamic template nodes,
 
 Set `readNodesFrom` in `kwok-provider-config` ConfigMap to `cluster`. This tells the kwok provider to use live nodes from the cluster as template nodes.

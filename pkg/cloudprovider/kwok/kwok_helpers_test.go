@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -790,10 +791,158 @@ func TestCreateNodegroupsFromTemplateWithoutAnnotations(t *testing.T) {
 
 	var ngs []*NodeGroup
 	assert.NotPanics(t, func() {
-		ngs = createNodegroups(nodes, &fake.Clientset{}, kc, testNodeLister, newTestAllNodeLister(nil))
+		ngs = createNodegroups(nodes, nil, &fake.Clientset{}, kc, testNodeLister, newTestAllNodeLister(nil))
 	})
 	assert.Len(t, ngs, 1)
 	assert.Equal(t, "ng1", ngs[0].Id())
 	assert.Equal(t, "fake", ngs[0].nodeTemplate.GetAnnotations()[KwokManagedAnnotation])
 	assert.Equal(t, "ng1", ngs[0].nodeTemplate.GetAnnotations()[NGNameAnnotation])
+}
+
+const resourceSlicesMultiDoc = `
+apiVersion: resource.k8s.io/v1
+kind: ResourceSlice
+metadata:
+  name: gpu-ng1
+spec:
+  nodeName: node1
+  driver: gpu.example.com
+  pool:
+    name: node1
+    resourceSliceCount: 1
+  devices:
+  - name: gpu-0
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceSlice
+metadata:
+  name: nic-ng1
+spec:
+  nodeName: node1
+  driver: nic.example.com
+  pool:
+    name: node1
+    resourceSliceCount: 1
+  devices:
+  - name: nic-0
+`
+
+const resourceSlicesList = `
+apiVersion: v1
+kind: List
+items:
+- apiVersion: resource.k8s.io/v1
+  kind: ResourceSlice
+  metadata:
+    name: gpu-ng1
+  spec:
+    nodeName: node1
+    driver: gpu.example.com
+    pool:
+      name: node1
+      resourceSliceCount: 1
+    devices:
+    - name: gpu-0
+- apiVersion: resource.k8s.io/v1
+  kind: ResourceSlice
+  metadata:
+    name: gpu-ng2
+  spec:
+    nodeName: node2
+    driver: gpu.example.com
+    pool:
+      name: node2
+      resourceSliceCount: 1
+    devices:
+    - name: gpu-0
+`
+
+const resourceSliceWithoutNodeName = `
+apiVersion: resource.k8s.io/v1
+kind: ResourceSlice
+metadata:
+  name: gpu-shared
+spec:
+  allNodes: true
+  driver: gpu.example.com
+  pool:
+    name: shared
+    resourceSliceCount: 1
+  devices:
+  - name: gpu-0
+`
+
+func TestLoadResourceSliceTemplatesFromConfigMap(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "kube-system")
+	for name, tc := range map[string]struct {
+		data       map[string]string
+		wantSlices []string
+		wantErr    bool
+	}{
+		"no resourceSlices key": {
+			data: map[string]string{templatesKey: testTemplates},
+		},
+		"multiple documents": {
+			data:       map[string]string{resourceSlicesKey: resourceSlicesMultiDoc},
+			wantSlices: []string{"gpu-ng1", "nic-ng1"},
+		},
+		"List": {
+			data:       map[string]string{resourceSlicesKey: resourceSlicesList},
+			wantSlices: []string{"gpu-ng1", "gpu-ng2"},
+		},
+		"not a ResourceSlice": {
+			data:    map[string]string{resourceSlicesKey: multipleNodes},
+			wantErr: true,
+		},
+		"ResourceSlice without spec.nodeName": {
+			data:    map[string]string{resourceSlicesKey: resourceSliceWithoutNodeName},
+			wantErr: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeClient := &fake.Clientset{}
+			fakeClient.AddReactor("get", "configmaps", func(action core.Action) (bool, runtime.Object, error) {
+				return true, &apiv1.ConfigMap{Data: tc.data}, nil
+			})
+
+			slices, err := LoadResourceSliceTemplatesFromConfigMap(defaultTemplatesConfigName, fakeClient)
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			var gotSlices []string
+			for _, slice := range slices {
+				gotSlices = append(gotSlices, slice.Name)
+			}
+			assert.Equal(t, tc.wantSlices, gotSlices)
+		})
+	}
+}
+
+func TestCreateNodegroupsAttachesResourceSlicesByNodeName(t *testing.T) {
+	kc := &KwokProviderConfig{
+		status: &GroupingConfig{groupNodesBy: groupNodesByLabel, key: "kwok-nodegroup"},
+	}
+	nodes := []*apiv1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "node1", Labels: map[string]string{"kwok-nodegroup": "ng1"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "node2", Labels: map[string]string{"kwok-nodegroup": "ng2"}}},
+	}
+	sliceFor := func(name, nodeName string) *resourceapi.ResourceSlice {
+		return &resourceapi.ResourceSlice{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       resourceapi.ResourceSliceSpec{NodeName: &nodeName},
+		}
+	}
+	slices := []*resourceapi.ResourceSlice{sliceFor("gpu-ng1", "node1"), sliceFor("nic-ng1", "node1")}
+
+	ngs := createNodegroups(nodes, slices, &fake.Clientset{}, kc, testNodeLister, newTestAllNodeLister(nil))
+
+	gotSlices := map[string][]string{}
+	for _, ng := range ngs {
+		for _, slice := range ng.resourceSlices {
+			gotSlices[ng.Id()] = append(gotSlices[ng.Id()], slice.Name)
+		}
+	}
+	assert.Equal(t, map[string][]string{"ng1": {"gpu-ng1", "nic-ng1"}}, gotSlices)
 }

@@ -29,6 +29,7 @@ import (
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 
 	apiv1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
@@ -41,6 +42,7 @@ import (
 
 const (
 	templatesKey               = "templates"
+	resourceSlicesKey          = "resourceSlices"
 	defaultTemplatesConfigName = "kwok-provider-templates"
 )
 
@@ -139,8 +141,85 @@ func LoadNodeTemplatesFromConfigMap(configMapName string,
 	return nodeTemplates, nil
 }
 
-func createNodegroups(nodes []*apiv1.Node, kubeClient kubernetes.Interface, kc *KwokProviderConfig, initCustomLister listerFn,
+// LoadResourceSliceTemplatesFromConfigMap reads the optional 'resourceSlices'
+// key of the templates ConfigMap. Each ResourceSlice is attached to the node
+// template whose name matches its spec.nodeName, which is how a node group
+// learns what devices its nodes advertise.
+//
+// The key is optional: a provider config without it behaves exactly as before,
+// so this cannot break an existing non-DRA setup.
+func LoadResourceSliceTemplatesFromConfigMap(configMapName string,
+	kubeClient kubernetes.Interface) ([]*resourceapi.ResourceSlice, error) {
+	currentNamespace := getCurrentNamespace()
+
+	c, err := kubeClient.CoreV1().ConfigMaps(currentNamespace).Get(context.Background(), configMapName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get configmap '%s': %v", configMapName, err)
+	}
+	if c.Data[resourceSlicesKey] == "" {
+		return nil, nil
+	}
+
+	scheme := runtime.NewScheme()
+	if err := clientscheme.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("failed to add client types to the scheme: %w", err)
+	}
+	decoder := serializer.NewCodecFactory(scheme).UniversalDeserializer()
+
+	slices := []*resourceapi.ResourceSlice{}
+	addSlice := func(obj runtime.Object) error {
+		slice, ok := obj.(*resourceapi.ResourceSlice)
+		if !ok {
+			return fmt.Errorf("'%s' contains a %T, want a ResourceSlice", resourceSlicesKey, obj)
+		}
+		if slice.Spec.NodeName == nil || *slice.Spec.NodeName == "" {
+			return fmt.Errorf("ResourceSlice '%s' has no spec.nodeName, so it cannot be matched to a node template", slice.GetName())
+		}
+		slices = append(slices, slice)
+		return nil
+	}
+
+	// Accept the same two layouts as the 'templates' key: a stream of YAML documents, or a List.
+	multiDocReader := yaml.NewYAMLReader(bufio.NewReader(strings.NewReader(c.Data[resourceSlicesKey])))
+	for {
+		buf, err := multiDocReader.Read()
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, err
+		}
+		obj, _, err := decoder.Decode(buf, nil, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode a ResourceSlice in '%s': %v", resourceSlicesKey, err)
+		}
+
+		list, ok := obj.(*apiv1.List)
+		if !ok {
+			if err := addSlice(obj); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		for _, item := range list.Items {
+			itemObj, _, err := decoder.Decode(item.Raw, nil, nil)
+			if err != nil {
+				return nil, fmt.Errorf("failed to decode a ResourceSlice in '%s': %v", resourceSlicesKey, err)
+			}
+			if err := addSlice(itemObj); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return slices, nil
+}
+
+func createNodegroups(nodes []*apiv1.Node, slices []*resourceapi.ResourceSlice, kubeClient kubernetes.Interface, kc *KwokProviderConfig, initCustomLister listerFn,
 	allNodeLister v1lister.NodeLister) []*NodeGroup {
+	slicesByNode := map[string][]*resourceapi.ResourceSlice{}
+	for _, slice := range slices {
+		slicesByNode[*slice.Spec.NodeName] = append(slicesByNode[*slice.Spec.NodeName], slice)
+	}
 	ngs := map[string]*NodeGroup{}
 
 	// note: not using _, node := range nodes here because it leads to unexpected behavior
@@ -168,6 +247,7 @@ func createNodegroups(nodes []*apiv1.Node, kubeClient kubernetes.Interface, kc *
 		}
 
 		ng := parseAnnotations(nodes[i], kc)
+		ng.resourceSlices = slicesByNode[nodes[i].GetName()]
 		ng.name = ngName
 		sanitizeNode(nodes[i])
 		prepareNode(nodes[i], ng.name)
