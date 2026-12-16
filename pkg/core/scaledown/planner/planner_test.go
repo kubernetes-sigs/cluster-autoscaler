@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/strategy"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/strategy/dimensions"
 	"sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 
@@ -507,8 +508,7 @@ func TestUpdateClusterState(t *testing.T) {
 			clustersnapshot.InitializeClusterSnapshotOrDie(t, autoscalingCtx.ClusterSnapshot, tc.nodes, tc.pods)
 			deleteOptions := options.NodeDeleteOptions{}
 			factory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{CustomResourcesProcessor: processors.CustomResourcesProcessor, QuotaProvider: resourcequotas.NewCloudMinProvider(provider)})
-			sdStrategy, _ := strategy.NewStrategy("")
-			p := New(&autoscalingCtx, processors, deleteOptions, nil, factory, sdStrategy)
+			p := New(&autoscalingCtx, processors, deleteOptions, nil, factory)
 			p.eligibilityChecker = &fakeEligibilityChecker{eligible: asMap(tc.eligible)}
 			if tc.isSimulationTimeout {
 				autoscalingCtx.ScaleDownSimulationTimeout = 1 * time.Second
@@ -701,8 +701,7 @@ func TestUpdateClusterStatUnneededNodesLimit(t *testing.T) {
 			clustersnapshot.InitializeClusterSnapshotOrDie(t, autoscalingCtx.ClusterSnapshot, nodes, nil)
 			deleteOptions := options.NodeDeleteOptions{}
 			factory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{CustomResourcesProcessor: processors.CustomResourcesProcessor, QuotaProvider: resourcequotas.NewCloudMinProvider(provider)})
-			sdStrategy, _ := strategy.NewStrategy("")
-			p := New(&autoscalingCtx, processors, deleteOptions, nil, factory, sdStrategy)
+			p := New(&autoscalingCtx, processors, deleteOptions, nil, factory)
 			p.eligibilityChecker = &fakeEligibilityChecker{eligible: asMap(nodeNames(nodes))}
 			p.minUpdateInterval = tc.updateInterval
 			p.unneededNodes.Update(context.Background(), &autoscalingCtx, previouslyUnneeded, time.Now())
@@ -833,8 +832,7 @@ func TestNewPlannerWithExistingDeletionCandidateNodes(t *testing.T) {
 
 			deleteOptions := options.NodeDeleteOptions{}
 			factory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{CustomResourcesProcessor: processors.CustomResourcesProcessor, QuotaProvider: resourcequotas.NewCloudMinProvider(provider)})
-			sdStrategy, _ := strategy.NewStrategy("")
-			p := New(&autoscalingCtx, processors, deleteOptions, nil, factory, sdStrategy)
+			p := New(&autoscalingCtx, processors, deleteOptions, nil, factory)
 
 			p.unneededNodes.AsList()
 		})
@@ -1098,8 +1096,7 @@ func TestNodesToDelete(t *testing.T) {
 			clustersnapshot.InitializeClusterSnapshotOrDie(t, autoscalingCtx.ClusterSnapshot, allNodes, nil)
 			deleteOptions := options.NodeDeleteOptions{}
 			factory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{CustomResourcesProcessor: processors.CustomResourcesProcessor, QuotaProvider: resourcequotas.NewCloudMinProvider(provider)})
-			sdStrategy, _ := strategy.NewStrategy("")
-			p := New(&autoscalingCtx, processors, deleteOptions, nil, factory, sdStrategy)
+			p := New(&autoscalingCtx, processors, deleteOptions, nil, factory)
 			p.latestUpdate = time.Now()
 
 			if tc.minLimits != nil {
@@ -1279,8 +1276,7 @@ func TestAtomicScaleDownNodeNilGroup(t *testing.T) {
 
 	deleteOptions := options.NodeDeleteOptions{}
 	factory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{CustomResourcesProcessor: processors.CustomResourcesProcessor, QuotaProvider: resourcequotas.NewCloudMinProvider(provider)})
-	sdStrategy, _ := strategy.NewStrategy("")
-	p := New(&autoscalingCtx, processors, deleteOptions, nil, factory, sdStrategy)
+	p := New(&autoscalingCtx, processors, deleteOptions, nil, factory)
 
 	node := &simulator.NodeToBeRemoved{
 		Node: n1,
@@ -1311,17 +1307,20 @@ func newStrategyTestPlanner(t *testing.T, nodes []*apiv1.Node, pods []*apiv1.Pod
 	t.Helper()
 	registry := kube_util.NewListerRegistry(nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	provider := testprovider.NewTestCloudProviderBuilder().Build()
-	autoscalingOpts := config.AutoscalingOptions{}
+	autoscalingOpts := config.AutoscalingOptions{
+		ScaleDownStrategy: sdStrategy,
+	}
 	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(autoscalingOpts)
 	autoscalingCtx, err := NewScaleTestAutoscalingContext(autoscalingOpts, &fake.Clientset{}, registry, provider, nil, nil, templateNodeInfoRegistry)
 	assert.NoError(t, err)
 	clustersnapshot.InitializeClusterSnapshotOrDie(t, autoscalingCtx.ClusterSnapshot, nodes, pods)
 	factory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{CustomResourcesProcessor: processors.CustomResourcesProcessor, QuotaProvider: resourcequotas.NewCloudMinProvider(provider)})
-	p := New(&autoscalingCtx, processors, options.NodeDeleteOptions{}, nil, factory, sdStrategy)
+	p := New(&autoscalingCtx, processors, options.NodeDeleteOptions{}, nil, factory)
 	return p
 }
 
 func TestRankNodes(t *testing.T) {
+	dimensions.RegisterDefaults()
 	utilizationStrategy, err := strategy.NewStrategy("Utilization=1")
 	assert.NoError(t, err)
 	emptyStrategy, err := strategy.NewStrategy("")
@@ -1405,7 +1404,7 @@ func TestRankNodes(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newStrategyTestPlanner(t, nodes, pods, tc.sdStrategy)
-			if diff := cmp.Diff(tc.want, p.rankNodes(tc.input)); diff != "" {
+			if diff := cmp.Diff(tc.want, p.rankNodes(GetTestContext(t), tc.input)); diff != "" {
 				t.Errorf("rankNodes(%v) mismatch (-want +got):\n%s", tc.input, diff)
 			}
 		})

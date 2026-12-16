@@ -14,18 +14,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package strategy
+package dimensions
 
 import (
 	"time"
 
 	apiv1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/strategy"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/utilization"
 )
 
-func init() {
-	RegisterDimension(NewUtilizationDimension())
+// RegisterDefaults registers all built-in scoring dimensions with the strategy registry.
+// Once there are multiple dimensions, possible to move to shared dimensions.go in dimensions package.
+func RegisterDefaults() {
+	strategy.RegisterDimension(NewUtilizationDimension())
 }
 
 // UtilizationDimension is a Strategy Dimension that scores nodes based on their CPU resource utilization.
@@ -50,11 +53,11 @@ func (d *UtilizationDimension) Score(nodeInfo *framework.NodeInfo) (float64, err
 		return 0, err
 	}
 	util := rawUtil * 100
-	if util < MinDimensionScore {
-		util = MinDimensionScore
+	if util < strategy.MinDimensionScore {
+		util = strategy.MinDimensionScore
 	}
-	if util > MaxDimensionScore {
-		util = MaxDimensionScore
+	if util > strategy.MaxDimensionScore {
+		util = strategy.MaxDimensionScore
 	}
-	return MaxDimensionScore - util, nil
+	return strategy.MaxDimensionScore - util, nil
 }

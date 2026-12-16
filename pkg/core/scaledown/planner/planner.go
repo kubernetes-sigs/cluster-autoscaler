@@ -80,11 +80,10 @@ type Planner struct {
 	scaleDownSetProcessor nodes.ScaleDownSetProcessor
 	scaleDownContext      *nodes.ScaleDownContext
 	maxNodeSkipEvalTime   *nodeevaltracker.MaxNodeSkipEvalTime
-	scaleDownStrategy     *strategy.Strategy
 }
 
 // New creates a new Planner object.
-func New(autoscalingCtx *ca_context.AutoscalingContext, processors *processors.AutoscalingProcessors, deleteOptions options.NodeDeleteOptions, drainabilityRules rules.Rules, quotasTrackerFactory *resourcequotas.TrackerFactory, sdStrategy *strategy.Strategy) *Planner {
+func New(autoscalingCtx *ca_context.AutoscalingContext, processors *processors.AutoscalingProcessors, deleteOptions options.NodeDeleteOptions, drainabilityRules rules.Rules, quotasTrackerFactory *resourcequotas.TrackerFactory) *Planner {
 	minUpdateInterval := autoscalingCtx.NodeGroupDefaults.ScaleDownUnneededTime
 	if minUpdateInterval == 0*time.Nanosecond {
 		minUpdateInterval = 1 * time.Nanosecond
@@ -116,7 +115,6 @@ func New(autoscalingCtx *ca_context.AutoscalingContext, processors *processors.A
 		scaleDownContext:      nodes.NewDefaultScaleDownContext(),
 		minUpdateInterval:     minUpdateInterval,
 		maxNodeSkipEvalTime:   maxNodeSkipEvalTime,
-		scaleDownStrategy:     sdStrategy,
 	}
 }
 
@@ -293,31 +291,33 @@ func (p *Planner) injectPods(pods []*apiv1.Pod) error {
 
 // rankNodes scores, normalizes, weights, totals and sorts candidates based on provided Strategy
 // If any error occurs, original unsorted unneededNodes slice is returned.
-func (p *Planner) rankNodes(unneededNodes []string) []string {
-	if p.scaleDownStrategy == nil || len(p.scaleDownStrategy.Dimensions) == 0 {
+func (p *Planner) rankNodes(ctx context.Context, unneededNodes []string) []string {
+	logger := klog.FromContext(ctx)
+	sdStrategy := p.autoscalingCtx.ScaleDownStrategy
+	if sdStrategy == nil || len(sdStrategy.Dimensions) == 0 {
 		return unneededNodes
 	}
-	rs := strategy.NewRankingSession(p.scaleDownStrategy)
+	rs := strategy.NewRankingSession(sdStrategy)
 	for _, nodeName := range unneededNodes {
 		nodeInfo, err := p.autoscalingCtx.ClusterSnapshot.GetNodeInfo(nodeName)
 		if err != nil {
-			klog.Errorf("error getting node info for scoring, returning original unneededNodes slice; err: %s", err.Error())
+			logger.Error(err, "error getting node info for scoring, returning original unneededNodes slice", "node", nodeName)
 			return unneededNodes
 		}
 		err = rs.ScoreNode(nodeInfo)
 		if err != nil {
-			klog.Errorf("error scoring nodes, returning original unneededNodes slice; err: %s", err.Error())
+			logger.Error(err, "error scoring nodes, returning original unneededNodes slice")
 			return unneededNodes
 		}
 	}
 	err := rs.Normalize()
 	if err != nil {
-		klog.Errorf("error normalizing scores, returning original unneededNodes slice; err: %s", err.Error())
+		logger.Error(err, "error normalizing scores, returning original unneededNodes slice")
 		return unneededNodes
 	}
 	err = rs.WeightTotal()
 	if err != nil {
-		klog.Errorf("error weighting and totaling scores, returning original unneededNodes slice; err: %s", err.Error())
+		logger.Error(err, "error weighting and totaling scores, returning original unneededNodes slice")
 		return unneededNodes
 	}
 	unneededNodes = rs.Sort(unneededNodes)
@@ -341,7 +341,7 @@ func (p *Planner) categorizeNodes(ctx context.Context, podDestinations map[strin
 	timer := time.NewTimer(p.autoscalingCtx.ScaleDownSimulationTimeout)
 	var skippedNodes []string
 
-	currentlyUnneededNodeNames = p.rankNodes(currentlyUnneededNodeNames)
+	currentlyUnneededNodeNames = p.rankNodes(ctx, currentlyUnneededNodeNames)
 
 	for i, node := range currentlyUnneededNodeNames {
 		if timedOut(timer) {

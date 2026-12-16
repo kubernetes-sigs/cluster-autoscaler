@@ -24,6 +24,8 @@ import (
 	"k8s.io/klog/v2"
 	kubelet_config "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/strategy"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/strategy/dimensions"
 	"sigs.k8s.io/cluster-autoscaler/pkg/estimator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/expander"
 
@@ -243,10 +245,10 @@ func TestAutoscalingFlagsAllPossible(t *testing.T) {
 				}
 			},
 		},
-		"ScaleDownStrategy_NotProvided_DefaultsToEmpty": {
+		"ScaleDownStrategy_NotProvided_DefaultsToNil": {
 			Flags: []string{},
 			Validate: func(t *testing.T, opts config.AutoscalingOptions) {
-				assert.Equal(t, "", opts.ScaleDownStrategy)
+				assert.Nil(t, opts.ScaleDownStrategy)
 			},
 		},
 		"ScaleDownStrategy_SingleDimension": {
@@ -254,15 +256,11 @@ func TestAutoscalingFlagsAllPossible(t *testing.T) {
 				"--scaledown-strategy=Utilization=0.5",
 			},
 			Validate: func(t *testing.T, opts config.AutoscalingOptions) {
-				assert.Equal(t, "Utilization=0.5", opts.ScaleDownStrategy)
-			},
-		},
-		"ScaleDownStrategy_MultipleDimensions_PassedThroughUnparsed": {
-			Flags: []string{
-				"--scaledown-strategy=Utilization=0.3,Other=2",
-			},
-			Validate: func(t *testing.T, opts config.AutoscalingOptions) {
-				assert.Equal(t, "Utilization=0.3,Other=2", opts.ScaleDownStrategy)
+				want := &strategy.Strategy{
+					Dimensions: []strategy.ScoringDimension{dimensions.NewUtilizationDimension()},
+					Weights:    map[string]float64{"Utilization": 0.5},
+				}
+				assert.Equal(t, want, opts.ScaleDownStrategy)
 			},
 		},
 		"MaxStartupTime_Defaulting_MaxInactivityTime": {
@@ -678,6 +676,10 @@ func TestAutoscalingFlagsValidationEdgeCases(t *testing.T) {
 		},
 		"InvalidCoresTotal": {
 			Flags:   []string{"--cores-total=10:5"},
+			WantErr: true,
+		},
+		"InvalidScaleDownStrategyDimension": {
+			Flags:   []string{"--scaledown-strategy=InvalidDimension=0.4"},
 			WantErr: true,
 		},
 	}
