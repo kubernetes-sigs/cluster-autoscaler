@@ -23,112 +23,97 @@ import (
 )
 
 func TestNewStrategy(t *testing.T) {
-	// Register a second dimension for multi-dimension case, dimension registered only within this test
+	// Register dimensions for this test only.
+	utilizationDim := &fakeDimension{name: "Utilization"}
 	fake := &fakeDimension{name: "Fake"}
+	RegisterDimension(utilizationDim)
 	RegisterDimension(fake)
+	defer delete(registeredDimensions, "Utilization")
 	defer delete(registeredDimensions, "Fake")
-	utilizationDim := registeredDimensions["Utilization"]
 
-	testCases := []struct {
+	testCases := map[string]struct {
 		name           string
 		strategyStr    string
 		wantDimensions []ScoringDimension
 		wantWeights    map[string]float64
 		wantErr        bool
 	}{
-		{
-			name:           "empty string disables scoring",
+		"empty string disables scoring": {
 			strategyStr:    "",
 			wantDimensions: []ScoringDimension{},
 			wantWeights:    map[string]float64{},
 		},
-		{
-			name:           "whitespace only disables scoring",
+		"whitespace only disables scoring": {
 			strategyStr:    "   ",
 			wantDimensions: []ScoringDimension{},
 			wantWeights:    map[string]float64{},
 		},
-		{
-			name:           "single dimension",
+		"single dimension": {
 			strategyStr:    "Utilization=1",
 			wantDimensions: []ScoringDimension{utilizationDim},
 			wantWeights:    map[string]float64{"Utilization": 1},
 		},
-		{
-			name:           "whitespace around name and weight is trimmed",
+		"whitespace around name and weight is trimmed": {
 			strategyStr:    " Utilization = 0.5 ",
 			wantDimensions: []ScoringDimension{utilizationDim},
 			wantWeights:    map[string]float64{"Utilization": 0.5},
 		},
-		{
-			name:           "multiple dimensions",
+		"multiple dimensions": {
 			strategyStr:    "Utilization=0.3,Fake=2",
 			wantDimensions: []ScoringDimension{utilizationDim, fake},
 			wantWeights:    map[string]float64{"Utilization": 0.3, "Fake": 2},
 		},
-		{
-			name:        "missing weight",
+		"missing weight": {
 			strategyStr: "Utilization",
 			wantErr:     true,
 		},
-		{
-			name:        "too many equal signs",
+		"too many equal signs": {
 			strategyStr: "Utilization=1=2",
 			wantErr:     true,
 		},
-		{
-			name:        "non-numeric weight",
+		"non-numeric weight": {
 			strategyStr: "Utilization=abc",
 			wantErr:     true,
 		},
-		{
-			name:        "negative weight",
+		"negative weight": {
 			strategyStr: "Utilization=-1",
 			wantErr:     true,
 		},
-		{
-			name:        "zero weight",
+		"zero weight": {
 			strategyStr: "Utilization=0",
 			wantErr:     true,
 		},
-		{
-			name:        "NaN weight",
+		"NaN weight": {
 			strategyStr: "Utilization=NaN",
 			wantErr:     true,
 		},
-		{
-			name:        "infinity weight",
+		"infinity weight": {
 			strategyStr: "Utilization=Inf",
 			wantErr:     true,
 		},
-		{
-			name:        "negative infinity weight",
+		"negative infinity weight": {
 			strategyStr: "Utilization=-Inf",
 			wantErr:     true,
 		},
-		{
-			name:        "unknown dimension",
+		"unknown dimension": {
 			strategyStr: "Unknown=1",
 			wantErr:     true,
 		},
-		{
-			name:        "trailing comma produces empty part",
+		"trailing comma produces empty part": {
 			strategyStr: "Utilization=1,",
 			wantErr:     true,
 		},
-		{
-			name:        "duplicate dimension",
+		"duplicate dimension": {
 			strategyStr: "Utilization=1,Utilization=2",
 			wantErr:     true,
 		},
-		{
-			name:        "duplicate dimension with other dimension in between",
+		"duplicate dimension with other dimension in between": {
 			strategyStr: "Utilization=1,Fake=1,Utilization=1",
 			wantErr:     true,
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
 			s, err := NewStrategy(tc.strategyStr)
 			if tc.wantErr {
 				assert.Error(t, err)

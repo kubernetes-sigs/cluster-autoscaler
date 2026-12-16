@@ -24,6 +24,7 @@ import (
 )
 
 // registeredDimensions is a background Dimension registry.
+// Note: Not concurrency-safe, protect with a mutex if dimensions are registered/read concurrently in the future.
 var registeredDimensions = make(map[string]ScoringDimension)
 
 // RegisterDimension is called by individual Dimensions to register themselves as available.

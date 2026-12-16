@@ -26,6 +26,8 @@ import (
 
 	cloudBuilder "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/builder"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/strategy"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/strategy/dimensions"
 	"sigs.k8s.io/cluster-autoscaler/pkg/estimator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/expander"
 	scheduler_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/scheduler"
@@ -60,6 +62,7 @@ type AutoscalingFlags struct {
 	allowedSchedulers   []string
 	kubeClientQPS       float64
 	schedulerVerbosity  int
+	scaleDownStrategy   string
 	// The AutoscalingOptions struct that will be populated by the flags
 	// as a result of parsing the flags
 	o config.AutoscalingOptions
@@ -257,6 +260,7 @@ func (p *AutoscalingFlags) AddFlags(fs *pflag.FlagSet) {
 			"Priority evictor reuses the concepts of drain logic in kubelet(https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/2712-pod-priority-based-graceful-node-shutdown#migration-from-the-node-graceful-shutdown-feature)."+
 			"Eg. flag usage:  '10000:20,1000:100,0:60'")
 	fs.IntVar(&p.schedulerVerbosity, "scheduler-verbosity", p.schedulerVerbosity, "Specifies the verbosity threshold for logs produced by the scheduler. Should not be greater than -v flag value. If it's set to -1 the scheduler log verbosity will be equal to -v flag value.")
+	fs.StringVar(&p.scaleDownStrategy, "scale-down-strategy", p.scaleDownStrategy, "Scale down priority strategy in the format dimension1=weight1,dimension2=weight2. If empty, scoring is disabled. Experimental: work in progress, not safe for production use yet, enable at your own risk.")
 }
 
 // Options builds AutoscalingOptions from the flags and returns them by value
@@ -318,6 +322,15 @@ func (p *AutoscalingFlags) Options() (config.AutoscalingOptions, error) {
 		return zero, err
 	}
 
+	var scaleDownStrategy *strategy.Strategy
+	if p.scaleDownStrategy != "" {
+		dimensions.RegisterDefaults()
+		scaleDownStrategy, err = strategy.NewStrategy(p.scaleDownStrategy)
+		if err != nil {
+			return zero, fmt.Errorf("failed to parse --scale-down-strategy: %w", err)
+		}
+	}
+
 	maxHealthCheckTimeout := max(p.o.MaxInactivityTime, p.o.MaxFailingTime, p.o.MaxStartupTime)
 	if p.o.MaxStartupTime < maxHealthCheckTimeout {
 		klog.InfoS("--max-startup-time needs to be at least as high as --max-failing-time and --max-inactivity, overriding it to the highest value out of them", "maxStartupTime", maxHealthCheckTimeout)
@@ -349,6 +362,7 @@ func (p *AutoscalingFlags) Options() (config.AutoscalingOptions, error) {
 	p.o.SchedulerConfig = parsedSchedConfig
 	p.o.KubeClientOpts.KubeClientQPS = float32(p.kubeClientQPS)
 	p.o.SchedulerVerbosityOffset = verbosity - p.schedulerVerbosity
+	p.o.ScaleDownStrategy = scaleDownStrategy
 
 	return p.o, nil
 }
