@@ -30,7 +30,7 @@ import (
 )
 
 var (
-	one    = intstr.FromInt(1)
+	one    = intstr.FromInt32(1)
 	label1 = "label-1"
 	label2 = "label-2"
 	pdb1   = &policyv1.PodDisruptionBudget{

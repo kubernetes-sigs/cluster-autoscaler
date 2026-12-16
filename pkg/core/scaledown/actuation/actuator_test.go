@@ -32,7 +32,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1436,7 +1435,7 @@ func runStartDeletionTest(t *testing.T, tc startDeletionTestCase, force bool) {
 			if createAction == nil {
 				return false, nil, nil
 			}
-			eviction := createAction.GetObject().(*policyv1beta1.Eviction)
+			eviction := createAction.GetObject().(*policyv1.Eviction)
 			if eviction == nil {
 				return false, nil, nil
 			}

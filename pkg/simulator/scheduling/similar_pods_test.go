@@ -76,10 +76,10 @@ func TestSimilarPodsScheduling(t *testing.T) {
 	assert.True(t, similarPods.IsSimilarUnschedulable(podInRc1ProjectedVol))
 
 	// A replica in rc1 with a non-projected volume
-	podInRc1FlexVol := BuildTestPod("podInRc1_FlexVol", 500, 1000)
-	podInRc1FlexVol.OwnerReferences = GenerateOwnerReferences(rc1.Name, "ReplicationController", "extensions/v1beta1", rc1.UID)
-	podInRc1FlexVol.Spec.Volumes = []apiv1.Volume{{Name: "volume-mo25i", VolumeSource: apiv1.VolumeSource{FlexVolume: &apiv1.FlexVolumeSource{Driver: "testDriver"}}}}
-	assert.False(t, similarPods.IsSimilarUnschedulable(podInRc1FlexVol))
+	podInRc1CSIVol := BuildTestPod("podInRc1_CSIVol", 500, 1000)
+	podInRc1CSIVol.OwnerReferences = GenerateOwnerReferences(rc1.Name, "ReplicationController", "extensions/v1beta1", rc1.UID)
+	podInRc1CSIVol.Spec.Volumes = []apiv1.Volume{{Name: "volume-mo25i", VolumeSource: apiv1.VolumeSource{CSI: &apiv1.CSIVolumeSource{Driver: "testDriver"}}}}
+	assert.False(t, similarPods.IsSimilarUnschedulable(podInRc1CSIVol))
 
 	// A pod in rc1, but with different requests
 	differentPodInRc1 := BuildTestPod("differentPodInRc1", 1000, 1000)

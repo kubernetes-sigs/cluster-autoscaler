@@ -23,7 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -62,7 +62,7 @@ func TestPriorityEvictor(t *testing.T) {
 		if createAction == nil {
 			return false, nil, nil
 		}
-		eviction := createAction.GetObject().(*policyv1beta1.Eviction)
+		eviction := createAction.GetObject().(*policyv1.Eviction)
 		if eviction == nil {
 			return false, nil, nil
 		}

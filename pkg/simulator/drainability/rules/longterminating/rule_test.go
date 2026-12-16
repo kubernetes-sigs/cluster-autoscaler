@@ -59,7 +59,7 @@ func TestDrainable(t *testing.T) {
 					TerminationGracePeriodSeconds: &zeroGracePeriod,
 				},
 				Status: apiv1.PodStatus{
-					Phase: apiv1.PodUnknown,
+					Phase: apiv1.PodRunning,
 				},
 			},
 			want: drainability.NewUndefinedStatus(),
@@ -76,7 +76,7 @@ func TestDrainable(t *testing.T) {
 					TerminationGracePeriodSeconds: &zeroGracePeriod,
 				},
 				Status: apiv1.PodStatus{
-					Phase: apiv1.PodUnknown,
+					Phase: apiv1.PodRunning,
 				},
 			},
 			want: drainability.NewSkipStatus(),
@@ -93,7 +93,7 @@ func TestDrainable(t *testing.T) {
 					TerminationGracePeriodSeconds: &extendedGracePeriod,
 				},
 				Status: apiv1.PodStatus{
-					Phase: apiv1.PodUnknown,
+					Phase: apiv1.PodRunning,
 				},
 			},
 			want: drainability.NewUndefinedStatus(),
@@ -110,7 +110,7 @@ func TestDrainable(t *testing.T) {
 					TerminationGracePeriodSeconds: &extendedGracePeriod,
 				},
 				Status: apiv1.PodStatus{
-					Phase: apiv1.PodUnknown,
+					Phase: apiv1.PodRunning,
 				},
 			},
 			want: drainability.NewSkipStatus(),

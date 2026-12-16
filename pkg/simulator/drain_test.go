@@ -114,10 +114,10 @@ func TestGetPodsToMove(t *testing.T) {
 			Spec: apiv1.PodSpec{
 				Volumes: []apiv1.Volume{
 					{
-						Name: "my-repo",
+						Name: "my-pvc",
 						VolumeSource: apiv1.VolumeSource{
-							GitRepo: &apiv1.GitRepoVolumeSource{
-								Repository: "my-repo",
+							PersistentVolumeClaim: &apiv1.PersistentVolumeClaimVolumeSource{
+								ClaimName: "my-claim",
 							},
 						},
 					},
@@ -135,7 +135,7 @@ func TestGetPodsToMove(t *testing.T) {
 			},
 			Spec: apiv1.PodSpec{},
 		}
-		one            = intstr.FromInt(1)
+		one            = intstr.FromInt32(1)
 		restrictivePdb = &policyv1.PodDisruptionBudget{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "foobar",
@@ -371,7 +371,7 @@ func TestGetPodsToMove(t *testing.T) {
 				TerminationGracePeriodSeconds: &zeroGracePeriod,
 			},
 			Status: apiv1.PodStatus{
-				Phase: apiv1.PodUnknown,
+				Phase: apiv1.PodRunning,
 			},
 		}
 		extendedGracePeriod                       = int64(6 * 60) // 6 minutes
@@ -388,7 +388,7 @@ func TestGetPodsToMove(t *testing.T) {
 				TerminationGracePeriodSeconds: &extendedGracePeriod,
 			},
 			Status: apiv1.PodStatus{
-				Phase: apiv1.PodUnknown,
+				Phase: apiv1.PodRunning,
 			},
 		}
 		failedPod = &apiv1.Pod{

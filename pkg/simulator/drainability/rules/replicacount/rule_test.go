@@ -78,13 +78,15 @@ func TestDrainable(t *testing.T) {
 	)
 
 	for desc, test := range map[string]struct {
-		desc string
-		pod  *apiv1.Pod
-		rcs  []*apiv1.ReplicationController
-		rss  []*appsv1.ReplicaSet
+		desc            string
+		pod             *apiv1.Pod
+		rcs             []*apiv1.ReplicationController
+		rss             []*appsv1.ReplicaSet
+		minReplicaCount int
 
-		wantReason drain.BlockingPodReason
-		wantError  bool
+		wantReason   drain.BlockingPodReason
+		wantError    bool
+		wantErrorMsg string
 	}{
 		"RC-managed pod": {
 			pod: &apiv1.Pod{
@@ -113,6 +115,23 @@ func TestDrainable(t *testing.T) {
 			rcs:        []*apiv1.ReplicationController{&rc},
 			wantReason: drain.ControllerNotFound,
 			wantError:  true,
+		},
+		"RC-managed pod with too few replicas": {
+			pod: &apiv1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "bar",
+					Namespace:       "default",
+					OwnerReferences: test.GenerateOwnerReferences(rc.Name, "ReplicationController", "core/v1", ""),
+				},
+				Spec: apiv1.PodSpec{
+					NodeName: "node",
+				},
+			},
+			rcs:             []*apiv1.ReplicationController{&rc},
+			minReplicaCount: 6,
+			wantReason:      drain.MinReplicasReached,
+			wantError:       true,
+			wantErrorMsg:    "replication controller for default/bar has too few replicas spec: 5 min: 6",
 		},
 		"DS-managed pod": {
 			pod: &apiv1.Pod{
@@ -304,6 +323,23 @@ func TestDrainable(t *testing.T) {
 			wantReason: drain.ControllerNotFound,
 			wantError:  true,
 		},
+		"RS-managed pod with too few replicas": {
+			pod: &apiv1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "bar",
+					Namespace:       "default",
+					OwnerReferences: test.GenerateOwnerReferences(rs.Name, "ReplicaSet", "apps/v1", ""),
+				},
+				Spec: apiv1.PodSpec{
+					NodeName: "node",
+				},
+			},
+			rss:             []*appsv1.ReplicaSet{&rs},
+			minReplicaCount: 6,
+			wantReason:      drain.MinReplicasReached,
+			wantError:       true,
+			wantErrorMsg:    "replication controller for default/bar has too few replicas spec: 5 min: 6",
+		},
 	} {
 		t.Run(desc, func(t *testing.T) {
 			var err error
@@ -330,9 +366,12 @@ func TestDrainable(t *testing.T) {
 				Listers:   registry,
 				Timestamp: testTime,
 			}
-			status := New(0).Drainable(drainCtx, test.pod, nil)
+			status := New(test.minReplicaCount).Drainable(drainCtx, test.pod, nil)
 			assert.Equal(t, test.wantReason, status.BlockingReason)
 			assert.Equal(t, test.wantError, status.Error != nil)
+			if test.wantErrorMsg != "" {
+				assert.EqualError(t, status.Error, test.wantErrorMsg)
+			}
 		})
 	}
 }

@@ -23,7 +23,7 @@ import (
 	"time"
 
 	apiv1 "k8s.io/api/core/v1"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
+	policyv1 "k8s.io/api/policy/v1"
 	kube_errors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
@@ -242,7 +242,7 @@ func (e Evictor) evictPod(ctx context.Context, autoscalingCtx *ca_context.Autosc
 	var lastError error
 	for first := true; first || time.Now().Before(retryUntil); time.Sleep(e.EvictionRetryTime) {
 		first = false
-		eviction := &policyv1beta1.Eviction{
+		eviction := &policyv1.Eviction{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: podToEvict.Namespace,
 				Name:      podToEvict.Name,
@@ -251,7 +251,7 @@ func (e Evictor) evictPod(ctx context.Context, autoscalingCtx *ca_context.Autosc
 				GracePeriodSeconds: &termination,
 			},
 		}
-		lastError = autoscalingCtx.ClientSet.CoreV1().Pods(podToEvict.Namespace).Evict(ctx, eviction)
+		lastError = autoscalingCtx.ClientSet.CoreV1().Pods(podToEvict.Namespace).EvictV1(ctx, eviction)
 		if lastError == nil || kube_errors.IsNotFound(lastError) {
 			if e.evictionRegister != nil {
 				e.evictionRegister.RegisterEviction(podToEvict)
