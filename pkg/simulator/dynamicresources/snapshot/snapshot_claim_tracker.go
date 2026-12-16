@@ -65,6 +65,8 @@ func (ct snapshotClaimTracker) Get(namespace, claimName string) (*resourceapi.Re
 //   - k8s.io/dynamic-resource-allocation/structured, which is where the DRA scheduler plugin
 //     sends the result. All three allocator variants (stable, incubating, experimental) and
 //     structured.IsDeviceAllocated only ever read - Set.Has, len, range, map index.
+//   - The DRA scheduler plugin's preemption simulation (DRAPreemption), which builds a fresh
+//     AllocatedDevices set per node and shares the other collections read-only.
 //   - Cluster Autoscaler's own code, which does not call either method outside tests.
 //
 // TestSnapshotClaimTrackerBorrowedCollectionsAreReadOnly pins the first bullet down against

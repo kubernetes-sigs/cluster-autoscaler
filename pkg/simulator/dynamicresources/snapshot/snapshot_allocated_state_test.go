@@ -50,7 +50,7 @@ import (
 // double-counted result.
 func referenceAllocatedState(snapshot *Snapshot, enabledConsumableCapacity bool) *structured.AllocatedState {
 	devices := sets.New[structured.DeviceID]()
-	sharedDeviceIDs := sets.New[structured.SharedDeviceID]()
+	sharedDevices := sets.New[structured.DeviceID]()
 	capacity := structured.NewConsumedCapacityCollection()
 
 	for _, claim := range snapshot.listResourceClaims() {
@@ -60,7 +60,7 @@ func referenceAllocatedState(snapshot *Snapshot, enabledConsumableCapacity bool)
 		for _, result := range claim.Status.Allocation.Devices.Results {
 			deviceID := structured.MakeDeviceID(result.Driver, result.Pool, result.Device)
 			if enabledConsumableCapacity && result.ShareID != nil {
-				sharedDeviceIDs.Insert(structured.MakeSharedDeviceID(deviceID, result.ShareID))
+				sharedDevices.Insert(deviceID)
 				if result.ConsumedCapacity != nil {
 					capacity.Insert(structured.NewDeviceConsumedCapacity(deviceID, result.ConsumedCapacity))
 				}
@@ -72,7 +72,7 @@ func referenceAllocatedState(snapshot *Snapshot, enabledConsumableCapacity bool)
 
 	return &structured.AllocatedState{
 		AllocatedDevices:         devices,
-		AllocatedSharedDeviceIDs: sharedDeviceIDs,
+		AllocatedSharedDeviceIDs: sharedDevices,
 		AggregatedCapacity:       capacity,
 	}
 }
@@ -438,12 +438,10 @@ func BenchmarkSnapshotAllocatedStateForkModifyRevert(b *testing.B) {
 // TestAllocatedStateTrackerConsumedCapacityIsCopied checks that a claim's consumed capacity
 // is copied into the contribution rather than referenced.
 //
-// structured.NewDeviceConsumedCapacity only shallow-copies each resource.Quantity out of the
-// claim, so the copy still points at the same inf.Dec whenever the quantity is held in
-// decimal form - which is what a value too large for int64 gets parsed into. The Snapshot
-// rewrites claims in place, so arithmetic reaching that quantity would move the number the
-// contribution recorded, and withdraw would then subtract something other than what apply
-// added. Nothing recomputes the aggregate, so the skew would be permanent.
+// The Snapshot rewrites claims in place, so mutating a claim's ConsumedCapacity entry
+// (including a decimal-form quantity) must not move the value the contribution recorded;
+// otherwise withdraw would subtract something other than what apply added, and nothing
+// recomputes the aggregate so the skew would be permanent.
 func TestAllocatedStateTrackerConsumedCapacityIsCopied(t *testing.T) {
 	featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAConsumableCapacity, true)
 
@@ -587,7 +585,6 @@ func TestAllocatedStateTrackerAliasedClaim(t *testing.T) {
 func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 	dev1 := structured.MakeDeviceID("driver", "pool", "dev-1")
 	dev2 := structured.MakeDeviceID("driver", "pool", "dev-2")
-	shareA, shareB := ptr.To(types.UID("share-a")), ptr.To(types.UID("share-b"))
 
 	// capacityOf builds an expected AggregatedCapacity holding one device's total. The
 	// totals in the cases below are worked out by hand, not derived from the claims.
@@ -604,7 +601,7 @@ func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 		consumableCapacity bool
 		claims             []*resourceapi.ResourceClaim
 		wantDevices        sets.Set[structured.DeviceID]
-		wantShared         sets.Set[structured.SharedDeviceID]
+		wantShared         sets.Set[structured.DeviceID]
 		wantCapacity       structured.ConsumedCapacityCollection
 		wantAllDevices     sets.Set[structured.DeviceID]
 	}{
@@ -616,7 +613,7 @@ func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 				dedicatedResult("driver", "pool", "dev-2"),
 			))},
 			wantDevices:    sets.New(dev1, dev2),
-			wantShared:     sets.New[structured.SharedDeviceID](),
+			wantShared:     sets.New[structured.DeviceID](),
 			wantCapacity:   structured.NewConsumedCapacityCollection(),
 			wantAllDevices: sets.New(dev1, dev2),
 		},
@@ -629,7 +626,7 @@ func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 				sharedResult("driver", "pool", "dev-1", "share-a", 4),
 			))},
 			wantDevices:    sets.New(dev1),
-			wantShared:     sets.New[structured.SharedDeviceID](),
+			wantShared:     sets.New[structured.DeviceID](),
 			wantCapacity:   structured.NewConsumedCapacityCollection(),
 			wantAllDevices: sets.New(dev1),
 		},
@@ -642,7 +639,7 @@ func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 				sharedResult("driver", "pool", "dev-1", "share-a", 4),
 			))},
 			wantDevices:    sets.New[structured.DeviceID](),
-			wantShared:     sets.New(structured.MakeSharedDeviceID(dev1, shareA)),
+			wantShared:     sets.New(dev1),
 			wantCapacity:   capacityOf(dev1, 4),
 			wantAllDevices: sets.New(dev1),
 		},
@@ -659,24 +656,21 @@ func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 					sharedResult("driver", "pool", "dev-1", "share-a", 4))),
 			},
 			wantDevices:    sets.New[structured.DeviceID](),
-			wantShared:     sets.New(structured.MakeSharedDeviceID(dev1, shareA)),
+			wantShared:     sets.New(dev1),
 			wantCapacity:   capacityOf(dev1, 8),
 			wantAllDevices: sets.New(dev1),
 		},
 		{
-			// Two distinct shares of one device inside a single claim: two shared entries,
-			// one device, capacities summed.
+			// Two distinct shares of one device inside a single claim: one shared device
+			// entry, capacities summed.
 			name:               "twoSharesOfOneDevice",
 			consumableCapacity: true,
 			claims: []*resourceapi.ResourceClaim{allocatedStateTestClaim("default", "a", allocationForDevices(
 				sharedResult("driver", "pool", "dev-1", "share-a", 4),
 				sharedResult("driver", "pool", "dev-1", "share-b", 6),
 			))},
-			wantDevices: sets.New[structured.DeviceID](),
-			wantShared: sets.New(
-				structured.MakeSharedDeviceID(dev1, shareA),
-				structured.MakeSharedDeviceID(dev1, shareB),
-			),
+			wantDevices:    sets.New[structured.DeviceID](),
+			wantShared:     sets.New(dev1),
 			wantCapacity:   capacityOf(dev1, 10),
 			wantAllDevices: sets.New(dev1),
 		},
@@ -689,7 +683,7 @@ func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 				sharedResult("driver", "pool", "dev-1", "share-a", 0),
 			))},
 			wantDevices:    sets.New[structured.DeviceID](),
-			wantShared:     sets.New(structured.MakeSharedDeviceID(dev1, shareA)),
+			wantShared:     sets.New(dev1),
 			wantCapacity:   structured.NewConsumedCapacityCollection(),
 			wantAllDevices: sets.New(dev1),
 		},
@@ -705,7 +699,7 @@ func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 					sharedResult("driver", "pool", "dev-2", "share-a", 3))),
 			},
 			wantDevices:    sets.New(dev1),
-			wantShared:     sets.New(structured.MakeSharedDeviceID(dev2, shareA)),
+			wantShared:     sets.New(dev2),
 			wantCapacity:   capacityOf(dev2, 3),
 			wantAllDevices: sets.New(dev1, dev2),
 		},
@@ -714,7 +708,7 @@ func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 			consumableCapacity: true,
 			claims:             []*resourceapi.ResourceClaim{allocatedStateTestClaim("default", "a", nil)},
 			wantDevices:        sets.New[structured.DeviceID](),
-			wantShared:         sets.New[structured.SharedDeviceID](),
+			wantShared:         sets.New[structured.DeviceID](),
 			wantCapacity:       structured.NewConsumedCapacityCollection(),
 			wantAllDevices:     sets.New[structured.DeviceID](),
 		},
