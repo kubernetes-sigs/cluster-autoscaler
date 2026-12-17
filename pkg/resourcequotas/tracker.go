@@ -100,16 +100,42 @@ func (t *Tracker) ConsumeQuota(
 		return result, nil
 	}
 
+	t.deductQuota(delta, matchingQuotas, result.AllowedDelta)
+
+	return result, nil
+}
+
+// ForceConsumeQuota subtracts resources for nodeDelta nodes from all matching quotas
+// even if the delta exceeds remaining limits, clamping each remaining limit to zero.
+// Use this to account for scale-ups that have already been executed earlier in the same loop.
+//
+// WARNING: nodeDelta must be non-negative.
+func (t *Tracker) ForceConsumeQuota(
+	ctx gocontext.Context, autoscalingCtx *context.AutoscalingContext, nodeGroup cloudprovider.NodeGroup, node *corev1.Node, nodeDelta int,
+) error {
+	if nodeDelta < 0 {
+		return ErrNegativeDelta
+	}
+	if nodeDelta == 0 {
+		return nil
+	}
+	delta, err := t.nodeCache.totalNodeResources(ctx, autoscalingCtx, node, nodeGroup)
+	if err != nil {
+		return err
+	}
+	t.deductQuota(delta, t.matchingQuotaStatuses(node), nodeDelta)
+	return nil
+}
+
+func (t *Tracker) deductQuota(delta resourceList, matchingQuotas []*quotaStatus, nodeDelta int) {
 	for _, qs := range matchingQuotas {
 		for resource, resourceDelta := range delta {
 			if limit, ok := qs.limitsLeft[resource]; ok {
-				totalResourceDelta := int64(result.AllowedDelta) * resourceDelta
+				totalResourceDelta := int64(nodeDelta) * resourceDelta
 				qs.limitsLeft[resource] = max(limit-totalResourceDelta, 0)
 			}
 		}
 	}
-
-	return result, nil
 }
 
 // ApplyDelta checks if a delta is within limits and applies it. Delta is applied only if it can be applied entirely.

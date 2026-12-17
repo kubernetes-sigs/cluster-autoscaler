@@ -25,6 +25,7 @@ import (
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
 	"sigs.k8s.io/cluster-autoscaler/pkg/estimator"
 	ca_processors "sigs.k8s.io/cluster-autoscaler/pkg/processors"
+	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroupset"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	"sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
@@ -57,11 +58,14 @@ type Orchestrator interface {
 	) (*status.ScaleUpStatus, errors.AutoscalerError)
 	// ScaleUpToNodeGroupMinSize tries to scale up node groups that have less nodes
 	// than the configured min size. The source of truth for the current node group
-	// size is the TargetSize queried directly from cloud providers. Returns
-	// appropriate status or error if an unexpected error occurred.
+	// size is the TargetSize queried directly from cloud providers. priorScaleUps
+	// lists scale-ups already executed earlier in the same iteration so their node
+	// counts and resource quotas are accounted for. Returns appropriate status or
+	// error if an unexpected error occurred.
 	ScaleUpToNodeGroupMinSize(
 		ctx context.Context,
 		nodes []*apiv1.Node,
 		nodeInfos map[string]*framework.NodeInfo,
+		priorScaleUps []nodegroupset.ScaleUpInfo,
 	) (*status.ScaleUpStatus, errors.AutoscalerError)
 }

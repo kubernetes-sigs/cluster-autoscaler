@@ -50,6 +50,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/observers/loopstart"
 	"sigs.k8s.io/cluster-autoscaler/pkg/observers/nodegroupchange"
 	ca_processors "sigs.k8s.io/cluster-autoscaler/pkg/processors"
+	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroupset"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodeinfosprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	"sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas"
@@ -316,6 +317,8 @@ type loopState struct {
 	allNodes                 []*apiv1.Node
 	readyNodes               []*apiv1.Node
 	allNodeInfos             []*framework.NodeInfo
+	templateNodeInfos        map[string]*framework.NodeInfo
+	scaleUpInfos             []nodegroupset.ScaleUpInfo
 	daemonsets               []*v1.DaemonSet
 	podsBySchedulability     kube_util.PodsBySchedulability
 	unschedulablePodsToHelp  []*apiv1.Pod
@@ -644,17 +647,18 @@ func (a *StaticAutoscaler) scaleUp(ctx context.Context, state *loopState) caerro
 	// TODO(Choraden): Stop passing templateNodeInfos explicitly once
 	// scaleup.Orchestrator no longer takes it as an argument.
 	// GetNodeInfos() returns a fresh copy on every call, so it has to be
-	// fetched once here and shared by every iteration of a scale-up salvo:
-	// some Orchestrator implementations modify this map during ScaleUp and
-	// later iterations rely on seeing those modifications.
-	templateNodeInfos := a.TemplateNodeInfoRegistry.GetNodeInfos()
+	// fetched once here and shared by every iteration of a scale-up salvo
+	// and by scaleUpMinNodes: some Orchestrator implementations modify this
+	// map during ScaleUp (for example when autoprovisioning node groups) and
+	// later steps in the same loop rely on seeing those modifications.
+	state.templateNodeInfos = a.TemplateNodeInfoRegistry.GetNodeInfos()
 
 	if a.SalvoScaleUp {
-		_, err := a.runScaleUpSalvo(ctx, state, nodes, templateNodeInfos)
+		_, err := a.runScaleUpSalvo(ctx, state, nodes, state.templateNodeInfos)
 		return err
 	}
 
-	_, _, err := a.runSingleScaleUp(ctx, state, nodes, templateNodeInfos)
+	_, _, err := a.runSingleScaleUp(ctx, state, nodes, state.templateNodeInfos)
 	return err
 }
 
@@ -670,9 +674,14 @@ func (a *StaticAutoscaler) scaleUpMinNodes(ctx context.Context, state *loopState
 			nodes[i] = nodeInfo.Node()
 		}
 
-		templateNodeInfos := a.TemplateNodeInfoRegistry.GetNodeInfos()
+		// Reuse templateNodeInfos from scaleUp when available so newly autoprovisioned
+		// node groups are present even before TemplateNodeInfoRegistry recomputes next loop.
+		templateNodeInfos := state.templateNodeInfos
+		if templateNodeInfos == nil {
+			templateNodeInfos = a.TemplateNodeInfoRegistry.GetNodeInfos()
+		}
 		scaleUpFn := func() (*status.ScaleUpStatus, caerrors.AutoscalerError) {
-			return a.scaleUpOrchestrator.ScaleUpToNodeGroupMinSize(ctx, nodes, templateNodeInfos)
+			return a.scaleUpOrchestrator.ScaleUpToNodeGroupMinSize(ctx, nodes, templateNodeInfos, state.scaleUpInfos)
 		}
 		var typedErr caerrors.AutoscalerError
 		_, _, typedErr = a.instrumentedScaleUp(ctx, state.currentTime, scaleUpFn)
@@ -826,7 +835,11 @@ func (a *StaticAutoscaler) runSingleScaleUp(ctx context.Context, state *loopStat
 	scaleUpFn := func() (*status.ScaleUpStatus, caerrors.AutoscalerError) {
 		return a.scaleUpOrchestrator.ScaleUp(ctx, state.unschedulablePodsToHelp, nodes, state.daemonsets, templateNodeInfos, false)
 	}
-	return a.instrumentedScaleUp(ctx, state.currentTime, scaleUpFn)
+	handledPods, scaleUpStatus, typedErr := a.instrumentedScaleUp(ctx, state.currentTime, scaleUpFn)
+	if scaleUpStatus != nil && len(scaleUpStatus.ScaleUpInfos) > 0 {
+		state.scaleUpInfos = append(state.scaleUpInfos, scaleUpStatus.ScaleUpInfos...)
+	}
+	return handledPods, scaleUpStatus, typedErr
 }
 
 func (a *StaticAutoscaler) runScaleUpSalvo(ctx context.Context, state *loopState, nodes []*apiv1.Node, templateNodeInfos map[string]*framework.NodeInfo) (*status.ScaleUpStatus, caerrors.AutoscalerError) {

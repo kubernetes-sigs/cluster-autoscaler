@@ -264,12 +264,15 @@ func (o *ScaleUpOrchestrator) applyLimits(ctx context.Context, newNodes int, tra
 
 // ScaleUpToNodeGroupMinSize tries to scale up node groups that have less nodes
 // than the configured min size. The source of truth for the current node group
-// size is the TargetSize queried directly from cloud providers. Returns
-// appropriate status or error if an unexpected error occurred.
+// size is the TargetSize queried directly from cloud providers. priorScaleUps
+// lists scale-ups already executed earlier in the same iteration so their node
+// counts and resource quotas are accounted for. Returns appropriate status or
+// error if an unexpected error occurred.
 func (o *ScaleUpOrchestrator) ScaleUpToNodeGroupMinSize(
 	ctx context.Context,
 	nodes []*apiv1.Node,
 	nodeInfos map[string]*framework.NodeInfo,
+	priorScaleUps []nodegroupset.ScaleUpInfo,
 ) (*status.ScaleUpStatus, errors.AutoscalerError) {
 	logger := klog.FromContext(ctx)
 	if !o.initialized {
@@ -280,6 +283,7 @@ func (o *ScaleUpOrchestrator) ScaleUpToNodeGroupMinSize(
 	nodeGroups := o.autoscalingCtx.CloudProvider.NodeGroups(ctx)
 	scaleUpInfos := make(nodegroupset.ScaleUpInfos, 0)
 	currentNodeCount := len(nodes)
+	priorScaleUpsApplied := false
 
 	tracker, err := o.quotasTrackerFactory.NewMaxQuotasTracker(ctx, o.autoscalingCtx, nodes)
 	if err != nil {
@@ -314,6 +318,17 @@ func (o *ScaleUpOrchestrator) ScaleUpToNodeGroupMinSize(
 			continue
 		}
 
+		// Account for scale-ups already executed earlier in this iteration once
+		// at least one group needs minimum enforcement.
+		if !priorScaleUpsApplied {
+			priorNodes, aErr := o.accountForPriorScaleUps(ctx, tracker, nodeInfos, priorScaleUps)
+			if aErr != nil {
+				return status.UpdateScaleUpError(&status.ScaleUpStatus{}, aErr)
+			}
+			currentNodeCount += priorNodes
+			priorScaleUpsApplied = true
+		}
+
 		if skipReason := o.IsNodeGroupResourceExceeded(ctx, tracker, ng, nodeInfo, 1); skipReason != nil {
 			logger.Info("ScaleUpToNodeGroupMinSize: node group resource excceded", "skipReason", skipReason)
 			continue
@@ -326,15 +341,23 @@ func (o *ScaleUpOrchestrator) ScaleUpToNodeGroupMinSize(
 			continue
 		}
 		newNodeCount = checkResult.AllowedDelta
+		if newNodeCount <= 0 {
+			continue
+		}
 
 		newNodeCount, err = o.GetCappedNewNodeCount(ctx, newNodeCount, currentNodeCount)
 		if err != nil {
 			logger.Info("ScaleUpToNodeGroupMinSize: failed to get capped node count", "err", err)
-			continue
+			break
 		}
 		// Reserve the quota so later node groups only see what is left.
-		if _, err := tracker.ConsumeQuota(ctx, o.autoscalingCtx, ng, nodeInfo.Node(), newNodeCount); err != nil {
+		consumeResult, err := tracker.ConsumeQuota(ctx, o.autoscalingCtx, ng, nodeInfo.Node(), newNodeCount)
+		if err != nil {
 			logger.Info("ScaleUpToNodeGroupMinSize: failed to consume resource quotas", "err", err)
+			continue
+		}
+		if consumeResult.AllowedDelta != newNodeCount {
+			logger.Info("ScaleUpToNodeGroupMinSize: insufficient resource quotas to consume", "nodeGroupId", ng.Id(), "wantedNodesCount", newNodeCount, "allowedNodesCount", consumeResult.AllowedDelta)
 			continue
 		}
 
@@ -369,6 +392,39 @@ func (o *ScaleUpOrchestrator) ScaleUpToNodeGroupMinSize(
 		ScaleUpInfos:         scaleUpInfos,
 		ConsideredNodeGroups: nodeGroups,
 	}, nil
+}
+
+// accountForPriorScaleUps deducts quotas and returns the added node count for scale-ups
+// already executed earlier in the same autoscaling iteration.
+func (o *ScaleUpOrchestrator) accountForPriorScaleUps(
+	ctx context.Context,
+	tracker *resourcequotas.Tracker,
+	nodeInfos map[string]*framework.NodeInfo,
+	priorScaleUps []nodegroupset.ScaleUpInfo,
+) (int, errors.AutoscalerError) {
+	addedNodes := 0
+	for _, suInfo := range priorScaleUps {
+		delta := suInfo.NewSize - suInfo.CurrentSize
+		if delta <= 0 {
+			continue
+		}
+		if suInfo.Group == nil {
+			return 0, errors.NewAutoscalerError(errors.InternalError, "prior scale-up info missing node group")
+		}
+		nodeInfo, found := nodeInfos[suInfo.Group.Id()]
+		if !found || nodeInfo == nil || nodeInfo.Node() == nil {
+			var err error
+			nodeInfo, err = suInfo.Group.TemplateNodeInfo(ctx)
+			if err != nil || nodeInfo == nil || nodeInfo.Node() == nil {
+				return 0, errors.NewAutoscalerErrorf(errors.CloudProviderError, "no node info for scaled up node group %s", suInfo.Group.Id())
+			}
+		}
+		if err := tracker.ForceConsumeQuota(ctx, o.autoscalingCtx, suInfo.Group, nodeInfo.Node(), delta); err != nil {
+			return 0, errors.ToAutoscalerError(errors.InternalError, err).AddPrefix("failed to account for prior scale-up resource quotas: ")
+		}
+		addedNodes += delta
+	}
+	return addedNodes, nil
 }
 
 // filterValidScaleUpNodeGroups filters the node groups that are valid for scale-up
