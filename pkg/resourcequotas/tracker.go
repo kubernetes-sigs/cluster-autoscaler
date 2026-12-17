@@ -19,6 +19,7 @@ package resourcequotas
 import (
 	gocontext "context"
 	"errors"
+	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
@@ -49,8 +50,9 @@ type resourceList map[string]int64
 
 // Tracker tracks resource quotas.
 type Tracker struct {
-	quotaStatuses []*quotaStatus
-	nodeCache     *nodeResourcesCache
+	quotaStatuses       []*quotaStatus
+	nodeCache           *nodeResourcesCache
+	validatedNodeGroups map[string]struct{}
 }
 
 type quotaStatus struct {
@@ -66,6 +68,34 @@ func newTracker(quotaStatuses []*quotaStatus, nodeCache *nodeResourcesCache) *Tr
 	}
 }
 
+func (t *Tracker) validateNoQuotaResources(
+	ctx gocontext.Context,
+	autoscalingCtx *context.AutoscalingContext,
+	node *corev1.Node,
+	nodeGroup cloudprovider.NodeGroup,
+) error {
+	if t.nodeCache == nil || t.nodeCache.crp == nil {
+		return nil
+	}
+	var ngID string
+	if nodeGroup != nil {
+		ngID = nodeGroup.Id()
+		if _, ok := t.validatedNodeGroups[ngID]; ok {
+			return nil
+		}
+	}
+	if _, err := t.nodeCache.crp.GetNodeResourceTargets(ctx, autoscalingCtx, node, nodeGroup); err != nil {
+		return fmt.Errorf("failed to get custom resources: %w", err)
+	}
+	if nodeGroup != nil {
+		if t.validatedNodeGroups == nil {
+			t.validatedNodeGroups = make(map[string]struct{})
+		}
+		t.validatedNodeGroups[ngID] = struct{}{}
+	}
+	return nil
+}
+
 // ConsumeQuota checks if a delta is within limits and applies it. Delta is applied only if it can be applied entirely.
 // See CheckQuota documentation for more information.
 //
@@ -75,6 +105,12 @@ func (t *Tracker) ConsumeQuota(
 ) (*CheckDeltaResult, error) {
 	if nodeDelta < 0 {
 		return nil, ErrNegativeDelta
+	}
+	if len(t.quotaStatuses) == 0 {
+		if err := t.validateNoQuotaResources(ctx, autoscalingCtx, node, nodeGroup); err != nil {
+			return nil, err
+		}
+		return &CheckDeltaResult{AllowedDelta: nodeDelta}, nil
 	}
 	delta, err := t.nodeCache.totalNodeResources(ctx, autoscalingCtx, node, nodeGroup)
 	if err != nil {
@@ -124,6 +160,12 @@ func (t *Tracker) CheckQuota(
 ) (*CheckDeltaResult, error) {
 	if nodeDelta < 0 {
 		return nil, ErrNegativeDelta
+	}
+	if len(t.quotaStatuses) == 0 {
+		if err := t.validateNoQuotaResources(ctx, autoscalingCtx, node, nodeGroup); err != nil {
+			return nil, err
+		}
+		return &CheckDeltaResult{AllowedDelta: nodeDelta}, nil
 	}
 	delta, err := t.nodeCache.totalNodeResources(ctx, autoscalingCtx, node, nodeGroup)
 	if err != nil {

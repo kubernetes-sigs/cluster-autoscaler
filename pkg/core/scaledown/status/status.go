@@ -41,7 +41,13 @@ type ScaleDownStatus struct {
 // SetUnremovableNodesInfo sets the status of nodes that were found to be unremovable.
 func (s *ScaleDownStatus) SetUnremovableNodesInfo(ctx context.Context, unremovableNodes []*simulator.UnremovableNode, nodeUtilizationMap map[string]utilization.Info, cp cloudprovider.CloudProvider) {
 	logger := klog.FromContext(ctx)
+	if len(unremovableNodes) == 0 {
+		s.UnremovableNodes = []*UnremovableNode{}
+		return
+	}
 	s.UnremovableNodes = make([]*UnremovableNode, 0, len(unremovableNodes))
+	nodeSlab := make([]UnremovableNode, 0, len(unremovableNodes))
+	var utilSlab []utilization.Info
 
 	for _, unremovableNode := range unremovableNodes {
 		nodeGroup, err := cp.NodeGroupForNode(ctx, unremovableNode.Node)
@@ -56,17 +62,22 @@ func (s *ScaleDownStatus) SetUnremovableNodesInfo(ctx context.Context, unremovab
 
 		var utilInfoPtr *utilization.Info
 		if utilInfo, found := nodeUtilizationMap[unremovableNode.Node.Name]; found {
-			utilInfoPtr = &utilInfo
+			if utilSlab == nil {
+				utilSlab = make([]utilization.Info, 0, len(unremovableNodes))
+			}
+			utilSlab = append(utilSlab, utilInfo)
+			utilInfoPtr = &utilSlab[len(utilSlab)-1]
 			// It's okay if we don't find the util info, it's not computed for some unremovable nodes that are skipped early in the loop.
 		}
 
-		s.UnremovableNodes = append(s.UnremovableNodes, &UnremovableNode{
+		nodeSlab = append(nodeSlab, UnremovableNode{
 			Node:        unremovableNode.Node,
 			NodeGroup:   nodeGroup,
 			UtilInfo:    utilInfoPtr,
 			Reason:      unremovableNode.Reason,
 			BlockingPod: unremovableNode.BlockingPod,
 		})
+		s.UnremovableNodes = append(s.UnremovableNodes, &nodeSlab[len(nodeSlab)-1])
 	}
 }
 

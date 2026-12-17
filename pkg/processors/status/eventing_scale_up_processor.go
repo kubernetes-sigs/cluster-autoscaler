@@ -37,22 +37,24 @@ type EventingScaleUpStatusProcessor struct{}
 // Process processes the state of the cluster after a scale-up by emitting
 // relevant events for pods depending on their post scale-up status.
 func (p *EventingScaleUpStatusProcessor) Process(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, status *ScaleUpStatus) {
-	logger := klog.FromContext(ctx)
-	consideredNodeGroupsMap := cloudprovider.NodeGroupListToMapById(status.ConsideredNodeGroups)
 	if status.Result != ScaleUpSuccessful && status.Result != ScaleUpError {
-		for _, noScaleUpInfo := range status.PodsRemainUnschedulable {
-			autoscalingCtx.Recorder.Event(noScaleUpInfo.Pod, apiv1.EventTypeNormal, "NotTriggerScaleUp",
-				fmt.Sprintf("pod didn't trigger scale-up: %s",
-					ReasonsMessage(ctx, status.Result, noScaleUpInfo, consideredNodeGroupsMap)))
+		if len(status.PodsRemainUnschedulable) > 0 {
+			consideredNodeGroupsMap := cloudprovider.NodeGroupListToMapById(status.ConsideredNodeGroups)
+			for _, noScaleUpInfo := range status.PodsRemainUnschedulable {
+				autoscalingCtx.Recorder.Event(noScaleUpInfo.Pod, apiv1.EventTypeNormal, "NotTriggerScaleUp",
+					fmt.Sprintf("pod didn't trigger scale-up: %s",
+						ReasonsMessage(ctx, status.Result, noScaleUpInfo, consideredNodeGroupsMap)))
+			}
 		}
 	} else {
-		logger.V(4).Info("Skipping event processing for unschedulable pods since there is a scaleup attempt this loop")
-
+		if loggerV := klog.FromContext(ctx).V(4); loggerV.Enabled() {
+			loggerV.Info("Skipping event processing for unschedulable pods since there is a scaleup attempt this loop")
+		}
 	}
-	if len(status.ScaleUpInfos) > 0 {
+	if len(status.ScaleUpInfos) > 0 && len(status.PodsTriggeredScaleUp) > 0 {
+		msg := fmt.Sprintf("pod triggered scale-up: %v", status.ScaleUpInfos)
 		for _, pod := range status.PodsTriggeredScaleUp {
-			autoscalingCtx.Recorder.Eventf(pod, apiv1.EventTypeNormal, "TriggeredScaleUp",
-				"pod triggered scale-up: %v", status.ScaleUpInfos)
+			autoscalingCtx.Recorder.Event(pod, apiv1.EventTypeNormal, "TriggeredScaleUp", msg)
 		}
 	}
 }
