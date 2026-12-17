@@ -383,3 +383,86 @@ func TestConsumeQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestForceConsumeQuota(t *testing.T) {
+	testCases := []struct {
+		name           string
+		tracker        *Tracker
+		node           *apiv1.Node
+		nodeDelta      int
+		wantLimitsLeft map[string]resourceList
+		wantErr        bool
+	}{
+		{
+			name: "deducts within limits",
+			tracker: newTracker([]*quotaStatus{
+				{
+					quota:      &FakeQuota{Name: "limiter1", AppliesToFn: func(*apiv1.Node) bool { return true }},
+					limitsLeft: resourceList{"cpu": 10, "memory": 1000, "nodes": 5},
+				},
+			}, newNodeResourcesCache(&fakeCustomResourcesProcessor{})),
+			node:      test.BuildTestNode("n1", 1000, 200),
+			nodeDelta: 2,
+			wantLimitsLeft: map[string]resourceList{
+				"limiter1": {"cpu": 8, "memory": 600, "nodes": 3},
+			},
+		},
+		{
+			name: "clamps to zero when delta exceeds remaining limits",
+			tracker: newTracker([]*quotaStatus{
+				{
+					quota:      &FakeQuota{Name: "limiter1", AppliesToFn: func(*apiv1.Node) bool { return true }},
+					limitsLeft: resourceList{"cpu": 1, "memory": 1000, "nodes": 5},
+				},
+			}, newNodeResourcesCache(&fakeCustomResourcesProcessor{})),
+			node:      test.BuildTestNode("n1", 2000, 200),
+			nodeDelta: 1,
+			wantLimitsLeft: map[string]resourceList{
+				"limiter1": {"cpu": 0, "memory": 800, "nodes": 4},
+			},
+		},
+		{
+			name: "zero delta is a no-op",
+			tracker: newTracker([]*quotaStatus{
+				{
+					quota:      &FakeQuota{Name: "limiter1", AppliesToFn: func(*apiv1.Node) bool { return true }},
+					limitsLeft: resourceList{"cpu": 5},
+				},
+			}, newNodeResourcesCache(&fakeCustomResourcesProcessor{})),
+			node:      test.BuildTestNode("n1", 1000, 200),
+			nodeDelta: 0,
+			wantLimitsLeft: map[string]resourceList{
+				"limiter1": {"cpu": 5},
+			},
+		},
+		{
+			name:      "negative nodeDelta returns error",
+			tracker:   newTracker([]*quotaStatus{}, newNodeResourcesCache(&fakeCustomResourcesProcessor{})),
+			node:      test.BuildTestNode("n1", 1000, 200),
+			nodeDelta: -1,
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := cptest.NewTestCloudProviderBuilder().Build()
+			ctx := &context.AutoscalingContext{CloudProvider: provider}
+			err := tc.tracker.ForceConsumeQuota(gocontext.Background(), ctx, nil, tc.node, tc.nodeDelta)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ForceConsumeQuota() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+
+			gotLimitsLeft := make(map[string]resourceList)
+			for _, ls := range tc.tracker.quotaStatuses {
+				gotLimitsLeft[ls.quota.ID()] = ls.limitsLeft
+			}
+			if diff := cmp.Diff(tc.wantLimitsLeft, gotLimitsLeft, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("ForceConsumeQuota() limitsLeft mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

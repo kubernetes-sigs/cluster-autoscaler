@@ -71,6 +71,7 @@ import (
 	ca_processors "sigs.k8s.io/cluster-autoscaler/pkg/processors"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroupconfig"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroups/asyncnodegroups"
+	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroupset"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/scaledowncandidates"
 	scaleupstatus "sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	processorstest "sigs.k8s.io/cluster-autoscaler/pkg/processors/test"
@@ -213,6 +214,7 @@ type scaleUpOrchestratorMock struct {
 	minSizeScaleUpErr    errors.AutoscalerError
 	scaleUpCalls         int
 	minSizeScaleUpCalls  int
+	minSizePriorScaleUps []nodegroupset.ScaleUpInfo
 }
 
 func (o *scaleUpOrchestratorMock) Initialize(*ca_context.AutoscalingContext, *ca_processors.AutoscalingProcessors, *clusterstate.ClusterStateRegistry, estimator.EstimatorBuilder, taints.TaintConfig, *resourcequotas.TrackerFactory) {
@@ -223,8 +225,9 @@ func (o *scaleUpOrchestratorMock) ScaleUp(context.Context, []*apiv1.Pod, []*apiv
 	return o.scaleUpStatus, o.scaleUpErr
 }
 
-func (o *scaleUpOrchestratorMock) ScaleUpToNodeGroupMinSize(context.Context, []*apiv1.Node, map[string]*framework.NodeInfo) (*scaleupstatus.ScaleUpStatus, errors.AutoscalerError) {
+func (o *scaleUpOrchestratorMock) ScaleUpToNodeGroupMinSize(_ context.Context, _ []*apiv1.Node, _ map[string]*framework.NodeInfo, priorScaleUps []nodegroupset.ScaleUpInfo) (*scaleupstatus.ScaleUpStatus, errors.AutoscalerError) {
 	o.minSizeScaleUpCalls++
+	o.minSizePriorScaleUps = priorScaleUps
 	return o.minSizeScaleUpStatus, o.minSizeScaleUpErr
 }
 
@@ -454,6 +457,17 @@ func TestStaticAutoscalerRunOnceContinuesScalingAfterError(t *testing.T) {
 			scaleDownErr:        scaleDownErr,
 			expectedReturnedErr: scaleDownErr,
 		},
+		{
+			name: "scale up returning ScaleUpInfos with error still forwards priorScaleUps",
+			scaleUpStatus: &scaleupstatus.ScaleUpStatus{
+				Result: scaleupstatus.ScaleUpSuccessful,
+				ScaleUpInfos: []nodegroupset.ScaleUpInfo{
+					{CurrentSize: 1, NewSize: 2, MaxSize: 10},
+				},
+			},
+			scaleUpErr:          scaleUpErr,
+			expectedReturnedErr: scaleUpErr,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -518,6 +532,7 @@ func TestStaticAutoscalerRunOnceContinuesScalingAfterError(t *testing.T) {
 			assert.Equal(t, 1, scaleUpOrchestrator.scaleUpCalls)
 			assert.Equal(t, 1, scaleDownPlanner.updateCalls)
 			assert.Equal(t, 1, scaleUpOrchestrator.minSizeScaleUpCalls)
+			assert.Equal(t, tc.scaleUpStatus.ScaleUpInfos, scaleUpOrchestrator.minSizePriorScaleUps)
 			mock.AssertExpectationsForObjects(t, mocks.allPodLister, mocks.daemonSetLister, mocks.podDisruptionBudgetLister)
 		})
 	}

@@ -103,6 +103,13 @@ func WithScaleDownUnneededTime(d time.Duration) AutoscalingOptionOverride {
 	}
 }
 
+// WithMaxNodesTotal sets the maximum number of nodes in the cluster.
+func WithMaxNodesTotal(n int) AutoscalingOptionOverride {
+	return func(o *config.AutoscalingOptions) {
+		o.MaxNodesTotal = n
+	}
+}
+
 // WithProvisioningRequestEnabled enables ProvisioningRequest support.
 func WithProvisioningRequestEnabled() AutoscalingOptionOverride {
 	return func(o *config.AutoscalingOptions) {
