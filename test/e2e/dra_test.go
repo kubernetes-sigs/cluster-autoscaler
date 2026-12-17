@@ -20,8 +20,8 @@ package e2e
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -41,20 +41,22 @@ import (
 )
 
 const (
-	// draDriverName must match the driver of draTemplateSliceFile. DraCustomResourcesProcessor
+	// draDriverName must match the driver of draTemplateSlice. DraCustomResourcesProcessor
 	// keeps a new node unready until it publishes as many pools of each template driver as the
 	// template has.
 	draDriverName       = "dra.e2e.example.com"
 	draSliceLabelKey    = "dra-e2e-driver"
 	draPodClaimName     = "device-claim"
 	draClaimRequestName = "req-0"
-
-	// draTemplateSliceFile holds the devices of a testCfg.DRANodeGroup node. The Makefile hands
-	// it to the kwok provider as the group's template ResourceSlice, so CA can scale the group
-	// up from zero. All DRA tests share it: after the first scale-up CA caches the template of
-	// a real node for the rest of its lifetime, so per-test devices would leak between tests.
-	draTemplateSliceFile = "testdata/dra-template-slice.yaml"
 )
+
+// draTemplateSlice holds the devices of a testCfg.DRANodeGroup node. The Makefile hands the
+// same file to the kwok provider as the group's template ResourceSlice, so CA can scale the
+// group up from zero. All DRA tests share it: after the first scale-up CA caches the template
+// of a real node for the rest of its lifetime, so per-test devices would leak between tests.
+//
+//go:embed testdata/dra-template-slice.yaml
+var draTemplateSlice []byte
 
 // draTestEnv manages a dedicated KWOK node group, which starts empty, and a background
 // reconciler that attaches the template devices to any nodes CA scales up.
@@ -248,18 +250,14 @@ func newDRATestReplicaSet(name, namespace string, replicas int32, claimTemplateN
 	return rs
 }
 
-// draTemplateDevices returns the devices of the template ResourceSlice in draTemplateSliceFile.
+// draTemplateDevices returns the devices of draTemplateSlice.
 func draTemplateDevices() ([]resourcev1.Device, error) {
-	data, err := os.ReadFile(draTemplateSliceFile)
-	if err != nil {
-		return nil, err
-	}
 	slice := &resourcev1.ResourceSlice{}
-	if err := yaml.UnmarshalStrict(data, slice); err != nil {
-		return nil, fmt.Errorf("failed to decode %s: %w", draTemplateSliceFile, err)
+	if err := yaml.UnmarshalStrict(draTemplateSlice, slice); err != nil {
+		return nil, fmt.Errorf("failed to decode the DRA template slice: %w", err)
 	}
 	if slice.Spec.Driver != draDriverName {
-		return nil, fmt.Errorf("%s has driver %q, want %q", draTemplateSliceFile, slice.Spec.Driver, draDriverName)
+		return nil, fmt.Errorf("the DRA template slice has driver %q, want %q", slice.Spec.Driver, draDriverName)
 	}
 	return slice.Spec.Devices, nil
 }
