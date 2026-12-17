@@ -82,19 +82,53 @@ func (f *TrackerFactory) newQuotasTracker(ctx gocontext.Context, autoscalingCtx 
 	if err != nil {
 		return nil, err
 	}
+	hasLimits := false
+	for _, rq := range quotas {
+		if len(rq.Limits()) > 0 {
+			hasLimits = true
+			break
+		}
+	}
+	v5Enabled := logger.V(5).Enabled()
+	if !hasLimits {
+		if v5Enabled {
+			for _, rq := range quotas {
+				logger.V(5).Info("Logging quota status", "resourceQuotaId", rq.ID(), "limits", rq.Limits(), "usages", resourceList(nil))
+			}
+		}
+		nc := &nodeResourcesCache{crp: f.crp}
+		tracker := newTracker(nil, nc)
+		for _, node := range nodes {
+			if f.nodeFilter != nil && f.nodeFilter.ExcludeFromTracking(node) {
+				continue
+			}
+			ng, err := autoscalingCtx.CloudProvider.NodeGroupForNode(ctx, node)
+			if err != nil {
+				logger.Error(err, "calculateUsages: failed to get node group for node, falling back to node capacity", "node", klog.KObj(node))
+			}
+			if err := tracker.validateNoQuotaResources(ctx, autoscalingCtx, node, ng); err != nil {
+				return nil, err
+			}
+		}
+		return tracker, nil
+	}
+
 	nc := newNodeResourcesCache(f.crp)
 	uc := newUsageCalculator(f.nodeFilter, nc)
 	usages, err := uc.calculateUsages(ctx, autoscalingCtx, nodes, quotas)
 	if err != nil {
 		return nil, err
 	}
-	var quotaStatuses []*quotaStatus
+	quotaStatuses := make([]*quotaStatus, 0, len(quotas))
 	for _, rq := range quotas {
-		logger.V(5).Info("Logging quota status", "resourceQuotaId", rq.ID(), "limits", rq.Limits(), "usages", usages[rq.ID()])
-		limitsLeft := make(resourceList)
 		limits := rq.Limits()
+		if v5Enabled {
+			logger.V(5).Info("Logging quota status", "resourceQuotaId", rq.ID(), "limits", limits, "usages", usages[rq.ID()])
+		}
+		limitsLeft := make(resourceList, len(limits))
+		quotaUsages := usages[rq.ID()]
 		for resourceType, limit := range limits {
-			usage := usages[rq.ID()][resourceType]
+			usage := quotaUsages[resourceType]
 			if isMinEnforcement {
 				limitsLeft[resourceType] = max(0, usage-limit)
 			} else {

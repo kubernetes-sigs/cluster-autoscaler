@@ -23,6 +23,7 @@ import (
 	"math/rand/v2"
 	"slices"
 
+	apiv1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/klog/v2"
@@ -31,11 +32,25 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 )
 
+const (
+	maxPooledBuffers         = 4
+	maxPooledSnapshotCount   = 256
+	maxPooledPodsCap         = 256
+	maxPooledMapEntries      = 256
+	maxRetainedSnapshotCount = 64
+	maxRetainedNodeInfoLists = 2
+	maxRetainedMaps          = 4
+	maxRetainedRootNodesCap  = 4096
+)
+
 var (
 	errorGettingPodGroupState          = errors.New("PodGroupState is not integrated with CA simulator")
 	errorGettingPodGroup               = errors.New("PodGroup is not integrated with CA simulator")
 	errorGettingCompositePodGroupState = errors.New("CompositePodGroupState is not integrated with CA simulator")
 	errorGettingCompositePodGroup      = errors.New("CompositePodGroup is not integrated with CA simulator")
+
+	emptyNodeInfoSlice = []schedulerinterface.NodeInfo{}
+	emptyPVCMap        = map[string]int{}
 )
 
 // DeltaSnapshotStore is an implementation of ClusterSnapshotStore optimized for typical Cluster Autoscaler usage - (fork, add stuff, revert), repeated many times per loop.
@@ -81,8 +96,153 @@ var (
 // memory and time complexities of DeltaSnapshotStore - they are optimized for
 // cluster autoscaler operations
 type DeltaSnapshotStore struct {
-	data     *internalDeltaSnapshotData
-	randIntN func(n int) int // see internalDeltaSnapshotData.randIntN
+	data                *internalDeltaSnapshotData
+	randIntN            func(n int) int // see internalDeltaSnapshotData.randIntN
+	nodeInfoListPool    [][]schedulerinterface.NodeInfo
+	compactedIndexPool  []map[string]int
+	snapshotPool        []*framework.NodeInfoBundle
+	modifiedNodeMapPool []map[string]schedulerinterface.NodeInfo
+	ownedClonesMapPool  []map[string]*framework.NodeInfoBundle
+	deletedNodesMapPool []map[string]bool
+	rootAddedNodesPool  []schedulerinterface.NodeInfo
+	rootAddedIndexPool  map[string]int
+}
+
+func (snapshot *DeltaSnapshotStore) acquireSnapshotBundle() *framework.NodeInfoBundle {
+	if snapshot != nil && len(snapshot.snapshotPool) > 0 {
+		last := len(snapshot.snapshotPool) - 1
+		b := snapshot.snapshotPool[last]
+		snapshot.snapshotPool[last] = nil
+		snapshot.snapshotPool = snapshot.snapshotPool[:last]
+		return b
+	}
+	return &framework.NodeInfoBundle{}
+}
+
+func (snapshot *DeltaSnapshotStore) releaseSnapshotBundle(b *framework.NodeInfoBundle) {
+	if snapshot == nil || b == nil {
+		return
+	}
+	b.Reset(maxPooledPodsCap)
+	if len(snapshot.snapshotPool) < maxPooledSnapshotCount {
+		snapshot.snapshotPool = append(snapshot.snapshotPool, b)
+	}
+}
+
+func (snapshot *DeltaSnapshotStore) acquireModifiedNodeMap() map[string]schedulerinterface.NodeInfo {
+	if snapshot != nil && len(snapshot.modifiedNodeMapPool) > 0 {
+		last := len(snapshot.modifiedNodeMapPool) - 1
+		m := snapshot.modifiedNodeMapPool[last]
+		snapshot.modifiedNodeMapPool[last] = nil
+		snapshot.modifiedNodeMapPool = snapshot.modifiedNodeMapPool[:last]
+		return m
+	}
+	return make(map[string]schedulerinterface.NodeInfo)
+}
+
+func (snapshot *DeltaSnapshotStore) releaseModifiedNodeMap(m map[string]schedulerinterface.NodeInfo) {
+	if snapshot == nil || m == nil {
+		return
+	}
+	keep := len(m) <= maxPooledMapEntries && len(snapshot.modifiedNodeMapPool) < maxPooledBuffers
+	clear(m)
+	if keep {
+		snapshot.modifiedNodeMapPool = append(snapshot.modifiedNodeMapPool, m)
+	}
+}
+
+func (snapshot *DeltaSnapshotStore) acquireOwnedClonesMap() map[string]*framework.NodeInfoBundle {
+	if snapshot != nil && len(snapshot.ownedClonesMapPool) > 0 {
+		last := len(snapshot.ownedClonesMapPool) - 1
+		m := snapshot.ownedClonesMapPool[last]
+		snapshot.ownedClonesMapPool[last] = nil
+		snapshot.ownedClonesMapPool = snapshot.ownedClonesMapPool[:last]
+		return m
+	}
+	return make(map[string]*framework.NodeInfoBundle)
+}
+
+func (snapshot *DeltaSnapshotStore) releaseOwnedClonesMap(m map[string]*framework.NodeInfoBundle) {
+	if snapshot == nil || m == nil {
+		return
+	}
+	keep := len(m) <= maxPooledMapEntries && len(snapshot.ownedClonesMapPool) < maxPooledBuffers
+	clear(m)
+	if keep {
+		snapshot.ownedClonesMapPool = append(snapshot.ownedClonesMapPool, m)
+	}
+}
+
+func (snapshot *DeltaSnapshotStore) acquireDeletedNodesMap() map[string]bool {
+	if snapshot != nil && len(snapshot.deletedNodesMapPool) > 0 {
+		last := len(snapshot.deletedNodesMapPool) - 1
+		m := snapshot.deletedNodesMapPool[last]
+		snapshot.deletedNodesMapPool[last] = nil
+		snapshot.deletedNodesMapPool = snapshot.deletedNodesMapPool[:last]
+		return m
+	}
+	return make(map[string]bool)
+}
+
+func (snapshot *DeltaSnapshotStore) releaseDeletedNodesMap(m map[string]bool) {
+	if snapshot == nil || m == nil {
+		return
+	}
+	keep := len(m) <= maxPooledMapEntries && len(snapshot.deletedNodesMapPool) < maxPooledBuffers
+	clear(m)
+	if keep {
+		snapshot.deletedNodesMapPool = append(snapshot.deletedNodesMapPool, m)
+	}
+}
+
+func (snapshot *DeltaSnapshotStore) acquireNodeInfoList(minCap int) []schedulerinterface.NodeInfo {
+	if snapshot != nil {
+		for i := len(snapshot.nodeInfoListPool) - 1; i >= 0; i-- {
+			buf := snapshot.nodeInfoListPool[i]
+			if cap(buf) >= minCap {
+				last := len(snapshot.nodeInfoListPool) - 1
+				snapshot.nodeInfoListPool[i] = snapshot.nodeInfoListPool[last]
+				snapshot.nodeInfoListPool[last] = nil
+				snapshot.nodeInfoListPool = snapshot.nodeInfoListPool[:last]
+				return buf[:0]
+			}
+		}
+	}
+	// Small slack allows recycled buffers to be reused across forks whose
+	// node count varies slightly (e.g., removing a node vs adding a few nodes).
+	return make([]schedulerinterface.NodeInfo, 0, minCap+8)
+}
+
+func (snapshot *DeltaSnapshotStore) releaseNodeInfoList(buf []schedulerinterface.NodeInfo) {
+	if snapshot == nil || cap(buf) == 0 {
+		return
+	}
+	full := buf[:cap(buf)]
+	clear(full)
+	if len(snapshot.nodeInfoListPool) < maxPooledBuffers {
+		snapshot.nodeInfoListPool = append(snapshot.nodeInfoListPool, full[:0])
+	}
+}
+
+func (snapshot *DeltaSnapshotStore) acquireCompactedIndex(minCap int) map[string]int {
+	if snapshot != nil && len(snapshot.compactedIndexPool) > 0 {
+		last := len(snapshot.compactedIndexPool) - 1
+		m := snapshot.compactedIndexPool[last]
+		snapshot.compactedIndexPool[last] = nil
+		snapshot.compactedIndexPool = snapshot.compactedIndexPool[:last]
+		return m
+	}
+	return make(map[string]int, minCap)
+}
+
+func (snapshot *DeltaSnapshotStore) releaseCompactedIndex(m map[string]int) {
+	if snapshot == nil || m == nil {
+		return
+	}
+	clear(m)
+	if len(snapshot.compactedIndexPool) < maxPooledBuffers {
+		snapshot.compactedIndexPool = append(snapshot.compactedIndexPool, m)
+	}
 }
 
 type deltaSnapshotStoreNodeLister DeltaSnapshotStore
@@ -93,6 +253,7 @@ type deltaSnapshotCompositePodGroupStateLister DeltaSnapshotStore
 type deltaSnapshotCompositePodGroupLister DeltaSnapshotStore
 
 type internalDeltaSnapshotData struct {
+	store    *DeltaSnapshotStore
 	baseData *internalDeltaSnapshotData
 
 	// addedNodeInfos holds nodes added in this layer, in pseudo-random order (see
@@ -102,6 +263,8 @@ type internalDeltaSnapshotData struct {
 	addedNodeInfos      []schedulerinterface.NodeInfo
 	addedNodeIndex      map[string]int
 	modifiedNodeInfoMap map[string]schedulerinterface.NodeInfo
+	ownedClones         map[string]*framework.NodeInfoBundle
+	retiredClones       []*framework.NodeInfoBundle
 	deletedNodeInfos    map[string]bool
 
 	// nodeInfoList caches the NodeInfos visible in this layer: the base list with modified entries
@@ -120,6 +283,11 @@ type internalDeltaSnapshotData struct {
 	havePodsWithRequiredAntiAffinity              []schedulerinterface.NodeInfo
 	havePodsWithRequiredNonHostScopedAntiAffinity []schedulerinterface.NodeInfo
 	pvcNamespaceMap                               map[string]int
+
+	affinityDirty               bool
+	reqAntiAffinityDirty        bool
+	nonHostReqAntiAffinityDirty bool
+	pvcMapDirty                 bool
 
 	// randIntN returns a pseudo-random int in [0, n). It picks the positions of added nodes
 	// (see insertAddedNodeInfo). Shared by all layers of a store.
@@ -161,12 +329,10 @@ func (data *internalDeltaSnapshotData) locateNode(nodeName string) (schedulerint
 	return nil, nodeAbsent
 }
 
-func newInternalDeltaSnapshotData(randIntN func(n int) int) *internalDeltaSnapshotData {
+func newInternalDeltaSnapshotData(store *DeltaSnapshotStore, randIntN func(n int) int) *internalDeltaSnapshotData {
 	return &internalDeltaSnapshotData{
-		addedNodeIndex:      make(map[string]int),
-		modifiedNodeInfoMap: make(map[string]schedulerinterface.NodeInfo),
-		deletedNodeInfos:    make(map[string]bool),
-		randIntN:            randIntN,
+		store:    store,
+		randIntN: randIntN,
 	}
 }
 
@@ -225,7 +391,7 @@ func (data *internalDeltaSnapshotData) getNodeIndex(nodeName string) (int, bool)
 	if data.compactedNodeIndex == nil {
 		list := data.getNodeInfoList()
 		baseNodes := list[:len(list)-len(data.addedNodeInfos)]
-		data.compactedNodeIndex = make(map[string]int, len(baseNodes))
+		data.compactedNodeIndex = data.store.acquireCompactedIndex(len(baseNodes))
 		for i, ni := range baseNodes {
 			data.compactedNodeIndex[ni.Node().Name] = i
 		}
@@ -243,10 +409,9 @@ func (data *internalDeltaSnapshotData) getNodeIndex(nodeName string) (int, bool)
 func (data *internalDeltaSnapshotData) buildNodeInfoList() []schedulerinterface.NodeInfo {
 	baseList := data.baseData.getNodeInfoList()
 	totalLen := len(baseList) + len(data.addedNodeInfos) - len(data.deletedNodeInfos)
-	var nodeInfoList []schedulerinterface.NodeInfo
+	nodeInfoList := data.store.acquireNodeInfoList(totalLen)
 
 	if len(data.deletedNodeInfos) > 0 {
-		nodeInfoList = make([]schedulerinterface.NodeInfo, 0, totalLen)
 		for _, bni := range baseList {
 			if data.deletedNodeInfos[bni.Node().Name] {
 				continue
@@ -258,7 +423,7 @@ func (data *internalDeltaSnapshotData) buildNodeInfoList() []schedulerinterface.
 			nodeInfoList = append(nodeInfoList, bni)
 		}
 	} else {
-		nodeInfoList = make([]schedulerinterface.NodeInfo, len(baseList), totalLen)
+		nodeInfoList = nodeInfoList[:len(baseList)]
 		copy(nodeInfoList, baseList)
 		for name, mni := range data.modifiedNodeInfoMap {
 			if idx, found := data.baseData.getNodeIndex(name); found {
@@ -296,8 +461,84 @@ func (data *internalDeltaSnapshotData) replaceInNodeInfoList(nodeInfo scheduleri
 }
 
 func (data *internalDeltaSnapshotData) invalidateNodeInfoList() {
-	data.nodeInfoList = nil
-	data.compactedNodeIndex = nil
+	if data.nodeInfoList != nil {
+		data.store.releaseNodeInfoList(data.nodeInfoList)
+		data.nodeInfoList = nil
+	}
+	if data.compactedNodeIndex != nil {
+		data.store.releaseCompactedIndex(data.compactedNodeIndex)
+		data.compactedNodeIndex = nil
+	}
+}
+
+func (data *internalDeltaSnapshotData) releaseBuffers() {
+	if data == nil {
+		return
+	}
+	data.invalidateNodeInfoList()
+	if data.store != nil {
+		if data.ownedClones != nil {
+			for _, b := range data.ownedClones {
+				data.store.releaseSnapshotBundle(b)
+			}
+			data.store.releaseOwnedClonesMap(data.ownedClones)
+			data.ownedClones = nil
+		}
+		if len(data.retiredClones) > 0 {
+			for i, b := range data.retiredClones {
+				data.store.releaseSnapshotBundle(b)
+				data.retiredClones[i] = nil
+			}
+			data.retiredClones = nil
+		}
+		if data.modifiedNodeInfoMap != nil {
+			data.store.releaseModifiedNodeMap(data.modifiedNodeInfoMap)
+			data.modifiedNodeInfoMap = nil
+		}
+		if data.deletedNodeInfos != nil {
+			data.store.releaseDeletedNodesMap(data.deletedNodeInfos)
+			data.deletedNodeInfos = nil
+		}
+	}
+}
+
+func podHasPVC(pod *apiv1.Pod) bool {
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
+		if v.PersistentVolumeClaim != nil || v.Ephemeral != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (data *internalDeltaSnapshotData) invalidateAffinityCachesForNode(nodeInfo schedulerinterface.NodeInfo) {
+	if nodeInfo == nil {
+		return
+	}
+	if len(nodeInfo.GetPodsWithAffinity()) > 0 {
+		data.havePodsWithAffinity = nil
+		data.affinityDirty = true
+	}
+	if len(nodeInfo.GetPodsWithRequiredAntiAffinity()) > 0 {
+		data.havePodsWithRequiredAntiAffinity = nil
+		data.reqAntiAffinityDirty = true
+	}
+	if len(nodeInfo.GetPodsWithRequiredNonHostScopedAntiAffinity()) > 0 {
+		data.havePodsWithRequiredNonHostScopedAntiAffinity = nil
+		data.nonHostReqAntiAffinityDirty = true
+	}
+}
+
+func (data *internalDeltaSnapshotData) invalidatePodCachesForNode(nodeInfo schedulerinterface.NodeInfo) {
+	if nodeInfo == nil {
+		return
+	}
+	data.invalidateAffinityCachesForNode(nodeInfo)
+	if len(nodeInfo.GetPVCRefCounts()) > 0 {
+		data.pvcNamespaceMap = nil
+		data.pvcMapDirty = true
+	}
 }
 
 func (data *internalDeltaSnapshotData) addNodeInfo(nodeInfo schedulerinterface.NodeInfo) error {
@@ -312,6 +553,9 @@ func (data *internalDeltaSnapshotData) addNodeInfo(nodeInfo schedulerinterface.N
 		// base's positions and needs no compactedNodeIndex. Un-hiding the base node shifts the
 		// positions of the base nodes after it, so the list is rebuilt.
 		delete(data.deletedNodeInfos, nodeName)
+		if data.modifiedNodeInfoMap == nil {
+			data.modifiedNodeInfoMap = data.store.acquireModifiedNodeMap()
+		}
 		data.modifiedNodeInfoMap[nodeName] = nodeInfo
 		data.invalidateNodeInfoList()
 	default:
@@ -319,7 +563,7 @@ func (data *internalDeltaSnapshotData) addNodeInfo(nodeInfo schedulerinterface.N
 	}
 
 	if len(nodeInfo.GetPods()) > 0 {
-		data.clearPodCaches()
+		data.invalidatePodCachesForNode(nodeInfo)
 	}
 
 	return nil
@@ -348,6 +592,9 @@ func (data *internalDeltaSnapshotData) swapAddedNodeInfos(i, j int) {
 // whole groups before finding a matching node.
 func (data *internalDeltaSnapshotData) insertAddedNodeInfo(nodeInfo schedulerinterface.NodeInfo) {
 	pos := data.randIntN(len(data.addedNodeInfos) + 1)
+	if data.addedNodeIndex == nil {
+		data.addedNodeIndex = make(map[string]int)
+	}
 	data.addedNodeIndex[nodeInfo.Node().Name] = len(data.addedNodeInfos)
 	data.addedNodeInfos = append(data.addedNodeInfos, nodeInfo)
 	data.appendToNodeInfoList(nodeInfo)
@@ -356,29 +603,29 @@ func (data *internalDeltaSnapshotData) insertAddedNodeInfo(nodeInfo schedulerint
 
 // removeAddedNodeInfo removes nodeName from addedNodeInfos in O(1) by swapping it with the last
 // added node and truncating, and applies the same move to the cached list, whose suffix is
-// addedNodeInfos. Freed slots aren't cleared, since previously returned slices may share them
-// (in the root layer, List() returns addedNodeInfos itself).
+// addedNodeInfos. Freed slots are cleared so removed NodeInfos are not retained in backing arrays.
 func (data *internalDeltaSnapshotData) removeAddedNodeInfo(nodeName string) {
 	last := len(data.addedNodeInfos) - 1
 	data.swapAddedNodeInfos(data.addedNodeIndex[nodeName], last)
+	data.addedNodeInfos[last] = nil
 	data.addedNodeInfos = data.addedNodeInfos[:last]
 	if data.nodeInfoList != nil {
-		data.nodeInfoList = data.nodeInfoList[:len(data.nodeInfoList)-1]
+		lastList := len(data.nodeInfoList) - 1
+		data.nodeInfoList[lastList] = nil
+		data.nodeInfoList = data.nodeInfoList[:lastList]
 	}
 	delete(data.addedNodeIndex, nodeName)
-}
-
-func (data *internalDeltaSnapshotData) clearCaches() {
-	data.invalidateNodeInfoList()
-	data.clearPodCaches()
 }
 
 func (data *internalDeltaSnapshotData) clearPodCaches() {
 	data.havePodsWithAffinity = nil
 	data.havePodsWithRequiredAntiAffinity = nil
 	data.havePodsWithRequiredNonHostScopedAntiAffinity = nil
-	// TODO: update the cache when adding/removing pods instead of invalidating the whole cache
 	data.pvcNamespaceMap = nil
+	data.affinityDirty = true
+	data.reqAntiAffinityDirty = true
+	data.nonHostReqAntiAffinityDirty = true
+	data.pvcMapDirty = true
 }
 
 func (data *internalDeltaSnapshotData) removeNodeInfo(nodeName string) error {
@@ -391,19 +638,62 @@ func (data *internalDeltaSnapshotData) removeNodeInfo(nodeName string) error {
 		data.removeAddedNodeInfo(nodeName)
 		// Pod-derived caches can only refer to the node if it has pods.
 		if len(nodeInfo.GetPods()) > 0 {
-			data.clearPodCaches()
+			data.invalidatePodCachesForNode(nodeInfo)
 		}
 		return nil
 	case nodeModified:
-		// Drop the local copy and hide the base node.
+		// Drop the local copy and hide the base node. Defer returning any owned
+		// clone bundle until this layer is discarded so callers (including
+		// invalidatePodCachesForNode below and PredicateSnapshot.RemoveNodeInfo)
+		// can still inspect the removed NodeInfo until Revert/Commit.
 		delete(data.modifiedNodeInfoMap, nodeName)
+		if b, ok := data.ownedClones[nodeName]; ok {
+			delete(data.ownedClones, nodeName)
+			data.retiredClones = append(data.retiredClones, b)
+		}
+		if data.deletedNodeInfos == nil {
+			data.deletedNodeInfos = data.store.acquireDeletedNodesMap()
+		}
 		data.deletedNodeInfos[nodeName] = true
 	case nodeInBase:
+		if data.deletedNodeInfos == nil {
+			data.deletedNodeInfos = data.store.acquireDeletedNodesMap()
+		}
 		data.deletedNodeInfos[nodeName] = true
 	}
 
 	// Hiding a base node shifts the positions of the base nodes after it, so the list is rebuilt.
-	data.clearCaches()
+	data.invalidateNodeInfoList()
+	if len(nodeInfo.GetPods()) > 0 {
+		data.invalidatePodCachesForNode(nodeInfo)
+	}
+	return nil
+}
+
+func (data *internalDeltaSnapshotData) replaceNodeInfo(nodeInfo schedulerinterface.NodeInfo) error {
+	nodeName := nodeInfo.Node().Name
+	oldNodeInfo, location := data.locateNode(nodeName)
+	switch location {
+	case nodeAbsent, nodeDeleted:
+		return clustersnapshot.ErrNodeNotFound
+	case nodeAdded:
+		data.addedNodeInfos[data.addedNodeIndex[nodeName]] = nodeInfo
+	case nodeModified:
+		if b, ok := data.ownedClones[nodeName]; ok {
+			delete(data.ownedClones, nodeName)
+			data.retiredClones = append(data.retiredClones, b)
+		}
+		data.modifiedNodeInfoMap[nodeName] = nodeInfo
+	case nodeInBase:
+		if data.modifiedNodeInfoMap == nil {
+			data.modifiedNodeInfoMap = data.store.acquireModifiedNodeMap()
+		}
+		data.modifiedNodeInfoMap[nodeName] = nodeInfo
+	}
+
+	data.replaceInNodeInfoList(nodeInfo)
+	data.invalidatePodCachesForNode(oldNodeInfo)
+	data.invalidatePodCachesForNode(nodeInfo)
 	return nil
 }
 
@@ -414,10 +704,23 @@ func (data *internalDeltaSnapshotData) nodeInfoToModify(nodeName string) (schedu
 	case nodeAdded, nodeModified:
 		return nodeInfo, true
 	case nodeInBase:
-		dni := nodeInfo.Snapshot()
+		var dni schedulerinterface.NodeInfo
+		if fni, ok := nodeInfo.(*framework.NodeInfo); ok && data.store != nil {
+			b := data.store.acquireSnapshotBundle()
+			dni = framework.SnapshotInto(b, fni, 4)
+			if data.ownedClones == nil {
+				data.ownedClones = data.store.acquireOwnedClonesMap()
+			}
+			data.ownedClones[nodeName] = b
+		} else {
+			dni = nodeInfo.Snapshot()
+		}
+		if data.modifiedNodeInfoMap == nil {
+			data.modifiedNodeInfoMap = data.store.acquireModifiedNodeMap()
+		}
 		data.modifiedNodeInfoMap[nodeName] = dni
 		data.replaceInNodeInfoList(dni)
-		data.clearPodCaches()
+		data.invalidateAffinityCachesForNode(nodeInfo)
 		return dni, true
 	default:
 		return nil, false
@@ -430,9 +733,28 @@ func (data *internalDeltaSnapshotData) addPodInfo(podInfo schedulerinterface.Pod
 		return clustersnapshot.ErrNodeNotFound
 	}
 
+	hadAff := len(ni.GetPodsWithAffinity()) > 0
+	hadReq := len(ni.GetPodsWithRequiredAntiAffinity()) > 0
+	hadNonHost := len(ni.GetPodsWithRequiredNonHostScopedAntiAffinity()) > 0
+
 	ni.AddPodInfo(podInfo)
 
-	data.clearPodCaches()
+	if !hadAff && len(ni.GetPodsWithAffinity()) > 0 {
+		data.havePodsWithAffinity = nil
+		data.affinityDirty = true
+	}
+	if !hadReq && len(ni.GetPodsWithRequiredAntiAffinity()) > 0 {
+		data.havePodsWithRequiredAntiAffinity = nil
+		data.reqAntiAffinityDirty = true
+	}
+	if !hadNonHost && len(ni.GetPodsWithRequiredNonHostScopedAntiAffinity()) > 0 {
+		data.havePodsWithRequiredNonHostScopedAntiAffinity = nil
+		data.nonHostReqAntiAffinityDirty = true
+	}
+	if podHasPVC(podInfo.GetPod()) {
+		data.pvcNamespaceMap = nil
+		data.pvcMapDirty = true
+	}
 	return nil
 }
 
@@ -459,50 +781,179 @@ func (data *internalDeltaSnapshotData) removePod(namespace, name, nodeName strin
 	// The clone shares PodInfos with current, and RemovePod matches pods by UID anyway.
 	// The node is guaranteed to exist because it was checked via getNodeInfo.
 	ni, _ := data.nodeInfoToModify(nodeName)
+	hadAff := len(ni.GetPodsWithAffinity()) > 0
+	hadReq := len(ni.GetPodsWithRequiredAntiAffinity()) > 0
+	hadNonHost := len(ni.GetPodsWithRequiredNonHostScopedAntiAffinity()) > 0
+
 	if err := ni.RemovePod(klog.Background(), podInfo.GetPod()); err != nil {
 		return fmt.Errorf("cannot remove pod; %v", err)
 	}
 
-	data.clearPodCaches()
+	if hadAff && len(ni.GetPodsWithAffinity()) == 0 {
+		data.havePodsWithAffinity = nil
+		data.affinityDirty = true
+	}
+	if hadReq && len(ni.GetPodsWithRequiredAntiAffinity()) == 0 {
+		data.havePodsWithRequiredAntiAffinity = nil
+		data.reqAntiAffinityDirty = true
+	}
+	if hadNonHost && len(ni.GetPodsWithRequiredNonHostScopedAntiAffinity()) == 0 {
+		data.havePodsWithRequiredNonHostScopedAntiAffinity = nil
+		data.nonHostReqAntiAffinityDirty = true
+	}
+	if podHasPVC(podInfo.GetPod()) {
+		data.pvcNamespaceMap = nil
+		data.pvcMapDirty = true
+	}
 	return nil
 }
 
-func (data *internalDeltaSnapshotData) isPVCUsedByPods(key string) bool {
+func (data *internalDeltaSnapshotData) getPVCNamespaceMap() map[string]int {
 	if data.pvcNamespaceMap != nil {
-		return data.pvcNamespaceMap[key] > 0
+		return data.pvcNamespaceMap
+	}
+	if data.baseData != nil && !data.pvcMapDirty {
+		res := data.baseData.getPVCNamespaceMap()
+		data.pvcNamespaceMap = res
+		return res
 	}
 	nodeInfos := data.getNodeInfoList()
-	pvcNamespaceMap := make(map[string]int)
+	var pvcNamespaceMap map[string]int
 	for _, v := range nodeInfos {
 		for k, i := range v.GetPVCRefCounts() {
+			if pvcNamespaceMap == nil {
+				pvcNamespaceMap = make(map[string]int)
+			}
 			pvcNamespaceMap[k] += i
 		}
 	}
+	if pvcNamespaceMap == nil {
+		pvcNamespaceMap = emptyPVCMap
+	}
 	data.pvcNamespaceMap = pvcNamespaceMap
-	return data.pvcNamespaceMap[key] > 0
+	return pvcNamespaceMap
+}
+
+func (data *internalDeltaSnapshotData) isPVCUsedByPods(key string) bool {
+	return data.getPVCNamespaceMap()[key] > 0
+}
+
+func (data *internalDeltaSnapshotData) getHavePodsWithAffinityList() []schedulerinterface.NodeInfo {
+	if data.havePodsWithAffinity != nil {
+		return data.havePodsWithAffinity
+	}
+	if data.baseData != nil && !data.affinityDirty {
+		res := data.baseData.getHavePodsWithAffinityList()
+		data.havePodsWithAffinity = res
+		return res
+	}
+	nodeInfoList := data.getNodeInfoList()
+	var result []schedulerinterface.NodeInfo
+	for _, node := range nodeInfoList {
+		if len(node.GetPodsWithAffinity()) > 0 {
+			result = append(result, node)
+		}
+	}
+	if len(result) == 0 {
+		result = emptyNodeInfoSlice
+	} else {
+		result = slices.Clip(result)
+	}
+	data.havePodsWithAffinity = result
+	return result
+}
+
+func (data *internalDeltaSnapshotData) getHavePodsWithRequiredAntiAffinityList() []schedulerinterface.NodeInfo {
+	if data.havePodsWithRequiredAntiAffinity != nil {
+		return data.havePodsWithRequiredAntiAffinity
+	}
+	if data.baseData != nil && !data.reqAntiAffinityDirty {
+		res := data.baseData.getHavePodsWithRequiredAntiAffinityList()
+		data.havePodsWithRequiredAntiAffinity = res
+		return res
+	}
+	nodeInfoList := data.getNodeInfoList()
+	var result []schedulerinterface.NodeInfo
+	for _, node := range nodeInfoList {
+		if len(node.GetPodsWithRequiredAntiAffinity()) > 0 {
+			result = append(result, node)
+		}
+	}
+	if len(result) == 0 {
+		result = emptyNodeInfoSlice
+	} else {
+		result = slices.Clip(result)
+	}
+	data.havePodsWithRequiredAntiAffinity = result
+	return result
+}
+
+func (data *internalDeltaSnapshotData) getHavePodsWithRequiredNonHostScopedAntiAffinityList() []schedulerinterface.NodeInfo {
+	if data.havePodsWithRequiredNonHostScopedAntiAffinity != nil {
+		return data.havePodsWithRequiredNonHostScopedAntiAffinity
+	}
+	if data.baseData != nil && !data.nonHostReqAntiAffinityDirty {
+		res := data.baseData.getHavePodsWithRequiredNonHostScopedAntiAffinityList()
+		data.havePodsWithRequiredNonHostScopedAntiAffinity = res
+		return res
+	}
+	nodeInfoList := data.getNodeInfoList()
+	var result []schedulerinterface.NodeInfo
+	for _, node := range nodeInfoList {
+		if len(node.GetPodsWithRequiredNonHostScopedAntiAffinity()) > 0 {
+			result = append(result, node)
+		}
+	}
+	if len(result) == 0 {
+		result = emptyNodeInfoSlice
+	} else {
+		result = slices.Clip(result)
+	}
+	data.havePodsWithRequiredNonHostScopedAntiAffinity = result
+	return result
 }
 
 func (data *internalDeltaSnapshotData) fork() *internalDeltaSnapshotData {
-	forkedData := newInternalDeltaSnapshotData(data.randIntN)
+	forkedData := newInternalDeltaSnapshotData(data.store, data.randIntN)
 	forkedData.baseData = data
 	return forkedData
 }
 
 // commitModifiedNodeInfo stores nodeInfo, a modified copy of a node visible in this layer,
-// keeping the node's position in the cached list.
-func (data *internalDeltaSnapshotData) commitModifiedNodeInfo(nodeInfo schedulerinterface.NodeInfo) error {
+// keeping the node's position in the cached list. When ownedBundle is non-nil and this
+// layer is non-root, ownership of the pooled bundle transfers into this layer.
+func (data *internalDeltaSnapshotData) commitModifiedNodeInfo(nodeInfo schedulerinterface.NodeInfo, ownedBundle *framework.NodeInfoBundle) error {
 	nodeName := nodeInfo.Node().Name
-	switch _, location := data.locateNode(nodeName); location {
+	oldNodeInfo, location := data.locateNode(nodeName)
+	var oldBundle *framework.NodeInfoBundle
+	switch location {
 	case nodeAbsent, nodeDeleted:
 		return clustersnapshot.ErrNodeNotFound
 	case nodeAdded:
 		data.addedNodeInfos[data.addedNodeIndex[nodeName]] = nodeInfo
 	case nodeModified, nodeInBase:
+		if b, ok := data.ownedClones[nodeName]; ok && b != ownedBundle {
+			delete(data.ownedClones, nodeName)
+			oldBundle = b
+		}
+		if data.modifiedNodeInfoMap == nil {
+			data.modifiedNodeInfoMap = data.store.acquireModifiedNodeMap()
+		}
 		data.modifiedNodeInfoMap[nodeName] = nodeInfo
+		if ownedBundle != nil && data.baseData != nil {
+			if data.ownedClones == nil {
+				data.ownedClones = data.store.acquireOwnedClonesMap()
+			}
+			data.ownedClones[nodeName] = ownedBundle
+		}
 	}
 
 	data.replaceInNodeInfoList(nodeInfo)
-	data.clearPodCaches()
+	data.invalidatePodCachesForNode(oldNodeInfo)
+	data.invalidatePodCachesForNode(nodeInfo)
+	if oldBundle != nil {
+		data.store.releaseSnapshotBundle(oldBundle)
+	}
 	return nil
 }
 
@@ -518,9 +969,13 @@ func (data *internalDeltaSnapshotData) commit() (*internalDeltaSnapshotData, err
 			return nil, err
 		}
 	}
-	for _, node := range data.modifiedNodeInfoMap {
-		if err := data.baseData.commitModifiedNodeInfo(node); err != nil {
+	for nodeName, node := range data.modifiedNodeInfoMap {
+		ownedBundle := data.ownedClones[nodeName]
+		if err := data.baseData.commitModifiedNodeInfo(node, ownedBundle); err != nil {
 			return nil, err
+		}
+		if ownedBundle != nil {
+			delete(data.ownedClones, nodeName)
 		}
 	}
 	// Nodes added here that the base deleted become modifications in the base, at their original
@@ -541,56 +996,17 @@ func (snapshot *deltaSnapshotStoreNodeLister) List() ([]schedulerinterface.NodeI
 
 // HavePodsWithAffinityList returns list of all node infos with pods that have affinity constrints.
 func (snapshot *deltaSnapshotStoreNodeLister) HavePodsWithAffinityList() ([]schedulerinterface.NodeInfo, error) {
-	data := snapshot.data
-	if data.havePodsWithAffinity != nil {
-		return data.havePodsWithAffinity, nil
-	}
-
-	nodeInfoList := snapshot.data.getNodeInfoList()
-	havePodsWithAffinityList := make([]schedulerinterface.NodeInfo, 0, len(nodeInfoList))
-	for _, node := range nodeInfoList {
-		if len(node.GetPodsWithAffinity()) > 0 {
-			havePodsWithAffinityList = append(havePodsWithAffinityList, node)
-		}
-	}
-	data.havePodsWithAffinity = havePodsWithAffinityList
-	return data.havePodsWithAffinity, nil
+	return snapshot.data.getHavePodsWithAffinityList(), nil
 }
 
 // HavePodsWithRequiredAntiAffinityList returns the list of NodeInfos of nodes with pods with required anti-affinity terms.
 func (snapshot *deltaSnapshotStoreNodeLister) HavePodsWithRequiredAntiAffinityList() ([]schedulerinterface.NodeInfo, error) {
-	data := snapshot.data
-	if data.havePodsWithRequiredAntiAffinity != nil {
-		return data.havePodsWithRequiredAntiAffinity, nil
-	}
-
-	nodeInfoList := snapshot.data.getNodeInfoList()
-	havePodsWithRequiredAntiAffinityList := make([]schedulerinterface.NodeInfo, 0, len(nodeInfoList))
-	for _, node := range nodeInfoList {
-		if len(node.GetPodsWithRequiredAntiAffinity()) > 0 {
-			havePodsWithRequiredAntiAffinityList = append(havePodsWithRequiredAntiAffinityList, node)
-		}
-	}
-	data.havePodsWithRequiredAntiAffinity = havePodsWithRequiredAntiAffinityList
-	return data.havePodsWithRequiredAntiAffinity, nil
+	return snapshot.data.getHavePodsWithRequiredAntiAffinityList(), nil
 }
 
 // HavePodsWithRequiredNonHostScopedAntiAffinityList returns nodes containing pods that require a wider topology scan (topologyKey other than hostname).
 func (snapshot *deltaSnapshotStoreNodeLister) HavePodsWithRequiredNonHostScopedAntiAffinityList() ([]schedulerinterface.NodeInfo, error) {
-	data := snapshot.data
-	if data.havePodsWithRequiredNonHostScopedAntiAffinity != nil {
-		return data.havePodsWithRequiredNonHostScopedAntiAffinity, nil
-	}
-
-	nodeInfoList := snapshot.data.getNodeInfoList()
-	havePodsWithRequiredNonHostScopedAntiAffinityList := make([]schedulerinterface.NodeInfo, 0, len(nodeInfoList))
-	for _, node := range nodeInfoList {
-		if len(node.GetPodsWithRequiredNonHostScopedAntiAffinity()) > 0 {
-			havePodsWithRequiredNonHostScopedAntiAffinityList = append(havePodsWithRequiredNonHostScopedAntiAffinityList, node)
-		}
-	}
-	data.havePodsWithRequiredNonHostScopedAntiAffinity = havePodsWithRequiredNonHostScopedAntiAffinityList
-	return data.havePodsWithRequiredNonHostScopedAntiAffinity, nil
+	return snapshot.data.getHavePodsWithRequiredNonHostScopedAntiAffinityList(), nil
 }
 
 // Get returns node info by node name.
@@ -691,6 +1107,71 @@ func (snapshot *DeltaSnapshotStore) StoreNodeInfo(nodeInfo *framework.NodeInfo) 
 	return snapshot.data.addNodeInfo(nodeInfo)
 }
 
+// ReplaceNodeInfo replaces an existing node in place without creating a deletion
+// tombstone or invalidating the cached nodeInfoList in the current layer.
+func (snapshot *DeltaSnapshotStore) ReplaceNodeInfo(nodeInfo *framework.NodeInfo) error {
+	return snapshot.data.replaceNodeInfo(nodeInfo)
+}
+
+// StoreNodeInfos bulk-populates nodes into the snapshot. On a fresh empty root store,
+// it performs a single inside-out Fisher-Yates shuffle and one index-population pass
+// instead of per-node map lookups and repeated index updates during swaps.
+func (snapshot *DeltaSnapshotStore) StoreNodeInfos(nodes []*framework.NodeInfo) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	data := snapshot.data
+	if data.baseData != nil || len(data.addedNodeInfos) != 0 {
+		for _, ni := range nodes {
+			if err := data.addNodeInfo(ni); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	n := len(nodes)
+	var added []schedulerinterface.NodeInfo
+	if cap(data.addedNodeInfos) >= n {
+		added = data.addedNodeInfos[:n]
+	} else {
+		added = make([]schedulerinterface.NodeInfo, n)
+	}
+	randIntN := data.randIntN
+	for i, ni := range nodes {
+		j := randIntN(i + 1)
+		if j != i {
+			added[i] = added[j]
+		}
+		added[j] = ni
+	}
+
+	idxMap := data.addedNodeIndex
+	if idxMap == nil {
+		idxMap = make(map[string]int, n)
+	}
+	for i, ni := range added {
+		name := ni.Node().Name
+		if _, dup := idxMap[name]; dup {
+			clear(added)
+			data.addedNodeInfos = added[:0]
+			clear(idxMap)
+			data.addedNodeIndex = idxMap
+			for _, orig := range nodes {
+				if err := data.addNodeInfo(orig); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		idxMap[name] = i
+	}
+	data.addedNodeInfos = added
+	data.addedNodeIndex = idxMap
+	data.clearPodCaches()
+	return nil
+}
+
 // StorePodInfo adds pod to the snapshot and schedules it to given node.
 func (snapshot *DeltaSnapshotStore) StorePodInfo(podInfo *framework.PodInfo, nodeName string) error {
 	return snapshot.data.addPodInfo(podInfo, nodeName)
@@ -716,23 +1197,116 @@ func (snapshot *DeltaSnapshotStore) Fork() {
 // Time: O(1)
 func (snapshot *DeltaSnapshotStore) Revert() {
 	if snapshot.data.baseData != nil {
-		snapshot.data = snapshot.data.baseData
+		old := snapshot.data
+		snapshot.data = old.baseData
+		old.releaseBuffers()
 	}
 }
 
 // Commit commits changes done after forking.
 // Time: O(n), where n = size of delta (number of nodes added, modified or deleted since forking)
 func (snapshot *DeltaSnapshotStore) Commit() error {
-	newData, err := snapshot.data.commit()
+	old := snapshot.data
+	newData, err := old.commit()
 	if err != nil {
 		return err
 	}
 	snapshot.data = newData
+	if old != newData {
+		old.releaseBuffers()
+	}
 	return nil
+}
+
+// TrimPools releases all pooled temporary buffers, maps, and snapshot bundles so
+// idle snapshots retain zero scratch memory between autoscaling cycles.
+func (snapshot *DeltaSnapshotStore) TrimPools() {
+	snapshot.nodeInfoListPool = nil
+	snapshot.compactedIndexPool = nil
+	snapshot.snapshotPool = nil
+	snapshot.modifiedNodeMapPool = nil
+	snapshot.ownedClonesMapPool = nil
+	snapshot.deletedNodesMapPool = nil
+	snapshot.rootAddedNodesPool = nil
+	snapshot.rootAddedIndexPool = nil
+}
+
+// TrimPoolsForReuse caps pooled temporary buffers to a bounded warm working set so
+// repeated autoscaler cycles reuse warm scratch buffers without unbounded retention.
+func (snapshot *DeltaSnapshotStore) TrimPoolsForReuse() {
+	if len(snapshot.snapshotPool) > maxRetainedSnapshotCount {
+		clear(snapshot.snapshotPool[maxRetainedSnapshotCount:])
+		snapshot.snapshotPool = snapshot.snapshotPool[:maxRetainedSnapshotCount]
+	}
+	if len(snapshot.nodeInfoListPool) > maxRetainedNodeInfoLists {
+		clear(snapshot.nodeInfoListPool[maxRetainedNodeInfoLists:])
+		snapshot.nodeInfoListPool = snapshot.nodeInfoListPool[:maxRetainedNodeInfoLists]
+	}
+	if len(snapshot.compactedIndexPool) > maxRetainedMaps {
+		clear(snapshot.compactedIndexPool[maxRetainedMaps:])
+		snapshot.compactedIndexPool = snapshot.compactedIndexPool[:maxRetainedMaps]
+	}
+	if len(snapshot.modifiedNodeMapPool) > maxRetainedMaps {
+		clear(snapshot.modifiedNodeMapPool[maxRetainedMaps:])
+		snapshot.modifiedNodeMapPool = snapshot.modifiedNodeMapPool[:maxRetainedMaps]
+	}
+	if len(snapshot.ownedClonesMapPool) > maxRetainedMaps {
+		clear(snapshot.ownedClonesMapPool[maxRetainedMaps:])
+		snapshot.ownedClonesMapPool = snapshot.ownedClonesMapPool[:maxRetainedMaps]
+	}
+	if len(snapshot.deletedNodesMapPool) > maxRetainedMaps {
+		clear(snapshot.deletedNodesMapPool[maxRetainedMaps:])
+		snapshot.deletedNodesMapPool = snapshot.deletedNodesMapPool[:maxRetainedMaps]
+	}
 }
 
 // Clear reset cluster snapshot to empty, unforked state
 // Time: O(1)
 func (snapshot *DeltaSnapshotStore) Clear() {
-	snapshot.data = newInternalDeltaSnapshotData(snapshot.randIntN)
+	if old := snapshot.data; old != nil {
+		cur := old
+		for cur.baseData != nil {
+			parent := cur.baseData
+			cur.releaseBuffers()
+			cur = parent
+		}
+		if cap(cur.addedNodeInfos) > 0 && cap(cur.addedNodeInfos) <= maxRetainedRootNodesCap {
+			full := cur.addedNodeInfos[:cap(cur.addedNodeInfos)]
+			clear(full)
+			snapshot.rootAddedNodesPool = full[:0]
+		} else {
+			snapshot.rootAddedNodesPool = nil
+		}
+		if cur.addedNodeIndex != nil && len(cur.addedNodeIndex) <= maxRetainedRootNodesCap {
+			clear(cur.addedNodeIndex)
+			snapshot.rootAddedIndexPool = cur.addedNodeIndex
+		} else {
+			snapshot.rootAddedIndexPool = nil
+		}
+	}
+	snapshot.TrimPoolsForReuse()
+	fresh := newInternalDeltaSnapshotData(snapshot, snapshot.randIntN)
+	if snapshot.rootAddedNodesPool != nil {
+		fresh.addedNodeInfos = snapshot.rootAddedNodesPool
+		snapshot.rootAddedNodesPool = nil
+	}
+	if snapshot.rootAddedIndexPool != nil {
+		fresh.addedNodeIndex = snapshot.rootAddedIndexPool
+		snapshot.rootAddedIndexPool = nil
+	}
+	snapshot.data = fresh
+}
+
+// ReserveNodes pre-sizes the added-node containers on a fresh, unforked empty store
+// to avoid incremental slice and map growth during bulk SetClusterState population.
+func (snapshot *DeltaSnapshotStore) ReserveNodes(n int) {
+	if n <= 0 || snapshot.data == nil || snapshot.data.baseData != nil || len(snapshot.data.addedNodeInfos) != 0 {
+		return
+	}
+	if cap(snapshot.data.addedNodeInfos) < n {
+		snapshot.data.addedNodeInfos = make([]schedulerinterface.NodeInfo, 0, n)
+	}
+	if snapshot.data.addedNodeIndex == nil {
+		snapshot.data.addedNodeIndex = make(map[string]int, n)
+	}
 }

@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
+	core_utils "sigs.k8s.io/cluster-autoscaler/pkg/simulator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/store"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/testsnapshot"
@@ -537,6 +538,126 @@ func TestDetermineBestPodEquivalenceGroupToFastpath(t *testing.T) {
 			nodeInfo := framework.NewTestNodeInfo(makeNode(100, 100, 10, "oldnode", "zone-jupiter"))
 			result := determineBestPEGToFastpath(tc.podsEquivalenceGroups, nodeInfo)
 			assert.Equal(t, tc.expectResult, result)
+		})
+	}
+}
+
+func TestBinpackingEstimateWithArenaAndProtoPodInfo(t *testing.T) {
+	clusterSnapshot := testsnapshot.NewTestSnapshotOrDie(t)
+	assert.NoError(t, clusterSnapshot.AddNodeInfo(framework.NewTestNodeInfo(makeNode(100, 100, 10, "existing", "zone-a"))))
+
+	// 40 distinct pods (2 per 1000m node -> 20 nodes, exceeding the 16-slot arena chunk size)
+	// plus a second PEG to exercise lazy protoPodInfo and multi-chunk arena growth/trimming.
+	peg1Pods := make([]*apiv1.Pod, 40)
+	for i := range peg1Pods {
+		peg1Pods[i] = BuildTestPod(fmt.Sprintf("big-%d", i), 500, 100, WithNamespace("ns"), WithLabels(map[string]string{"app": "big"}))
+	}
+	peg2Pods := make([]*apiv1.Pod, 10)
+	for i := range peg2Pods {
+		peg2Pods[i] = BuildTestPod(fmt.Sprintf("small-%d", i), 200, 100, WithNamespace("ns"), WithLabels(map[string]string{"app": "small"}))
+	}
+	pegs := []PodEquivalenceGroup{{Pods: peg1Pods}, {Pods: peg2Pods}}
+
+	templateNode := makeNode(1000, 5000, 20, "template", "zone-a")
+	dsPod := BuildTestPod("ds-pod", 0, 0, WithNamespace("kube-system"))
+	templateInfo := framework.NewTestNodeInfo(templateNode, dsPod)
+
+	limiter := NewThresholdBasedEstimationLimiter([]Threshold{NewStaticThreshold(100, 0)})
+	orderer := NewDecreasingPodOrderer()
+	arena := &core_utils.SanitizeArena{}
+
+	for _, fastpath := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fastpath=%v", fastpath), func(t *testing.T) {
+			ref := NewBinpackingNodeEstimator(clusterSnapshot, limiter, orderer, nil, nil, fastpath)
+			withArena := newBinpackingNodeEstimatorWithArena(clusterSnapshot, limiter, orderer, nil, nil, fastpath, arena)
+
+			wantNodes, wantPods := ref.Estimate(context.Background(), pegs, templateInfo, nil)
+			for iter := range 2 {
+				gotNodes, gotPods := withArena.Estimate(context.Background(), pegs, templateInfo, nil)
+				assert.Equal(t, wantNodes, gotNodes, "iter %d node count mismatch", iter)
+				assert.Equal(t, wantPods, gotPods, "iter %d scheduled pods mismatch", iter)
+			}
+		})
+	}
+}
+
+func TestBinpackingEstimateFastStateAndSliceTracking(t *testing.T) {
+	clusterSnapshot := testsnapshot.NewTestSnapshotOrDie(t)
+	// Add 20 unrelated cluster nodes so SchedulePodOnAnyOfNodes is verified to only probe newly added nodes.
+	for i := range 20 {
+		assert.NoError(t, clusterSnapshot.AddNodeInfo(framework.NewTestNodeInfo(makeNode(1000, 5000, 10, fmt.Sprintf("existing-%d", i), "zone-jupiter"))))
+	}
+
+	// PEG1 fills 10 new nodes to 700m/1000m (exceeding the 8-node inline threshold -> exercises lazy newNodeIndexByName),
+	// PEG2 adds 10 small 250m pods that must pack onto earlier added nodes (not existing cluster nodes!).
+	peg1 := makePodEquivalenceGroup(BuildTestPod("big", 700, 100, WithNamespace("ns"), WithLabels(map[string]string{"app": "big"})), 10)
+	peg2 := makePodEquivalenceGroup(BuildTestPod("small", 250, 100, WithNamespace("ns"), WithLabels(map[string]string{"app": "small"})), 10)
+	pegs := []PodEquivalenceGroup{peg1, peg2}
+
+	templateInfo := framework.NewTestNodeInfo(makeNode(1000, 5000, 20, "template", "zone-mars"))
+	limiter := NewThresholdBasedEstimationLimiter([]Threshold{NewStaticThreshold(100, 0)})
+	orderer := NewDecreasingPodOrderer()
+
+	var analysedNodes map[string]bool
+	analyser := func(_ clustersnapshot.ClusterSnapshot, _ cloudprovider.NodeGroup, _ *framework.NodeInfo, nodesWithPods map[string]bool) {
+		analysedNodes = nodesWithPods
+	}
+
+	for _, tc := range []struct {
+		fastpath        bool
+		expectNodeCount int
+	}{
+		// Non-fastpath: 10 big nodes (700m each), the 10 small pods pack into the 300m leftovers on those nodes.
+		{fastpath: false, expectNodeCount: 10},
+		// Fastpath: the big PEG is moved last for fastpath, so small pods take 3 nodes first and big pods take 10 more.
+		{fastpath: true, expectNodeCount: 13},
+	} {
+		t.Run(fmt.Sprintf("fastpath=%v", tc.fastpath), func(t *testing.T) {
+			noAnalyserEst := NewBinpackingNodeEstimator(clusterSnapshot, limiter, orderer, nil, nil, tc.fastpath)
+			withAnalyserEst := NewBinpackingNodeEstimator(clusterSnapshot, limiter, orderer, nil, analyser, tc.fastpath)
+
+			gotNodesNoAnalyser, gotPodsNoAnalyser := noAnalyserEst.Estimate(t.Context(), pegs, templateInfo, nil)
+			gotNodesAnalyser, gotPodsAnalyser := withAnalyserEst.Estimate(t.Context(), pegs, templateInfo, nil)
+
+			assert.Equal(t, tc.expectNodeCount, gotNodesNoAnalyser)
+			assert.Equal(t, 20, len(gotPodsNoAnalyser))
+			assert.Equal(t, gotNodesAnalyser, gotNodesNoAnalyser)
+			assert.Equal(t, gotPodsAnalyser, gotPodsNoAnalyser)
+			assert.Equal(t, gotNodesAnalyser, len(analysedNodes))
+			for name := range analysedNodes {
+				assert.NotContains(t, name, "existing-", "binpacking must never place pods on pre-existing cluster nodes")
+			}
+		})
+	}
+}
+
+func TestBinpackingEstimateHeterogeneousPodEquivalenceGroup(t *testing.T) {
+	clusterSnapshot := testsnapshot.NewTestSnapshotOrDie(t)
+	templateNode := makeNode(4000, 8192, 20, "template", "zone-a")
+	templateNode.Labels["pool"] = "a"
+	templateInfo := framework.NewTestNodeInfo(templateNode)
+
+	p0 := BuildTestPod("p0-small", 1000, 512, WithNamespace("ns"))
+	p0.Spec.NodeSelector = map[string]string{"pool": "a"}
+	p1 := BuildTestPod("p1-large", 3500, 512, WithNamespace("ns"))
+	p1.Spec.NodeSelector = map[string]string{"pool": "a"}
+	p2Incompatible := BuildTestPod("p2-other-pool", 500, 512, WithNamespace("ns"))
+	p2Incompatible.Spec.NodeSelector = map[string]string{"pool": "other"}
+
+	heteroGroup := []PodEquivalenceGroup{{
+		Pods: []*apiv1.Pod{p0, p1, p2Incompatible},
+	}}
+
+	limiter := NewThresholdBasedEstimationLimiter([]Threshold{NewStaticThreshold(100, 0)})
+	orderer := NewDecreasingPodOrderer()
+
+	for _, fastpath := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fastpath=%v", fastpath), func(t *testing.T) {
+			est := NewBinpackingNodeEstimator(clusterSnapshot, limiter, orderer, nil, nil, fastpath)
+			gotNodes, gotPods := est.Estimate(t.Context(), heteroGroup, templateInfo, nil)
+			// p0 (1000m) + p1 (3500m) exceed a single 4000m node -> require 2 nodes; p2Incompatible must not schedule.
+			assert.Equal(t, 2, gotNodes)
+			assert.Equal(t, []*apiv1.Pod{p0, p1}, gotPods)
 		})
 	}
 }

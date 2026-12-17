@@ -22,6 +22,7 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
+	core_utils "sigs.k8s.io/cluster-autoscaler/pkg/simulator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 )
@@ -56,6 +57,14 @@ type Estimator interface {
 	Estimate(gocontext.Context, []PodEquivalenceGroup, *framework.NodeInfo, cloudprovider.NodeGroup) (int, []*apiv1.Pod)
 }
 
+// EstimationWaveLifecycle is an optional interface implemented by estimators that retain
+// temporary simulation buffers across multiple Estimate calls in a single ScaleUp wave
+// and release them when the wave finishes.
+type EstimationWaveLifecycle interface {
+	BeginWave()
+	EndWave()
+}
+
 // EstimatorBuilder creates a new estimator object.
 type EstimatorBuilder func(clustersnapshot.ClusterSnapshot, EstimationContext) Estimator
 
@@ -66,10 +75,11 @@ type EstimationAnalyserFunc func(clustersnapshot.ClusterSnapshot, cloudprovider.
 func NewEstimatorBuilder(name string, limiter EstimationLimiter, orderer EstimationPodOrderer, estimationAnalyserFunc EstimationAnalyserFunc, fastpathBinpackingEnabled bool) (EstimatorBuilder, error) {
 	switch name {
 	case BinpackingEstimatorName:
+		arena := &core_utils.SanitizeArena{}
 		return func(
 			clusterSnapshot clustersnapshot.ClusterSnapshot,
 			context EstimationContext) Estimator {
-			return NewBinpackingNodeEstimator(clusterSnapshot, limiter, orderer, context, estimationAnalyserFunc, fastpathBinpackingEnabled)
+			return newBinpackingNodeEstimatorWithArena(clusterSnapshot, limiter, orderer, context, estimationAnalyserFunc, fastpathBinpackingEnabled, arena)
 		}, nil
 	}
 	return nil, fmt.Errorf("unknown estimator: %s", name)

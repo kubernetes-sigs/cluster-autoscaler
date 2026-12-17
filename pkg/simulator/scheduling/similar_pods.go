@@ -17,7 +17,7 @@ limitations under the License.
 package scheduling
 
 import (
-	"reflect"
+	"maps"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils"
 
@@ -25,6 +25,13 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/drain"
 	pod_utils "sigs.k8s.io/cluster-autoscaler/pkg/utils/pod"
 )
+
+func labelMapsEqual(a, b map[string]string) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	return maps.Equal(a, b)
+}
 
 // SimilarPodsSchedulingInfo data structure is used to avoid running predicates #pending_pods * #nodes
 // times (which turned out to be very expensive if there are thousands of pending pods).
@@ -41,13 +48,13 @@ import (
 // UID as a key in initial lookup and only run full comparison on a set of
 // SimilarPodsSchedulingInfo created for pods owned by this controller.
 type SimilarPodsSchedulingInfo struct {
-	spec   apiv1.PodSpec
-	labels map[string]string
+	pod *apiv1.Pod
 }
 
 // Match tests if given pod matches SimilarPodsSchedulingInfo
 func (psi *SimilarPodsSchedulingInfo) Match(pod *apiv1.Pod) bool {
-	return reflect.DeepEqual(pod.Labels, psi.labels) && utils.PodSpecSemanticallyEqual(pod.Spec, psi.spec)
+	return labelMapsEqual(pod.Labels, psi.pod.Labels) &&
+		utils.PodSpecSemanticallyEqualPtr(&pod.Spec, &psi.pod.Spec)
 }
 
 const maxPodsPerOwnerRef = 10
@@ -60,22 +67,23 @@ type SimilarPodsScheduling struct {
 
 // NewSimilarPodsScheduling creates a new SimilarPodsScheduling
 func NewSimilarPodsScheduling() *SimilarPodsScheduling {
-	return &SimilarPodsScheduling{
-		items:                  make(map[string][]SimilarPodsSchedulingInfo),
-		overflowingControllers: make(map[string]bool),
-	}
+	return &SimilarPodsScheduling{}
 }
 
 // IsSimilarUnschedulable returns scheduling info for given pod if matching one exists in SimilarPodsScheduling
 func (p *SimilarPodsScheduling) IsSimilarUnschedulable(pod *apiv1.Pod) bool {
+	if len(p.items) == 0 {
+		return false
+	}
 	ref := drain.ControllerRef(pod)
 	if ref == nil {
 		return false
 	}
 	uid := string(ref.UID)
 	if infos, found := p.items[uid]; found {
-		for _, info := range infos {
-			if info.Match(pod) {
+		for i := range infos {
+			if labelMapsEqual(pod.Labels, infos[i].pod.Labels) &&
+				utils.PodSpecSemanticallyEqualPtr(&pod.Spec, &infos[i].pod.Spec) {
 				return true
 			}
 		}
@@ -90,17 +98,22 @@ func (p *SimilarPodsScheduling) SetUnschedulable(pod *apiv1.Pod) {
 		return
 	}
 	uid := string(ref.UID)
+	if p.items == nil {
+		p.items = make(map[string][]SimilarPodsSchedulingInfo)
+	}
 	pm := p.items[uid]
 	if len(pm) >= maxPodsPerOwnerRef {
 		// Too many different pods per owner reference. Don't cache the
 		// entry to avoid O(N) search in Get(). It would defeat the
 		// benefits from caching anyway.
+		if p.overflowingControllers == nil {
+			p.overflowingControllers = make(map[string]bool)
+		}
 		p.overflowingControllers[uid] = true
 		return
 	}
 	p.items[uid] = append(pm, SimilarPodsSchedulingInfo{
-		spec:   pod.Spec,
-		labels: pod.Labels,
+		pod: pod,
 	})
 }
 

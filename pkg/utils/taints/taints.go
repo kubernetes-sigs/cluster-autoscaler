@@ -491,33 +491,43 @@ func SanitizeTaints(ctx context.Context, taints []apiv1.Taint, taintConfig Taint
 // filtered taints.
 func FilterOutNodesWithStartupTaints(ctx context.Context, taintConfig TaintConfig, allNodes, readyNodes []*apiv1.Node) ([]*apiv1.Node, []*apiv1.Node) {
 	logger := klog.FromContext(ctx)
-	newAllNodes := make([]*apiv1.Node, 0)
-	newReadyNodes := make([]*apiv1.Node, 0)
-	nodesWithStartupTaints := make(map[string]*apiv1.Node)
-	for _, node := range readyNodes {
+	var newReadyNodes []*apiv1.Node
+	var nodesWithStartupTaints map[string]*apiv1.Node
+	for i, node := range readyNodes {
 		if len(node.Spec.Taints) == 0 {
-			newReadyNodes = append(newReadyNodes, node)
+			if newReadyNodes != nil {
+				newReadyNodes = append(newReadyNodes, node)
+			}
 			continue
 		}
 		ready := true
 		for _, t := range node.Spec.Taints {
 			if taintConfig.IsStartupTaint(t.Key) {
 				ready = false
+				if nodesWithStartupTaints == nil {
+					nodesWithStartupTaints = make(map[string]*apiv1.Node)
+					newReadyNodes = make([]*apiv1.Node, i, len(readyNodes)-1)
+					copy(newReadyNodes, readyNodes[:i])
+				}
 				nodesWithStartupTaints[node.Name] = kubernetes.GetUnreadyNodeCopy(node, kubernetes.StartupNodes)
 				logger.V(3).Info("Overriding status of node that seems to have startup taint", "node", klog.KObj(node), "key", t.Key)
 				break
 			}
 		}
-		if ready {
+		if ready && newReadyNodes != nil {
 			newReadyNodes = append(newReadyNodes, node)
 		}
 	}
+	if len(nodesWithStartupTaints) == 0 {
+		return allNodes, readyNodes
+	}
 	// Override any node with ignored taint with its "unready" copy
-	for _, node := range allNodes {
+	newAllNodes := make([]*apiv1.Node, len(allNodes))
+	for i, node := range allNodes {
 		if newNode, found := nodesWithStartupTaints[node.Name]; found {
-			newAllNodes = append(newAllNodes, newNode)
+			newAllNodes[i] = newNode
 		} else {
-			newAllNodes = append(newAllNodes, node)
+			newAllNodes[i] = node
 		}
 	}
 	return newAllNodes, newReadyNodes

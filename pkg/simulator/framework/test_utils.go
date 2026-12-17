@@ -18,6 +18,7 @@ package framework
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -39,6 +40,22 @@ func NodeInfoCmpOptions() []cmp.Option {
 		cmpopts.IgnoreFields(schedulerimpl.NodeInfo{}, "Generation"),
 		// Ignore cachedResource as it is lazily initialized and may differ between fresh and processed PodInfo objects.
 		cmpopts.IgnoreFields(schedulerimpl.PodInfo{}, "cachedResource"),
+		cmpopts.IgnoreFields(PodInfo{}, "cachedResource", "stateStamp"),
+		// Lazy NodeInfo map fields may be nil when empty rather than allocated empty maps.
+		cmp.FilterPath(func(p cmp.Path) bool {
+			if len(p) < 2 {
+				return false
+			}
+			sf, ok := p.Last().(cmp.StructField)
+			if !ok {
+				return false
+			}
+			switch sf.Name() {
+			case "UsedPorts", "ImageStates", "PVCRefCounts":
+				return p.Index(-2).Type() == reflect.TypeOf(schedulerimpl.NodeInfo{})
+			}
+			return false
+		}, cmpopts.EquateEmpty()),
 		// The pod order changes in a particular way whenever schedulerimpl.RemovePod() is called. Instead of
 		// relying on that schedulerimpl implementation detail in assertions, just ignore the order.
 		cmp.FilterValues(func(x, y []schedulerinterface.PodInfo) bool { return true },

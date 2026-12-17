@@ -19,6 +19,7 @@ package estimator
 import (
 	gocontext "context"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 
@@ -34,6 +35,7 @@ import (
 	core_utils "sigs.k8s.io/cluster-autoscaler/pkg/simulator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
+	"sigs.k8s.io/cluster-autoscaler/pkg/utils"
 )
 
 // BinpackingNodeEstimator estimates the number of needed nodes to handle the given amount of pods.
@@ -44,20 +46,162 @@ type BinpackingNodeEstimator struct {
 	context                   EstimationContext
 	estimationAnalyserFunc    EstimationAnalyserFunc // optional
 	fastpathBinpackingEnabled bool
+	sanitizeArena             *core_utils.SanitizeArena
+}
+
+// BeginWave raises temporary arena retention across Estimate calls in a ScaleUp wave.
+func (e *BinpackingNodeEstimator) BeginWave() {
+	if e.sanitizeArena != nil {
+		e.sanitizeArena.BeginWave()
+	}
+}
+
+// EndWave releases temporary arena retention at the end of a ScaleUp wave.
+func (e *BinpackingNodeEstimator) EndWave() {
+	if e.sanitizeArena != nil {
+		e.sanitizeArena.EndWave()
+	}
+}
+
+var estimatorNodeSuffixes = func() [256]string {
+	var suffixes [256]string
+	for i := range suffixes {
+		suffixes[i] = "e-" + strconv.Itoa(i)
+	}
+	return suffixes
+}()
+
+func estimatorNodeSuffix(index int) string {
+	if index >= 0 && index < len(estimatorNodeSuffixes) {
+		return estimatorNodeSuffixes[index]
+	}
+	return "e-" + strconv.Itoa(index)
+}
+
+type protoPodInfoScheduler interface {
+	SchedulePodWithProtoPodInfo(filterPod *apiv1.Pod, protoPodInfo *framework.PodInfo, nodeName string) (*framework.PodInfo, clustersnapshot.SchedulingError)
+	SchedulePodWithProtoPodInfoOnAnyNodeMatching(filterPod *apiv1.Pod, protoPodInfo *framework.PodInfo, opts clustersnapshot.SchedulingOptions) (string, *framework.PodInfo, clustersnapshot.SchedulingError)
+}
+
+type fastBinpackingScheduler interface {
+	PrepareFastFilterForPod(pod *apiv1.Pod, dst *framework.FastPodFilterState) bool
+	SchedulePodWithFastState(fastState *framework.FastPodFilterState, filterPod *apiv1.Pod, protoPodInfo *framework.PodInfo, nodeName string, skipFailureReason bool) (*framework.PodInfo, clustersnapshot.SchedulingError)
+	SchedulePodOnAnyOfNodes(fastState *framework.FastPodFilterState, filterPod *apiv1.Pod, protoPodInfo *framework.PodInfo, nodeNames []string, excludeNodeName string, skipFailureReason bool) (string, *framework.PodInfo, clustersnapshot.SchedulingError)
 }
 
 // estimationState contains helper variables to avoid coping them independently in each function.
 type estimationState struct {
-	scheduledPods    []*apiv1.Pod
-	newNodeNameIndex int
-	lastNodeName     string
-	newNodeNames     map[string]bool
-	// map of node name that has at least one pod scheduled on it
-	newNodesWithPods map[string]bool
+	scheduledPods      []*apiv1.Pod
+	newNodeNameIndex   int
+	lastNodeName       string
+	lastNodeHasPods    bool
+	newNodeNamesList   []string
+	newNodeHasPods     []bool
+	newNodeIndexByName map[string]int
+	extraNodesWithPods map[string]bool
+	nodesWithPodsCount int
+	trackAnalyserMap   bool
+	// Populated only when the snapshot does not implement fastBinpackingScheduler.
+	newNodeNames map[string]bool
+	// map of node name that has at least one pod scheduled on it (populated only when estimationAnalyserFunc != nil)
+	newNodesWithPods   map[string]bool
+	sanitizeArena      *core_utils.SanitizeArena
+	protoSched         protoPodInfoScheduler
+	fastSched          fastBinpackingScheduler
+	protoPodInfo       *framework.PodInfo
+	useProtoPodInfo    bool
+	pegFastState       framework.FastPodFilterState
+	pegFastStateActive bool
+}
+
+func (e *BinpackingNodeEstimator) schedulePod(state *estimationState, pod *apiv1.Pod, nodeName string, skipFailureReason bool) clustersnapshot.SchedulingError {
+	if state.fastSched != nil {
+		var fs *framework.FastPodFilterState
+		if state.pegFastStateActive && pod.Spec.NodeName == "" {
+			fs = &state.pegFastState
+		}
+		var proto *framework.PodInfo
+		if state.useProtoPodInfo {
+			proto = state.protoPodInfo
+		}
+		newProto, err := state.fastSched.SchedulePodWithFastState(fs, pod, proto, nodeName, skipFailureReason)
+		if err == nil && state.useProtoPodInfo {
+			state.protoPodInfo = newProto
+		}
+		return err
+	}
+	if state.useProtoPodInfo {
+		proto, err := state.protoSched.SchedulePodWithProtoPodInfo(pod, state.protoPodInfo, nodeName)
+		if err == nil {
+			state.protoPodInfo = proto
+		}
+		return err
+	}
+	return e.clusterSnapshot.SchedulePod(pod, nodeName)
+}
+
+func (e *BinpackingNodeEstimator) schedulePodOnAnyNodeMatching(state *estimationState, pod *apiv1.Pod, opts clustersnapshot.SchedulingOptions) (string, clustersnapshot.SchedulingError) {
+	if state.useProtoPodInfo && state.protoSched != nil {
+		nodeName, proto, err := state.protoSched.SchedulePodWithProtoPodInfoOnAnyNodeMatching(pod, state.protoPodInfo, opts)
+		if err == nil {
+			state.protoPodInfo = proto
+		}
+		return nodeName, err
+	}
+	return e.clusterSnapshot.SchedulePodOnAnyNodeMatching(pod, opts)
+}
+
+func (s *estimationState) findNewNodeIndex(nodeName string) int {
+	if s.newNodeIndexByName != nil {
+		if idx, ok := s.newNodeIndexByName[nodeName]; ok {
+			return idx
+		}
+		return -1
+	}
+	if len(s.newNodeNamesList) <= 8 {
+		for i, name := range s.newNodeNamesList {
+			if name == nodeName {
+				return i
+			}
+		}
+		return -1
+	}
+	s.newNodeIndexByName = make(map[string]int, len(s.newNodeNamesList))
+	for i, name := range s.newNodeNamesList {
+		s.newNodeIndexByName[name] = i
+	}
+	if idx, ok := s.newNodeIndexByName[nodeName]; ok {
+		return idx
+	}
+	return -1
 }
 
 func (s *estimationState) trackScheduledPod(pod *apiv1.Pod, nodeName string) {
-	s.newNodesWithPods[nodeName] = true
+	if nodeName == s.lastNodeName {
+		if !s.lastNodeHasPods {
+			s.lastNodeHasPods = true
+			if idx := len(s.newNodeHasPods) - 1; idx >= 0 {
+				s.newNodeHasPods[idx] = true
+			}
+			s.nodesWithPodsCount++
+		}
+	} else if idx := s.findNewNodeIndex(nodeName); idx >= 0 {
+		if !s.newNodeHasPods[idx] {
+			s.newNodeHasPods[idx] = true
+			s.nodesWithPodsCount++
+		}
+	} else {
+		if s.extraNodesWithPods == nil {
+			s.extraNodesWithPods = make(map[string]bool, 4)
+		}
+		if !s.extraNodesWithPods[nodeName] {
+			s.extraNodesWithPods[nodeName] = true
+			s.nodesWithPodsCount++
+		}
+	}
+	if s.trackAnalyserMap {
+		s.newNodesWithPods[nodeName] = true
+	}
 	s.scheduledPods = append(s.scheduledPods, pod)
 }
 
@@ -70,6 +214,26 @@ func NewBinpackingNodeEstimator(
 	estimationAnalyserFunc EstimationAnalyserFunc,
 	fastpathBinpackingEnabled bool,
 ) *BinpackingNodeEstimator {
+	return newBinpackingNodeEstimatorWithArena(
+		clusterSnapshot,
+		limiter,
+		podOrderer,
+		context,
+		estimationAnalyserFunc,
+		fastpathBinpackingEnabled,
+		nil,
+	)
+}
+
+func newBinpackingNodeEstimatorWithArena(
+	clusterSnapshot clustersnapshot.ClusterSnapshot,
+	limiter EstimationLimiter,
+	podOrderer EstimationPodOrderer,
+	context EstimationContext,
+	estimationAnalyserFunc EstimationAnalyserFunc,
+	fastpathBinpackingEnabled bool,
+	sanitizeArena *core_utils.SanitizeArena,
+) *BinpackingNodeEstimator {
 	return &BinpackingNodeEstimator{
 		clusterSnapshot:           clusterSnapshot,
 		limiter:                   limiter,
@@ -77,16 +241,7 @@ func NewBinpackingNodeEstimator(
 		context:                   context,
 		estimationAnalyserFunc:    estimationAnalyserFunc,
 		fastpathBinpackingEnabled: fastpathBinpackingEnabled,
-	}
-}
-
-func newEstimationState() *estimationState {
-	return &estimationState{
-		scheduledPods:    []*apiv1.Pod{},
-		newNodeNameIndex: 0,
-		lastNodeName:     "",
-		newNodeNames:     map[string]bool{},
-		newNodesWithPods: map[string]bool{},
+		sanitizeArena:             sanitizeArena,
 	}
 }
 
@@ -125,16 +280,66 @@ func (e *BinpackingNodeEstimator) Estimate(
 		}
 	}
 
+	var activeArena *core_utils.SanitizeArena
+	if e.estimationAnalyserFunc == nil && e.sanitizeArena != nil && e.sanitizeArena.TryAcquire() {
+		activeArena = e.sanitizeArena
+	}
 	e.clusterSnapshot.Fork()
 	defer func() {
 		e.clusterSnapshot.Revert()
+		if activeArena != nil {
+			activeArena.Release()
+		}
 	}()
 
-	estimationState := newEstimationState()
+	totalPods := 0
+	for _, peg := range podsEquivalenceGroups {
+		totalPods += len(peg.Pods)
+	}
+	scheduledPods := []*apiv1.Pod{}
+	if totalPods > 0 {
+		scheduledPods = make([]*apiv1.Pod, 0, min(totalPods, 1024))
+	}
+	fastSched, _ := e.clusterSnapshot.(fastBinpackingScheduler)
+	protoSched, _ := e.clusterSnapshot.(protoPodInfoScheduler)
+	trackAnalyserMap := e.estimationAnalyserFunc != nil
+	state := estimationState{
+		scheduledPods:    scheduledPods,
+		trackAnalyserMap: trackAnalyserMap,
+		sanitizeArena:    activeArena,
+		protoSched:       protoSched,
+		fastSched:        fastSched,
+	}
+	if fastSched == nil {
+		state.newNodeNames = map[string]bool{}
+	}
+	if trackAnalyserMap {
+		state.newNodesWithPods = map[string]bool{}
+	}
+	estimationState := &state
+	defer estimationState.pegFastState.Reset()
+	templateHasReqAntiAff := nodeTemplate != nil && len(nodeTemplate.GetPodsWithRequiredAntiAffinity()) > 0
 	newNodesAvailable := true
 	for i, podsEquivalenceGroup := range podsEquivalenceGroups {
 		var err error
 		var remainingPods []*apiv1.Pod
+
+		estimationState.protoPodInfo = nil
+		estimationState.useProtoPodInfo = false
+		estimationState.pegFastStateActive = false
+		estimationState.pegFastState.Reset()
+		if len(podsEquivalenceGroup.Pods) > 0 {
+			p0 := podsEquivalenceGroup.Pods[0]
+			homogeneousGroup := pegAllPodsEquivalent(podsEquivalenceGroup.Pods)
+			if homogeneousGroup && !trackAnalyserMap && (fastSched != nil || protoSched != nil) && len(podsEquivalenceGroup.Pods) > 1 &&
+				len(p0.Spec.ResourceClaims) == 0 && len(p0.Spec.Volumes) == 0 {
+				estimationState.useProtoPodInfo = true
+			}
+			if homogeneousGroup && fastSched != nil && !templateHasReqAntiAff && p0.Spec.NodeName == "" &&
+				(len(podsEquivalenceGroup.Pods) > 1 || len(estimationState.newNodeNamesList) > 0) {
+				estimationState.pegFastStateActive = fastSched.PrepareFastFilterForPod(p0, &estimationState.pegFastState)
+			}
+		}
 
 		remainingPods, err = e.tryToScheduleOnExistingNodes(estimationState, podsEquivalenceGroup.Pods)
 		if err != nil {
@@ -159,13 +364,16 @@ func (e *BinpackingNodeEstimator) Estimate(
 	if e.estimationAnalyserFunc != nil {
 		e.estimationAnalyserFunc(e.clusterSnapshot, nodeGroup, nodeTemplate, estimationState.newNodesWithPods)
 	}
-	return len(estimationState.newNodesWithPods), estimationState.scheduledPods
+	return estimationState.nodesWithPodsCount, estimationState.scheduledPods
 }
 
 func (e *BinpackingNodeEstimator) tryToScheduleOnExistingNodes(
 	estimationState *estimationState,
 	pods []*apiv1.Pod,
 ) ([]*apiv1.Pod, error) {
+	if len(estimationState.newNodeNamesList) == 0 {
+		return pods, nil
+	}
 	var index int
 	for index = 0; index < len(pods); index++ {
 		pod := pods[index]
@@ -198,15 +406,36 @@ func (e *BinpackingNodeEstimator) tryToScheduleOnExistingNodes(
 // (e.g. because of zonal constraints), and filling it before the partially used nodes would inflate the
 // estimate. tryToScheduleOnNewNodes still tries it before adding any more nodes.
 func (e *BinpackingNodeEstimator) scheduleOnExistingNewNodes(estimationState *estimationState, pod *apiv1.Pod) (string, clustersnapshot.SchedulingError) {
+	if len(estimationState.newNodeNamesList) == 0 {
+		return "", clustersnapshot.NewFastNoNodesPassingPredicatesFoundError()
+	}
 	lastNodeName := estimationState.lastNodeName
-	if estimationState.newNodesWithPods[lastNodeName] {
-		err := e.clusterSnapshot.SchedulePod(pod, lastNodeName)
+	if estimationState.lastNodeHasPods {
+		err := e.schedulePod(estimationState, pod, lastNodeName, true)
 		if err == nil || err.Type() == clustersnapshot.SchedulingInternalError {
 			return lastNodeName, err
 		}
 		// The pod can't be scheduled on the last node because of scheduling predicates, try the others.
 	}
-	return e.clusterSnapshot.SchedulePodOnAnyNodeMatching(pod, clustersnapshot.SchedulingOptions{IsNodeAcceptable: func(nodeInfo *framework.NodeInfo) bool {
+	if len(estimationState.newNodeNamesList) == 1 {
+		return "", clustersnapshot.NewFastNoNodesPassingPredicatesFoundError()
+	}
+	if estimationState.fastSched != nil {
+		var fs *framework.FastPodFilterState
+		if estimationState.pegFastStateActive && pod.Spec.NodeName == "" {
+			fs = &estimationState.pegFastState
+		}
+		var proto *framework.PodInfo
+		if estimationState.useProtoPodInfo {
+			proto = estimationState.protoPodInfo
+		}
+		nodeName, newProto, err := estimationState.fastSched.SchedulePodOnAnyOfNodes(fs, pod, proto, estimationState.newNodeNamesList, lastNodeName, true)
+		if err == nil && estimationState.useProtoPodInfo {
+			estimationState.protoPodInfo = newProto
+		}
+		return nodeName, err
+	}
+	return e.schedulePodOnAnyNodeMatching(estimationState, pod, clustersnapshot.SchedulingOptions{IsNodeAcceptable: func(nodeInfo *framework.NodeInfo) bool {
 		nodeName := nodeInfo.Node().Name
 		// The last node has already been checked above, or is empty.
 		return nodeName != lastNodeName && estimationState.newNodeNames[nodeName]
@@ -225,7 +454,8 @@ func (e *BinpackingNodeEstimator) tryToScheduleOnNewNodes(
 
 		if estimationState.lastNodeName != "" {
 			// Try to schedule the pod on only newly created node.
-			err := e.clusterSnapshot.SchedulePod(pod, estimationState.lastNodeName)
+			usesHostnameTopo := isPodUsingHostNameTopologyKey(pod)
+			err := e.schedulePod(estimationState, pod, estimationState.lastNodeName, !usesHostnameTopo)
 			if err == nil {
 				// The pod was scheduled on the newly created node.
 				found = true
@@ -237,10 +467,10 @@ func (e *BinpackingNodeEstimator) tryToScheduleOnNewNodes(
 			// The pod can't be scheduled on the newly created node because of scheduling predicates.
 
 			// Check if node failed because of topology constraints.
-			if isPodUsingHostNameTopologyKey(pod) && hasTopologyConstraintError(err) {
+			if usesHostnameTopo && hasTopologyConstraintError(err) {
 				// If the pod can't be scheduled on the last node because of topology constraints, we can stop binpacking.
 				// The pod can't be scheduled on any new node either, because it has the same topology constraints.
-				nodeName, err := e.clusterSnapshot.SchedulePodOnAnyNodeMatching(pod, clustersnapshot.SchedulingOptions{IsNodeAcceptable: func(nodeInfo *framework.NodeInfo) bool {
+				nodeName, err := e.schedulePodOnAnyNodeMatching(estimationState, pod, clustersnapshot.SchedulingOptions{IsNodeAcceptable: func(nodeInfo *framework.NodeInfo) bool {
 					return nodeInfo.Node().Name != estimationState.lastNodeName // only skip the last node that failed scheduling
 				}})
 				if err != nil && err.Type() == clustersnapshot.SchedulingInternalError {
@@ -259,7 +489,7 @@ func (e *BinpackingNodeEstimator) tryToScheduleOnNewNodes(
 			// If the last node we've added is empty and the pod couldn't schedule on it, it wouldn't be able to schedule
 			// on a new node either. There is no point adding more nodes to snapshot in such case, especially because of
 			// performance cost each extra node adds to future FitsAnyNodeMatching calls.
-			if estimationState.lastNodeName != "" && !estimationState.newNodesWithPods[estimationState.lastNodeName] {
+			if estimationState.lastNodeName != "" && !estimationState.lastNodeHasPods {
 				return true, nil
 			}
 
@@ -282,7 +512,7 @@ func (e *BinpackingNodeEstimator) tryToScheduleOnNewNodes(
 			// Note that this may still fail (ex. if topology spreading with zonal topologyKey is used);
 			// in this case we can't help the pending pod. We keep the node in clusterSnapshot to avoid
 			// adding and removing node to snapshot for each such pod.
-			if err := e.clusterSnapshot.SchedulePod(pod, estimationState.lastNodeName); err != nil && err.Type() == clustersnapshot.SchedulingInternalError {
+			if err := e.schedulePod(estimationState, pod, estimationState.lastNodeName, true); err != nil && err.Type() == clustersnapshot.SchedulingInternalError {
 				// Unexpected error.
 				return false, err
 			} else if err != nil {
@@ -310,7 +540,7 @@ func (e *BinpackingNodeEstimator) tryFastPath(
 	// An empty last node was added for a pod that then failed to schedule on it. It's equivalent to
 	// a fresh node from the template, so reuse it, as tryToScheduleOnNewNodes does, rather than
 	// adding another one and using up the limiter's permission for an extra node.
-	if estimationState.lastNodeName == "" || estimationState.newNodesWithPods[estimationState.lastNodeName] {
+	if estimationState.lastNodeName == "" || estimationState.lastNodeHasPods {
 		if !e.limiter.PermissionToAddNode(ctx) {
 			return false, nil
 		}
@@ -322,7 +552,7 @@ func (e *BinpackingNodeEstimator) tryFastPath(
 
 	i := 0
 	for ; i < len(pods); i++ {
-		if err := e.clusterSnapshot.SchedulePod(pods[i], estimationState.lastNodeName); err != nil && err.Type() == clustersnapshot.SchedulingInternalError {
+		if err := e.schedulePod(estimationState, pods[i], estimationState.lastNodeName, true); err != nil && err.Type() == clustersnapshot.SchedulingInternalError {
 			// Unexpected error.
 			return false, err
 		} else if err != nil {
@@ -345,10 +575,14 @@ func (e *BinpackingNodeEstimator) tryFastPath(
 		if !e.limiter.PermissionToAddNode(ctx) {
 			return false, nil
 		}
-		fakeNodeName := fmt.Sprintf("%s-fake-%d", estimationState.lastNodeName, j)
 		podsToSchedule := min(podsPerNode, len(pods)-i)
-		for k := range podsToSchedule {
-			estimationState.trackScheduledPod(pods[i+k], fakeNodeName)
+		if podsToSchedule > 0 {
+			estimationState.nodesWithPodsCount++
+			if estimationState.trackAnalyserMap {
+				fakeNodeName := fmt.Sprintf("%s-fake-%d", estimationState.lastNodeName, j)
+				estimationState.newNodesWithPods[fakeNodeName] = true
+			}
+			estimationState.scheduledPods = append(estimationState.scheduledPods, pods[i:i+podsToSchedule]...)
 		}
 		i += podsToSchedule
 	}
@@ -360,7 +594,7 @@ func (e *BinpackingNodeEstimator) addNewNodeToSnapshot(
 	ctx gocontext.Context, estimationState *estimationState,
 	template *framework.NodeInfo,
 ) error {
-	newNodeInfo, err := core_utils.SanitizedNodeInfo(ctx, template, fmt.Sprintf("e-%d", estimationState.newNodeNameIndex))
+	newNodeInfo, err := core_utils.SanitizedNodeInfoWithArena(ctx, template, estimatorNodeSuffix(estimationState.newNodeNameIndex), estimationState.sanitizeArena)
 	if err != nil {
 		return err
 	}
@@ -369,8 +603,18 @@ func (e *BinpackingNodeEstimator) addNewNodeToSnapshot(
 		return err
 	}
 	estimationState.newNodeNameIndex++
-	estimationState.lastNodeName = newNodeInfo.Node().Name
-	estimationState.newNodeNames[estimationState.lastNodeName] = true
+	nodeName := newNodeInfo.Node().Name
+	estimationState.lastNodeName = nodeName
+	estimationState.lastNodeHasPods = false
+	idx := len(estimationState.newNodeNamesList)
+	estimationState.newNodeNamesList = append(estimationState.newNodeNamesList, nodeName)
+	estimationState.newNodeHasPods = append(estimationState.newNodeHasPods, false)
+	if estimationState.newNodeIndexByName != nil {
+		estimationState.newNodeIndexByName[nodeName] = idx
+	}
+	if estimationState.newNodeNames != nil {
+		estimationState.newNodeNames[nodeName] = true
+	}
 	return nil
 }
 
@@ -410,18 +654,34 @@ func observeBinpackingHeterogeneity(podsEquivalenceGroups []PodEquivalenceGroup,
 		}
 		cpuCount = node.Status.Capacity.Cpu().String()
 	}
-	namespaces := make(map[string]bool)
+	var seen [11]string
+	uniqueNS := 0
 	for _, peg := range podsEquivalenceGroups {
 		e := peg.Exemplar()
-		if e != nil {
-			namespaces[e.Namespace] = true
+		if e == nil {
+			continue
+		}
+		ns := e.Namespace
+		dup := false
+		for i := 0; i < uniqueNS; i++ {
+			if seen[i] == ns {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			seen[uniqueNS] = ns
+			uniqueNS++
+			if uniqueNS == len(seen) {
+				break
+			}
 		}
 	}
 	// Quantize # of namespaces to limit metric cardinality.
 	nsCountBucket := ""
-	if len(namespaces) <= 5 {
-		nsCountBucket = strconv.Itoa(len(namespaces))
-	} else if len(namespaces) <= 10 {
+	if uniqueNS <= 5 {
+		nsCountBucket = strconv.Itoa(uniqueNS)
+	} else if uniqueNS <= 10 {
 		nsCountBucket = "6-10"
 	} else {
 		nsCountBucket = "11+"
@@ -441,9 +701,45 @@ func hasNonHostnamePodAntiAffinity(pod *apiv1.Pod) bool {
 	return false
 }
 
+func podHasNoDynamicStatusResources(pod *apiv1.Pod) bool {
+	return len(pod.Status.ContainerStatuses) == 0 &&
+		len(pod.Status.InitContainerStatuses) == 0 &&
+		pod.Status.AllocatedResources == nil &&
+		pod.Status.Resources == nil &&
+		len(pod.Status.NodeAllocatableResourceClaimStatuses) == 0 &&
+		pod.Status.ExtendedResourceClaimStatus == nil
+}
+
+func pegAllPodsEquivalent(pods []*apiv1.Pod) bool {
+	if len(pods) <= 1 {
+		return true
+	}
+	p0 := pods[0]
+	if p0 == nil || !podHasNoDynamicStatusResources(p0) {
+		return false
+	}
+	for i := 1; i < len(pods); i++ {
+		p := pods[i]
+		if p == p0 {
+			continue
+		}
+		if p == nil ||
+			p.Namespace != p0.Namespace ||
+			!podHasNoDynamicStatusResources(p) ||
+			!maps.Equal(p.Labels, p0.Labels) ||
+			!utils.PodSpecSemanticallyEqualPtr(&p.Spec, &p0.Spec) {
+			return false
+		}
+	}
+	return true
+}
+
 func shouldUseFastPath(podEquivalenceGroup PodEquivalenceGroup) bool {
 	pod := podEquivalenceGroup.Exemplar()
 	if pod == nil {
+		return false
+	}
+	if !pegAllPodsEquivalent(podEquivalenceGroup.Pods) {
 		return false
 	}
 

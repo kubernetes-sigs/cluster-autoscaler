@@ -38,8 +38,18 @@ func (r *Rule) Name() string {
 	return "PDB"
 }
 
+type blockingPdbChecker interface {
+	HasBlockingPdb(pod *apiv1.Pod) bool
+}
+
 // Drainable decides how to handle pods with pdbs on node drain.
 func (Rule) Drainable(drainCtx *drainability.DrainContext, pod *apiv1.Pod, _ *framework.NodeInfo) drainability.Status {
+	if checker, ok := drainCtx.RemainingPdbTracker.(blockingPdbChecker); ok {
+		if checker.HasBlockingPdb(pod) {
+			return drainability.NewBlockedStatus(drain.NotEnoughPdb, fmt.Errorf("not enough pod disruption budget to move %s/%s", pod.Namespace, pod.Name))
+		}
+		return drainability.NewUndefinedStatus()
+	}
 	for _, pdb := range drainCtx.RemainingPdbTracker.MatchingPdbs(pod) {
 		if pdb.Status.DisruptionsAllowed < 1 {
 			return drainability.NewBlockedStatus(drain.NotEnoughPdb, fmt.Errorf("not enough pod disruption budget to move %s/%s", pod.Namespace, pod.Name))

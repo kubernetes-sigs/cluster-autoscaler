@@ -17,7 +17,7 @@ limitations under the License.
 package estimator
 
 import (
-	"sort"
+	"slices"
 
 	apiv1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
@@ -44,44 +44,65 @@ func NewDecreasingPodOrderer() *DecreasingPodOrderer {
 
 // Order is the processing func that sorts the pods based on the size of the pod
 func (d *DecreasingPodOrderer) Order(podsEquivalentGroups []PodEquivalenceGroup, nodeTemplate *framework.NodeInfo, _ cloudprovider.NodeGroup) []PodEquivalenceGroup {
-	podInfos := make([]*podScoreInfo, 0, len(podsEquivalentGroups))
-	for _, podsEquivalentGroup := range podsEquivalentGroups {
-		podInfos = append(podInfos, d.calculatePodScore(podsEquivalentGroup, nodeTemplate))
+	n := len(podsEquivalentGroups)
+	if n == 0 {
+		return []PodEquivalenceGroup{}
 	}
-	sort.Slice(podInfos, func(i, j int) bool { return podInfos[i].score > podInfos[j].score })
-	sorted := make([]PodEquivalenceGroup, 0, len(podsEquivalentGroups))
-	for _, podInfo := range podInfos {
-		sorted = append(sorted, podInfo.podsEquivalentGroup)
+	if n == 1 {
+		return []PodEquivalenceGroup{podsEquivalentGroups[0]}
+	}
+
+	alloc := nodeTemplate.Node().Status.Allocatable
+	var cpuAllocMilli float64
+	if cpuAllocatable, ok := alloc[apiv1.ResourceCPU]; ok && cpuAllocatable.MilliValue() > 0 {
+		cpuAllocMilli = float64(cpuAllocatable.MilliValue())
+	}
+	var memAllocBytes float64
+	if memAllocatable, ok := alloc[apiv1.ResourceMemory]; ok && memAllocatable.Value() > 0 {
+		memAllocBytes = float64(memAllocatable.Value())
+	}
+
+	podInfos := make([]podScoreInfo, n)
+	for i, podsEquivalentGroup := range podsEquivalentGroups {
+		podInfos[i] = calculatePodScoreFast(podsEquivalentGroup, cpuAllocMilli, memAllocBytes)
+	}
+	slices.SortFunc(podInfos, func(a, b podScoreInfo) int {
+		if a.score > b.score {
+			return -1
+		}
+		if a.score < b.score {
+			return 1
+		}
+		return 0
+	})
+	sorted := make([]PodEquivalenceGroup, n)
+	for i := range podInfos {
+		sorted[i] = podInfos[i].podsEquivalentGroup
 	}
 
 	return sorted
 }
 
-// calculatePodScore score for  pod and returns podScoreInfo structure.
-// Score is defined as cpu_sum/node_capacity + mem_sum/node_capacity.
-// Pods that have bigger requirements should be processed first, thus have higher scores.
-func (d *DecreasingPodOrderer) calculatePodScore(podsEquivalentGroup PodEquivalenceGroup, nodeTemplate *framework.NodeInfo) *podScoreInfo {
+func calculatePodScoreFast(podsEquivalentGroup PodEquivalenceGroup, cpuAllocMilli, memAllocBytes float64) podScoreInfo {
 	samplePod := podsEquivalentGroup.Exemplar()
 	if samplePod == nil {
-		return &podScoreInfo{
+		return podScoreInfo{
 			score:               0,
 			podsEquivalentGroup: podsEquivalentGroup,
 		}
 	}
 
-	podRequests := podutils.PodRequests(samplePod)
-	podCPU := podRequests[apiv1.ResourceCPU]
-	podMemory := podRequests[apiv1.ResourceMemory]
+	podCPU, podMemory := podutils.PodCPUMemoryRequests(samplePod)
 
 	score := float64(0)
-	if cpuAllocatable, ok := nodeTemplate.Node().Status.Allocatable[apiv1.ResourceCPU]; ok && cpuAllocatable.MilliValue() > 0 {
-		score += float64(podCPU.MilliValue()) / float64(cpuAllocatable.MilliValue())
+	if cpuAllocMilli > 0 {
+		score += float64(podCPU.MilliValue()) / cpuAllocMilli
 	}
-	if memAllocatable, ok := nodeTemplate.Node().Status.Allocatable[apiv1.ResourceMemory]; ok && memAllocatable.Value() > 0 {
-		score += float64(podMemory.Value()) / float64(memAllocatable.Value())
+	if memAllocBytes > 0 {
+		score += float64(podMemory.Value()) / memAllocBytes
 	}
 
-	return &podScoreInfo{
+	return podScoreInfo{
 		score:               score,
 		podsEquivalentGroup: podsEquivalentGroup,
 	}

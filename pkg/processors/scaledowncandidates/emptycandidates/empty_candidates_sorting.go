@@ -21,8 +21,10 @@ import (
 	"time"
 
 	apiv1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/pdb"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
+	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/drainability"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/drainability/rules"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/options"
@@ -45,20 +47,30 @@ func NewNodeInfoGetter(c clustersnapshot.ClusterSnapshot) *nodeInfoGetterImpl {
 	return &nodeInfoGetterImpl{c}
 }
 
+// emptyPdbTracker is stateless and read-only (no PDBs loaded), safe to share across calls.
+var emptyPdbTracker = pdb.NewBasicRemainingPdbTracker()
+
 // EmptySorting is sorting scale down candidates so that empty nodes appear first.
 type EmptySorting struct {
 	nodeInfoGetter
 	deleteOptions     options.NodeDeleteOptions
 	drainabilityRules rules.Rules
+	defaultRules      rules.Rules
 	isEmptyCache      map[string]emptyInfo
+	timestamp         time.Time
 }
 
 // NewEmptySortingProcessor return EmptySorting struct.
 func NewEmptySortingProcessor(n nodeInfoGetter, deleteOptions options.NodeDeleteOptions, drainabilityRules rules.Rules) *EmptySorting {
+	var defaultRules rules.Rules
+	if drainabilityRules == nil {
+		defaultRules = rules.Default(deleteOptions)
+	}
 	return &EmptySorting{
 		nodeInfoGetter:    n,
 		deleteOptions:     deleteOptions,
 		drainabilityRules: drainabilityRules,
+		defaultRules:      defaultRules,
 		isEmptyCache:      make(map[string]emptyInfo),
 	}
 }
@@ -81,7 +93,12 @@ type emptyInfo struct {
 
 // ResetState resets internal state before every sorting.
 func (p *EmptySorting) ResetState() {
-	p.isEmptyCache = make(map[string]emptyInfo)
+	if p.isEmptyCache == nil {
+		p.isEmptyCache = make(map[string]emptyInfo)
+	} else {
+		clear(p.isEmptyCache)
+	}
+	p.timestamp = time.Now()
 }
 
 func (p *EmptySorting) getNodeEmptyInfo(node *apiv1.Node) emptyInfo {
@@ -98,11 +115,28 @@ func (p *EmptySorting) isNodeEmptyNoCache(node *apiv1.Node) emptyInfo {
 	if err != nil {
 		return emptyInfo{IsEmpty: false}
 	}
-	podMoveInfo, err := simulator.GetPodsToMove(context.TODO(), nodeInfo, p.deleteOptions, p.drainabilityRules, nil, nil, time.Now())
-	if err == nil && len(podMoveInfo.Pods) == 0 {
+	drainabilityRules := p.drainabilityRules
+	if drainabilityRules == nil {
+		if p.defaultRules == nil {
+			p.defaultRules = rules.Default(p.deleteOptions)
+		}
+		drainabilityRules = p.defaultRules
+	}
+	ts := p.timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	// Equivalent to simulator.GetPodsToMove with nil listers and an empty PDB tracker, but stops
+	// at the first pod that makes the node non-empty and allocates no pod slices.
+	drainCtx := drainability.DrainContext{
+		RemainingPdbTracker: emptyPdbTracker,
+		Timestamp:           ts,
+	}
+	isEmpty, hasOnCompletionPods := simulator.CheckNodeEmpty(context.TODO(), nodeInfo, drainabilityRules, &drainCtx)
+	if isEmpty {
 		return emptyInfo{
 			IsEmpty:             true,
-			HasOnCompletionPods: len(podMoveInfo.OnCompletionPods) > 0,
+			HasOnCompletionPods: hasOnCompletionPods,
 		}
 	}
 	return emptyInfo{IsEmpty: false}
