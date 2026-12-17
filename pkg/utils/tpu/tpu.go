@@ -28,8 +28,29 @@ const (
 )
 
 func hasTPURequest(pod *apiv1.Pod) bool {
-	for _, container := range pod.Spec.Containers {
-		for name := range container.Resources.Requests {
+	for i := range pod.Spec.Containers {
+		reqs := pod.Spec.Containers[i].Resources.Requests
+		n := len(reqs)
+		if n == 0 {
+			continue
+		}
+		matched := 0
+		if _, ok := reqs[apiv1.ResourceCPU]; ok {
+			matched++
+		}
+		if _, ok := reqs[apiv1.ResourceMemory]; ok {
+			matched++
+		}
+		if matched == n {
+			continue
+		}
+		if _, ok := reqs[apiv1.ResourceEphemeralStorage]; ok {
+			matched++
+			if matched == n {
+				continue
+			}
+		}
+		for name := range reqs {
 			if strings.HasPrefix(string(name), ResourceTPUPrefix) {
 				return true
 			}
@@ -41,10 +62,10 @@ func hasTPURequest(pod *apiv1.Pod) bool {
 
 func clearTPURequest(pod *apiv1.Pod) *apiv1.Pod {
 	sanitized := pod.DeepCopy()
-	for _, container := range sanitized.Spec.Containers {
-		for name := range container.Resources.Requests {
+	for i := range sanitized.Spec.Containers {
+		for name := range sanitized.Spec.Containers[i].Resources.Requests {
 			if strings.HasPrefix(string(name), ResourceTPUPrefix) {
-				delete(container.Resources.Requests, name)
+				delete(sanitized.Spec.Containers[i].Resources.Requests, name)
 			}
 		}
 	}
@@ -55,9 +76,12 @@ func clearTPURequest(pod *apiv1.Pod) *apiv1.Pod {
 // ClearTPURequests clears TPU requests for pods, so they don't interfere with scheduling
 // simulations. This isn't yet zone-aware.
 func ClearTPURequests(pods []*apiv1.Pod) []*apiv1.Pod {
-	podsWithTPU := make(map[int]*apiv1.Pod)
+	var podsWithTPU map[int]*apiv1.Pod
 	for i, pod := range pods {
 		if hasTPURequest(pod) {
+			if podsWithTPU == nil {
+				podsWithTPU = make(map[int]*apiv1.Pod)
+			}
 			podsWithTPU[i] = clearTPURequest(pod)
 		}
 	}
