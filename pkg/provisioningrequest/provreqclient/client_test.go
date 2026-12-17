@@ -18,12 +18,14 @@ package provreqclient
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"sigs.k8s.io/cluster-autoscaler/pkg/provisioningrequest/pods"
 	"sigs.k8s.io/cluster-autoscaler/pkg/provisioningrequest/provreqwrapper"
@@ -92,6 +94,46 @@ func TestProvisioningRequestsForPods(t *testing.T) {
 			t.Parallel()
 			got := ProvisioningRequestsForPods(context.Background(), client, tc.pods)
 			assert.ElementsMatch(t, got, tc.prs)
+		})
+	}
+}
+
+func TestProvisioningRequestDoesNotMutateCache(t *testing.T) {
+	testCases := map[string]struct {
+		get func(context.Context, *ProvisioningRequestClient) (*provreqwrapper.ProvisioningRequest, error)
+	}{
+		"ProvisioningRequest": {
+			get: func(ctx context.Context, c *ProvisioningRequestClient) (*provreqwrapper.ProvisioningRequest, error) {
+				return c.ProvisioningRequest(ctx, "namespace", "name")
+			},
+		},
+		"ProvisioningRequests": {
+			get: func(ctx context.Context, c *ProvisioningRequestClient) (*provreqwrapper.ProvisioningRequest, error) {
+				prs, err := c.ProvisioningRequests(ctx)
+				if err != nil || len(prs) != 1 {
+					return nil, fmt.Errorf("got %d ProvisioningRequests, err: %v, want 1", len(prs), err)
+				}
+				return prs[0], nil
+			},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			c := NewFakeProvisioningRequestClient(ctx, t, ProvisioningRequestWrapperForTesting("namespace", "name"))
+			pr, err := tc.get(ctx, c)
+			if err != nil {
+				t.Fatalf("Getting ProvisioningRequest failed: %v", err)
+			}
+			pr.SetConditions([]metav1.Condition{{Type: v1.Accepted, Status: metav1.ConditionTrue}})
+
+			cached, err := c.provReqLister.ProvisioningRequests("namespace").Get("name")
+			if err != nil {
+				t.Fatalf("Getting ProvisioningRequest from lister failed: %v", err)
+			}
+			if len(cached.Status.Conditions) != 0 {
+				t.Errorf("Informer cache was mutated, got conditions: %v, want none", cached.Status.Conditions)
+			}
 		})
 	}
 }
