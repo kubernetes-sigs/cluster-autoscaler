@@ -2726,7 +2726,8 @@ func TestRemoveFixNodeTargetSize(t *testing.T) {
 		CloudProvider:      provider,
 	}
 
-	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
+	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults)
+	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodeGroupConfigProcessor, nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -2734,12 +2735,12 @@ func TestRemoveFixNodeTargetSize(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Nothing should be fixed. The incorrect size state is not old enough.
-	removed, err := fixNodeGroupSize(context.Background(), autoscalingCtx, clusterState, now.Add(-50*time.Minute))
+	removed, err := fixNodeGroupSize(context.Background(), autoscalingCtx, clusterState, nodeGroupConfigProcessor, now.Add(-50*time.Minute))
 	assert.NoError(t, err)
 	assert.False(t, removed)
 
 	// Node group should be decreased.
-	removed, err = fixNodeGroupSize(context.Background(), autoscalingCtx, clusterState, now)
+	removed, err = fixNodeGroupSize(context.Background(), autoscalingCtx, clusterState, nodeGroupConfigProcessor, now)
 	assert.NoError(t, err)
 	assert.True(t, removed)
 	change := core_utils.GetStringFromChan(sizeChanges)
@@ -2762,9 +2763,10 @@ func (p orderedNodeGroupsProvider) NodeGroups(ctx context.Context) []cloudprovid
 // fixNodeGroupSizeEnv is a cluster with a node group, "failing", that refuses to
 // decrease its size, optionally next to a second node group that can be fixed.
 type fixNodeGroupSizeEnv struct {
-	autoscalingCtx *ca_context.AutoscalingContext
-	clusterState   *clusterstate.ClusterStateRegistry
-	now            time.Time
+	autoscalingCtx           *ca_context.AutoscalingContext
+	clusterState             *clusterstate.ClusterStateRegistry
+	nodeGroupConfigProcessor nodegroupconfig.NodeGroupConfigProcessor
+	now                      time.Time
 	// failingDeltas are the size changes requested from the failing node group.
 	failingDeltas []int
 	sizeChanges   chan string
@@ -2807,7 +2809,8 @@ func newFixNodeGroupSizeEnv(t *testing.T, failing, fixable string) *fixNodeGroup
 		CloudProvider:      provider,
 	}
 
-	env.clusterState = clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(env.autoscalingCtx.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
+	env.nodeGroupConfigProcessor = nodegroupconfig.NewDefaultNodeGroupConfigProcessor(env.autoscalingCtx.NodeGroupDefaults)
+	env.clusterState = clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), env.nodeGroupConfigProcessor, nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -2832,7 +2835,7 @@ func TestFixNodeGroupSizeContinuesAfterDecreaseFailure(t *testing.T) {
 			// The failing group must not stop the other group from being fixed,
 			// and its error must not be returned to the caller (which would fail
 			// the whole autoscaling iteration).
-			fixed, err := fixNodeGroupSize(context.Background(), env.autoscalingCtx, env.clusterState, env.now)
+			fixed, err := fixNodeGroupSize(context.Background(), env.autoscalingCtx, env.clusterState, env.nodeGroupConfigProcessor, env.now)
 			assert.NoError(t, err)
 			assert.True(t, fixed)
 			assert.Equal(t, tc.fixable+"/-2", core_utils.GetStringFromChan(env.sizeChanges))
@@ -2846,19 +2849,19 @@ func TestFixNodeGroupSizeContinuesAfterDecreaseFailure(t *testing.T) {
 		env := newFixNodeGroupSizeEnv(t, "failing", "")
 		provisionTime := env.autoscalingCtx.NodeGroupDefaults.MaxNodeProvisionTime
 
-		fixed, err := fixNodeGroupSize(context.Background(), env.autoscalingCtx, env.clusterState, env.now)
+		fixed, err := fixNodeGroupSize(context.Background(), env.autoscalingCtx, env.clusterState, env.nodeGroupConfigProcessor, env.now)
 		assert.NoError(t, err)
 		assert.False(t, fixed)
 		assert.Equal(t, []int{-2}, env.failingDeltas)
 
 		// A failure is not retried on the next loops, only once the max node
 		// provision time has elapsed again.
-		fixed, err = fixNodeGroupSize(context.Background(), env.autoscalingCtx, env.clusterState, env.now.Add(time.Minute))
+		fixed, err = fixNodeGroupSize(context.Background(), env.autoscalingCtx, env.clusterState, env.nodeGroupConfigProcessor, env.now.Add(time.Minute))
 		assert.NoError(t, err)
 		assert.False(t, fixed)
 		assert.Equal(t, []int{-2}, env.failingDeltas)
 
-		fixed, err = fixNodeGroupSize(context.Background(), env.autoscalingCtx, env.clusterState, env.now.Add(provisionTime+time.Minute))
+		fixed, err = fixNodeGroupSize(context.Background(), env.autoscalingCtx, env.clusterState, env.nodeGroupConfigProcessor, env.now.Add(provisionTime+time.Minute))
 		assert.NoError(t, err)
 		assert.False(t, fixed)
 		assert.Equal(t, []int{-2, -2}, env.failingDeltas)
@@ -2892,7 +2895,8 @@ func TestRemoveOldUnregisteredNodes(t *testing.T) {
 		AutoscalingOptions: opts,
 		CloudProvider:      provider,
 	}
-	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
+	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults)
+	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodeGroupConfigProcessor, nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
 		MaxTotalUnreadyPercentage: 10,
 		OkTotalUnreadyCount:       1,
 	}))
@@ -2905,6 +2909,9 @@ func TestRemoveOldUnregisteredNodes(t *testing.T) {
 	autoscaler := &StaticAutoscaler{
 		AutoscalingContext:   autoscalingCtx,
 		clusterStateRegistry: clusterState,
+		processors: &ca_processors.AutoscalingProcessors{
+			NodeGroupConfigProcessor: nodeGroupConfigProcessor,
+		},
 	}
 
 	// Nothing should be removed. The unregistered node is not old enough.
@@ -2954,7 +2961,8 @@ func TestRemoveOldUnregisteredNodesRegistersFailedScaleUp(t *testing.T) {
 	scaleStateNotifier := nodegroupchange.NewNodeGroupChangeObserversList()
 	scaleUpFailuresRegistry := scaleupfailures.NewRegistry()
 	scaleStateNotifier.Register(scaleUpFailuresRegistry)
-	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults), nil,
+	nodeGroupConfigProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults)
+	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodeGroupConfigProcessor, nil,
 		clusterstate.WithScaleStateNotifier(scaleStateNotifier), clusterstate.WithScaleUpFailuresRegistry(scaleUpFailuresRegistry))
 	clusterState.RegisterScaleUp(context.Background(), ng1, 1, now.Add(-time.Hour))
 	err := clusterState.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1}, now.Add(-time.Hour))
@@ -2965,6 +2973,9 @@ func TestRemoveOldUnregisteredNodesRegistersFailedScaleUp(t *testing.T) {
 	autoscaler := &StaticAutoscaler{
 		AutoscalingContext:   autoscalingCtx,
 		clusterStateRegistry: clusterState,
+		processors: &ca_processors.AutoscalingProcessors{
+			NodeGroupConfigProcessor: nodeGroupConfigProcessor,
+		},
 	}
 	removed, err := autoscaler.removeOldUnregisteredNodes(context.Background(), unregisteredNodes, clusterState, now, fakeLogRecorder)
 	assert.NoError(t, err)
@@ -3034,6 +3045,9 @@ func TestRemoveOldUnregisteredNodesAtomic(t *testing.T) {
 	autoscaler := &StaticAutoscaler{
 		AutoscalingContext:   autoscalingCtx,
 		clusterStateRegistry: clusterState,
+		processors: &ca_processors.AutoscalingProcessors{
+			NodeGroupConfigProcessor: nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults),
+		},
 	}
 
 	// Nothing should be removed. The unregistered node is not old enough.
@@ -3065,6 +3079,9 @@ func TestRemoveOldUnregisteredNodesAtomic(t *testing.T) {
 	autoscaler = &StaticAutoscaler{
 		AutoscalingContext:   autoscalingCtx,
 		clusterStateRegistry: clusterState,
+		processors: &ca_processors.AutoscalingProcessors{
+			NodeGroupConfigProcessor: nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.NodeGroupDefaults),
+		},
 	}
 
 	// nodes are long unregistered, but not all of them, so all should be kept for ZeroOrMaxNodeScaling
