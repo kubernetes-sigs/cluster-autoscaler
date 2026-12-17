@@ -54,6 +54,8 @@ func TestCropNodesToBudgets(t *testing.T) {
 		wantEmpty                []*NodeGroupView
 		wantDrain                []*NodeGroupView
 		otherNodes               []*NodeGroupView
+		// wantBatchSize, if set, is the batch size expected for every returned bucket.
+		wantBatchSize int
 	}{
 		"no nodes": {
 			empty:     []*NodeGroupView{},
@@ -229,10 +231,11 @@ func TestCropNodesToBudgets(t *testing.T) {
 			wantDrain: []*NodeGroupView{},
 		},
 		"empty&drain atomic nodes in same group within overall limit, no deletions in progress": {
-			empty:     generateNodeGroupViewList(atomic8, 0, 5),
-			drain:     generateNodeGroupViewList(atomic8, 5, 8),
-			wantEmpty: generateNodeGroupViewList(atomic8, 0, 5),
-			wantDrain: generateNodeGroupViewList(atomic8, 5, 8),
+			empty:         generateNodeGroupViewList(atomic8, 0, 5),
+			drain:         generateNodeGroupViewList(atomic8, 5, 8),
+			wantEmpty:     generateNodeGroupViewList(atomic8, 0, 5),
+			wantDrain:     generateNodeGroupViewList(atomic8, 5, 8),
+			wantBatchSize: 8,
 		},
 		"empty&drain atomic nodes in same group exceeding overall limit, no deletions in progress": {
 			empty:     generateNodeGroupViewList(atomic11, 0, 8),
@@ -254,10 +257,11 @@ func TestCropNodesToBudgets(t *testing.T) {
 			otherNodes: generateNodeGroupViewList(atomic8, 4, 8),
 		},
 		"empty&drain atomic nodes in same group matching registered node group size, no deletions in progress": {
-			empty:     generateNodeGroupViewList(atomic8, 0, 2),
-			drain:     generateNodeGroupViewList(atomic8, 2, 4),
-			wantEmpty: generateNodeGroupViewList(atomic8, 0, 2),
-			wantDrain: generateNodeGroupViewList(atomic8, 2, 4),
+			empty:         generateNodeGroupViewList(atomic8, 0, 2),
+			drain:         generateNodeGroupViewList(atomic8, 2, 4),
+			wantEmpty:     generateNodeGroupViewList(atomic8, 0, 2),
+			wantDrain:     generateNodeGroupViewList(atomic8, 2, 4),
+			wantBatchSize: 4,
 		},
 		"empty&drain atomic nodes exceeding drain limit, no deletions in progress": {
 			empty:     generateNodeGroupViewList(atomic4, 0, 4),
@@ -481,6 +485,15 @@ func TestCropNodesToBudgets(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantDrain, gotDrain, cmpopts.EquateEmpty(), transformNodeGroupView); diff != "" {
 				t.Errorf("cropNodesToBudgets drain nodes diff (-want +got):\n%s", diff)
+			}
+			if tc.wantBatchSize != 0 {
+				for _, buckets := range [][]*NodeGroupView{gotEmpty, gotDrain} {
+					for _, b := range buckets {
+						if b.BatchSize != tc.wantBatchSize {
+							t.Errorf("cropNodesToBudgets batch size of node group %q (drain: %t) = %d, want %d", b.Group.Id(), b.Drain, b.BatchSize, tc.wantBatchSize)
+						}
+					}
+				}
 			}
 		})
 	}

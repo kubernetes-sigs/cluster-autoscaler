@@ -432,6 +432,62 @@ func getStartDeletionTestCases(ignoreDaemonSetsUtilization bool, force bool, suf
 				"atomic-4-node-3": {ResultType: status.NodeDeleteOk},
 			},
 		},
+		"atomic empty and drain deletion work correctly together with fewer registered nodes than the target size": {
+			nodeGroups: map[string]*testprovider.TestNodeGroup{
+				"atomic-4": sizedNodeGroup("atomic-4", 4, true, ignoreDaemonSetsUtilization),
+			},
+			emptyNodes: []nodeGroupViewInfo{
+				{"atomic-4", 0, 1},
+			},
+			drainNodes: []nodeGroupViewInfo{
+				{"atomic-4", 1, 3},
+			},
+			pods: map[string][]*apiv1.Pod{
+				"atomic-4-node-1": removablePods(2, "atomic-4-node-1"),
+				"atomic-4-node-2": removablePods(2, "atomic-4-node-2"),
+			},
+			wantStatus: scaleDownStatusInfo{
+				result: status.ScaleDownNodeDeleteStarted,
+				scaledDownNodes: []scaleDownNodeInfo{
+					{
+						name:        "atomic-4-node-0",
+						nodeGroup:   "atomic-4",
+						evictedPods: nil,
+						utilInfo:    generateUtilInfo(0, 0),
+					},
+					{
+						name:        "atomic-4-node-1",
+						nodeGroup:   "atomic-4",
+						evictedPods: removablePods(2, "atomic-4-node-1"),
+						utilInfo:    generateUtilInfo(2./8., 2./8.),
+					},
+					{
+						name:        "atomic-4-node-2",
+						nodeGroup:   "atomic-4",
+						evictedPods: removablePods(2, "atomic-4-node-2"),
+						utilInfo:    generateUtilInfo(2./8., 2./8.),
+					},
+				},
+			},
+			wantDeletedNodes: []string{"atomic-4-node-0", "atomic-4-node-1", "atomic-4-node-2"},
+			wantDeletedPods:  []string{"atomic-4-node-1-pod-0", "atomic-4-node-1-pod-1", "atomic-4-node-2-pod-0", "atomic-4-node-2-pod-1"},
+			wantTaintUpdates: map[string][][]apiv1.Taint{
+				"atomic-4-node-0": {
+					{toBeDeletedTaint},
+				},
+				"atomic-4-node-1": {
+					{toBeDeletedTaint},
+				},
+				"atomic-4-node-2": {
+					{toBeDeletedTaint},
+				},
+			},
+			wantNodeDeleteResults: map[string]status.NodeDeleteResult{
+				"atomic-4-node-0": {ResultType: status.NodeDeleteOk},
+				"atomic-4-node-1": {ResultType: status.NodeDeleteOk},
+				"atomic-4-node-2": {ResultType: status.NodeDeleteOk},
+			},
+		},
 		"failure to taint empty node does not stop deletion of other nodes": {
 			nodeGroups: map[string]*testprovider.TestNodeGroup{
 				"test": sizedNodeGroup("test", 3, false, ignoreDaemonSetsUtilization),
@@ -1614,6 +1670,11 @@ podsLoop:
 		t.Errorf("NodeDeleteResults diff (-want +got):\n%s", diff)
 	}
 
+	// All deletions have a result by now, so none of them should be left in progress.
+	if emptyInProgress, drainInProgress := ndt.DeletionsInProgress(); len(emptyInProgress) != 0 || len(drainInProgress) != 0 {
+		t.Errorf("Deletions left in progress: empty %v, drain %v", emptyInProgress, drainInProgress)
+	}
+
 	// Collect all taint updates recorded by the fake k8s client hook.
 	// Because StartDeletion (including cleanTaintsSync) and all background EndDeletion calls have completed above,
 	// all taint updates have already been pushed to the buffered taintUpdates channel.
@@ -2053,6 +2114,9 @@ func generateNodeGroupViewList(ng cloudprovider.NodeGroup, from, to int) []*budg
 func generateNode(name string) *apiv1.Node {
 	return &apiv1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: apiv1.NodeSpec{
+			ProviderID: name,
+		},
 		Status: apiv1.NodeStatus{
 			Allocatable: apiv1.ResourceList{
 				apiv1.ResourceCPU:    resource.MustParse("8"),
