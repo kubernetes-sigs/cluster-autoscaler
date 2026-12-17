@@ -33,6 +33,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	schedulerimpl "k8s.io/kubernetes/pkg/scheduler/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/store"
@@ -111,7 +112,7 @@ func compareStates(t *testing.T, a, b snapshotState) {
 	if err != nil {
 		t.Errorf("ResourceSlices().List(): unexpected error: %v", err)
 	}
-	if diff := cmp.Diff(aSlices, bSlices, cmpopts.EquateEmpty(), IgnoreObjectOrder[*resourceapi.ResourceSlice]()); diff != "" {
+	if diff := cmp.Diff(aSlices, bSlices, cmpopts.EquateEmpty(), cmpopts.IgnoreUnexported(draapi.ResourceSlice{}), cmp.Comparer(func(x, y draapi.UniqueString) bool { return x == y }), IgnoreObjectOrder[*draapi.ResourceSlice]()); diff != "" {
 		t.Errorf("ResourceSlices().List(): unexpected diff (-want +got): %s", diff)
 	}
 

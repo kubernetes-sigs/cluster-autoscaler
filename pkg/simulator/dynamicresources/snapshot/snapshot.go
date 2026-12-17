@@ -20,10 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
+	"sync"
 
 	apiv1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	resourceclaim "k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/klog/v2"
 	schedulerinterface "k8s.io/kube-scheduler/framework"
@@ -51,12 +52,46 @@ func GetClaimId(claim *resourceapi.ResourceClaim) ResourceClaimId {
 	return ResourceClaimId{Name: claim.Name, Namespace: claim.Namespace}
 }
 
+// TODO(https://github.com/kubernetes-sigs/cluster-autoscaler/issues/191): cache converted
+// draapi.ResourceSlice objects across snapshots/loops in provider (keyed by UID and
+// ResourceVersion) and reuse them on ghost-node re-add instead of converting once per snapshot.
+type resourceSliceEntry struct {
+	v1Slices []*resourceapi.ResourceSlice
+
+	convertOnce sync.Once
+	draSlices   []*draapi.ResourceSlice
+	convertErr  error
+}
+
+func newResourceSliceEntry(slices []*resourceapi.ResourceSlice) *resourceSliceEntry {
+	return &resourceSliceEntry{v1Slices: slices}
+}
+
+func (e *resourceSliceEntry) toDRASlices() ([]*draapi.ResourceSlice, error) {
+	e.convertOnce.Do(func() {
+		if len(e.v1Slices) == 0 {
+			return
+		}
+		e.draSlices = make([]*draapi.ResourceSlice, len(e.v1Slices))
+		for i, slice := range e.v1Slices {
+			var out draapi.ResourceSlice
+			if err := draapi.Convert_v1_ResourceSlice_To_api_ResourceSlice(slice, &out, nil); err != nil {
+				e.draSlices = nil
+				e.convertErr = fmt.Errorf("converting ResourceSlice %s: %w", slice.Name, err)
+				return
+			}
+			e.draSlices[i] = &out
+		}
+	})
+	return e.draSlices, e.convertErr
+}
+
 // Snapshot contains a snapshot of all DRA objects taken at a ~single point in time. The Snapshot should be
 // obtained via the Provider. Then, it can be modified using the exposed methods, to simulate scheduling actions
 // in the cluster.
 type Snapshot struct {
 	resourceClaims *common.PatchSet[ResourceClaimId, *resourceapi.ResourceClaim]
-	resourceSlices *common.PatchSet[string, []*resourceapi.ResourceSlice]
+	resourceSlices *common.PatchSet[string, *resourceSliceEntry]
 	deviceClasses  *common.PatchSet[string, *resourceapi.DeviceClass]
 
 	// allocatedStateTracker is derived from resourceClaims and maintained as they change, so
@@ -92,9 +127,11 @@ const nonNodeLocalResourceSlicesIdentifier = "--NON-LOCAL--"
 
 // NewSnapshot returns a Snapshot created from the provided data.
 func NewSnapshot(claims map[ResourceClaimId]*resourceapi.ResourceClaim, nodeLocalSlices map[string][]*resourceapi.ResourceSlice, nonNodeLocalSlices []*resourceapi.ResourceSlice, deviceClasses map[string]*resourceapi.DeviceClass) *Snapshot {
-	slices := make(map[string][]*resourceapi.ResourceSlice, len(nodeLocalSlices)+1)
-	maps.Copy(slices, nodeLocalSlices)
-	slices[nonNodeLocalResourceSlicesIdentifier] = nonNodeLocalSlices
+	slices := make(map[string]*resourceSliceEntry, len(nodeLocalSlices)+1)
+	for nodeName, nodeSlices := range nodeLocalSlices {
+		slices[nodeName] = newResourceSliceEntry(nodeSlices)
+	}
+	slices[nonNodeLocalResourceSlicesIdentifier] = newResourceSliceEntry(nonNodeLocalSlices)
 
 	claimsPatch := common.NewPatchFromMap(claims)
 	slicesPatch := common.NewPatchFromMap(slices)
@@ -109,7 +146,7 @@ func NewSnapshot(claims map[ResourceClaimId]*resourceapi.ResourceClaim, nodeLoca
 // NewEmptySnapshot returns a zero initialized Snapshot.
 func NewEmptySnapshot() *Snapshot {
 	claimsPatch := common.NewPatch[ResourceClaimId, *resourceapi.ResourceClaim]()
-	slicesPatch := common.NewPatch[string, []*resourceapi.ResourceSlice]()
+	slicesPatch := common.NewPatch[string, *resourceSliceEntry]()
 	devicesPatch := common.NewPatch[string, *resourceapi.DeviceClass]()
 	return &Snapshot{
 		resourceClaims: common.NewPatchSet(claimsPatch),
@@ -249,8 +286,11 @@ func (s *Snapshot) UnreservePodClaims(pod *apiv1.Pod) error {
 
 // NodeResourceSlices returns all node-local ResourceSlices for the given Node.
 func (s *Snapshot) NodeResourceSlices(nodeName string) ([]*resourceapi.ResourceSlice, bool) {
-	slices, found := s.resourceSlices.FindValue(nodeName)
-	return slices, found
+	entry, found := s.resourceSlices.FindValue(nodeName)
+	if !found {
+		return nil, false
+	}
+	return entry.v1Slices, true
 }
 
 // AddNodeResourceSlices adds additional node-local ResourceSlices to the Snapshot. This should be used whenever a Node with
@@ -260,7 +300,7 @@ func (s *Snapshot) AddNodeResourceSlices(nodeName string, slices []*resourceapi.
 		return fmt.Errorf("node %q ResourceSlices already present", nodeName)
 	}
 
-	s.resourceSlices.SetCurrent(nodeName, slices)
+	s.resourceSlices.SetCurrent(nodeName, newResourceSliceEntry(slices))
 	return nil
 }
 
@@ -316,16 +356,20 @@ func (s *Snapshot) getResourceClaim(claimId ResourceClaimId) (*resourceapi.Resou
 	return s.resourceClaims.FindValue(claimId)
 }
 
-// listResourceSlices retrieves all effective ResourceSlices from the snapshot.
-func (s *Snapshot) listResourceSlices() []*resourceapi.ResourceSlice {
+// listResourceSlices retrieves all effective ResourceSlices from the snapshot in the DRA internal API representation.
+func (s *Snapshot) listResourceSlices() ([]*draapi.ResourceSlice, error) {
 	// Values are per-node lists of slices, so flatten them without
 	// materializing an intermediate map.
-	resourceSlicesList := make([]*resourceapi.ResourceSlice, 0, s.resourceSlices.Len())
-	for nodeSlices := range s.resourceSlices.Values() {
-		resourceSlicesList = append(resourceSlicesList, nodeSlices...)
+	resourceSlicesList := make([]*draapi.ResourceSlice, 0, s.resourceSlices.Len())
+	for entry := range s.resourceSlices.Values() {
+		draSlices, err := entry.toDRASlices()
+		if err != nil {
+			return nil, err
+		}
+		resourceSlicesList = append(resourceSlicesList, draSlices...)
 	}
 
-	return resourceSlicesList
+	return resourceSlicesList, nil
 }
 
 // getDeviceClass retrieves a specific DeviceClass by its name from the snapshot.

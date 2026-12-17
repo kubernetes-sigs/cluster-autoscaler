@@ -8,7 +8,7 @@
 // and set the same version in .github/workflows/verify.yaml.
 module sigs.k8s.io/cluster-autoscaler/tools/golangci-lint
 
-go 1.26.0
+go 1.27.0
 
 tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 

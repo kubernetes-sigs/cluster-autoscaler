@@ -272,7 +272,7 @@ func ensureSeedNodeReadyAndStable(ctx context.Context, client klient.Client, nod
 			now := metav1.Now()
 			past := metav1.NewTime(now.Add(-2 * time.Minute))
 			resources := corev1.ResourceList{
-				corev1.ResourceCPU:              testCfg.NodeCPU.DeepCopy(),
+				corev1.ResourceCPU:              testCfg.NodeCPU,
 				corev1.ResourceMemory:           resource.MustParse("32781516Ki"),
 				corev1.ResourceEphemeralStorage: resource.MustParse("959786032Ki"),
 				corev1.ResourcePods:             resource.MustParse("110"),

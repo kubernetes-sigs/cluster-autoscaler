@@ -20,7 +20,6 @@ import (
 	"iter"
 
 	resourceapi "k8s.io/api/resource/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/dynamic-resource-allocation/structured"
 )
@@ -72,8 +71,8 @@ type allocatedStateTracker struct {
 	// ListAllAllocatedDevices reports, and what GatherAllocatedState reports as allocated
 	// when the DRAConsumableCapacity feature is disabled.
 	allDevices refCountedSet[structured.DeviceID]
-	// sharedDeviceIDs holds the (device, share) pairs of the shared devices.
-	sharedDeviceIDs refCountedSet[structured.SharedDeviceID]
+	// sharedDevices holds the devices with at least one shared allocation.
+	sharedDevices refCountedSet[structured.DeviceID]
 	// capacity aggregates the consumed capacity of the shared devices.
 	capacity structured.ConsumedCapacityCollection
 
@@ -89,22 +88,21 @@ type allocatedStateTracker struct {
 type claimContribution struct {
 	// devices are the devices the claim consumes exclusively.
 	devices []structured.DeviceID
-	// sharedDevices are the devices behind sharedDeviceIDs. They count towards allDevices
-	// but not towards devices.
-	sharedDevices   []structured.DeviceID
-	sharedDeviceIDs []structured.SharedDeviceID
-	capacity        []structured.DeviceConsumedCapacity
+	// sharedDevices are the devices consumed via shared allocations. They count towards
+	// sharedDevices and allDevices, but not towards devices.
+	sharedDevices []structured.DeviceID
+	capacity      []structured.DeviceConsumedCapacity
 }
 
 // newAllocatedStateTracker returns a tracker populated from claims, which has to yield
 // every ResourceClaim effective in the Snapshot.
 func newAllocatedStateTracker(claims iter.Seq[*resourceapi.ResourceClaim]) *allocatedStateTracker {
 	t := &allocatedStateTracker{
-		devices:         newRefCountedSet[structured.DeviceID](),
-		allDevices:      newRefCountedSet[structured.DeviceID](),
-		sharedDeviceIDs: newRefCountedSet[structured.SharedDeviceID](),
-		capacity:        structured.NewConsumedCapacityCollection(),
-		contributions:   map[ResourceClaimId]*claimContribution{},
+		devices:       newRefCountedSet[structured.DeviceID](),
+		allDevices:    newRefCountedSet[structured.DeviceID](),
+		sharedDevices: newRefCountedSet[structured.DeviceID](),
+		capacity:      structured.NewConsumedCapacityCollection(),
+		contributions: map[ResourceClaimId]*claimContribution{},
 	}
 	for claim := range claims {
 		t.apply(GetClaimId(claim), claim)
@@ -139,10 +137,9 @@ func (t *allocatedStateTracker) apply(claimId ResourceClaimId, claim *resourceap
 	forEachAllocatedResult(claim, func(deviceID structured.DeviceID, result *resourceapi.DeviceRequestAllocationResult) {
 		if result.ShareID != nil {
 			contribution.sharedDevices = append(contribution.sharedDevices, deviceID)
-			contribution.sharedDeviceIDs = append(contribution.sharedDeviceIDs, structured.MakeSharedDeviceID(deviceID, result.ShareID))
 			if result.ConsumedCapacity != nil {
 				contribution.capacity = append(contribution.capacity,
-					ownedDeviceConsumedCapacity(deviceID, result.ConsumedCapacity))
+					structured.NewDeviceConsumedCapacity(deviceID, result.ConsumedCapacity))
 			}
 			return
 		}
@@ -160,10 +157,8 @@ func (t *allocatedStateTracker) apply(claimId ResourceClaimId, claim *resourceap
 		t.allDevices.insert(deviceID)
 	}
 	for _, deviceID := range contribution.sharedDevices {
+		t.sharedDevices.insert(deviceID)
 		t.allDevices.insert(deviceID)
-	}
-	for _, sharedDeviceID := range contribution.sharedDeviceIDs {
-		t.sharedDeviceIDs.insert(sharedDeviceID)
 	}
 	for _, deviceCapacity := range contribution.capacity {
 		t.capacity.Insert(deviceCapacity)
@@ -183,16 +178,6 @@ func forEachAllocatedResult(claim *resourceapi.ResourceClaim, callback func(stru
 	}
 }
 
-// ownedDeviceConsumedCapacity is structured.NewDeviceConsumedCapacity with a deep copy.
-func ownedDeviceConsumedCapacity(deviceID structured.DeviceID, capacity map[resourceapi.QualifiedName]resource.Quantity) structured.DeviceConsumedCapacity {
-	owned := make(structured.ConsumedCapacity, len(capacity))
-	for name, quantity := range capacity {
-		q := quantity.DeepCopy()
-		owned[name] = &q
-	}
-	return structured.DeviceConsumedCapacity{DeviceID: deviceID, ConsumedCapacity: owned}
-}
-
 // withdraw removes whatever the claim with the given id currently contributes.
 func (t *allocatedStateTracker) withdraw(claimId ResourceClaimId) {
 	contribution, found := t.contributions[claimId]
@@ -205,10 +190,8 @@ func (t *allocatedStateTracker) withdraw(claimId ResourceClaimId) {
 		t.allDevices.remove(deviceID)
 	}
 	for _, deviceID := range contribution.sharedDevices {
+		t.sharedDevices.remove(deviceID)
 		t.allDevices.remove(deviceID)
-	}
-	for _, sharedDeviceID := range contribution.sharedDeviceIDs {
-		t.sharedDeviceIDs.remove(sharedDeviceID)
 	}
 	for _, deviceCapacity := range contribution.capacity {
 		t.capacity.Remove(deviceCapacity)
@@ -225,6 +208,10 @@ func (t *allocatedStateTracker) allAllocatedDevices() sets.Set[structured.Device
 
 // allocatedState returns the tracked state. The returned collections are the tracker's own
 // and must not be modified - see snapshotClaimTracker.GatherAllocatedState.
+//
+// TODO(https://github.com/kubernetes-sigs/cluster-autoscaler/issues/273): Add full k8s 1.38
+// AllocatedState parity in a follow-up PR: ConsumedCounters (Alpha DRASharedConsumableCapacity),
+// negative ConsumedCapacity validation, and refcounted zero/empty capacity tracking.
 func (t *allocatedStateTracker) allocatedState(consumableCapacity bool) *structured.AllocatedState {
 	if !consumableCapacity {
 		// With DRAConsumableCapacity off, shared devices are reported as ordinary allocated
@@ -232,19 +219,19 @@ func (t *allocatedStateTracker) allocatedState(consumableCapacity bool) *structu
 		// allocated rather than borrowed, but callers should not rely on that distinction.
 		return &structured.AllocatedState{
 			AllocatedDevices:         t.allDevices.set,
-			AllocatedSharedDeviceIDs: sets.New[structured.SharedDeviceID](),
+			AllocatedSharedDeviceIDs: sets.New[structured.DeviceID](),
 			AggregatedCapacity:       structured.NewConsumedCapacityCollection(),
 		}
 	}
 	return &structured.AllocatedState{
 		AllocatedDevices:         t.devices.set,
-		AllocatedSharedDeviceIDs: t.sharedDeviceIDs.set,
+		AllocatedSharedDeviceIDs: t.sharedDevices.set,
 		AggregatedCapacity:       t.capacity,
 	}
 }
 
 func (c *claimContribution) isEmpty() bool {
-	return len(c.devices) == 0 && len(c.sharedDevices) == 0 && len(c.sharedDeviceIDs) == 0 && len(c.capacity) == 0
+	return len(c.devices) == 0 && len(c.sharedDevices) == 0 && len(c.capacity) == 0
 }
 
 // refCountedSet is a set that only drops an element once every insert of it has been removed.

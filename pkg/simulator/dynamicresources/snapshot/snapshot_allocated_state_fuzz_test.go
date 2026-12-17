@@ -95,8 +95,7 @@ func fuzzAllocation(r *byteReader) *resourceapi.AllocationResult {
 		b := r.next()
 		result := dedicatedResult("driver", "pool-0", fmt.Sprintf("dev-%d", b%3))
 		result.ShareID = ptr.To(types.UID(fmt.Sprintf("share-%d", (b/3)%3)))
-		// "0.5Gi" can't be represented in the scaled int64 form, so it's backed by an *inf.Dec -
-		// the case ownedDeviceConsumedCapacity has to deep-copy.
+		// "0.5Gi" can't be represented in the scaled int64 form, so it's backed by an *inf.Dec.
 		switch (b / 9) % 4 {
 		case 1:
 			result.ConsumedCapacity = map[resourceapi.QualifiedName]resource.Quantity{"memory": resource.MustParse("4")}
@@ -163,7 +162,7 @@ func verifyAllocatedState(snapshot *Snapshot) string {
 	// the refcounts exactly.
 	wantDevices := map[structured.DeviceID]int{}
 	wantAllDevices := map[structured.DeviceID]int{}
-	wantShared := map[structured.SharedDeviceID]int{}
+	wantShared := map[structured.DeviceID]int{}
 	wantContributions := 0
 	for _, claim := range snapshot.listResourceClaims() {
 		if claim.Status.Allocation == nil || len(claim.Status.Allocation.Devices.Results) == 0 {
@@ -180,7 +179,7 @@ func verifyAllocatedState(snapshot *Snapshot) string {
 			deviceID := structured.MakeDeviceID(result.Driver, result.Pool, result.Device)
 			wantAllDevices[deviceID]++
 			if result.ShareID != nil {
-				wantShared[structured.MakeSharedDeviceID(deviceID, result.ShareID)]++
+				wantShared[deviceID]++
 			} else {
 				wantDevices[deviceID]++
 			}
@@ -197,7 +196,7 @@ func verifyAllocatedState(snapshot *Snapshot) string {
 	if msg := verifyRefCounts("allDevices", tracker.allDevices, wantAllDevices); msg != "" {
 		return msg
 	}
-	return verifyRefCounts("sharedDeviceIDs", tracker.sharedDeviceIDs, wantShared)
+	return verifyRefCounts("sharedDevices", tracker.sharedDevices, wantShared)
 }
 
 // verifyRefCounts checks that s holds exactly the elements of want in both set and refCounts,

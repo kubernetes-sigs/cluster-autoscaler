@@ -272,21 +272,21 @@ func TestSnapshotClaimTrackerBorrowedCollectionsAreReadOnly(t *testing.T) {
 		poolName  = "pool-1"
 	)
 
-	// Both allocator variants that can be reached through structured.NewAllocator: the
-	// stable one takes only AllocatedDevices, the incubating one takes the whole
-	// AllocatedState including the shared devices and the aggregated capacity.
+	// Allocator variants reached through structured.NewAllocator: stable (with and without
+	// ConsumableCapacity) and incubating (selected via ListTypeAttributes).
 	//
-	// GatherAllocatedState only fills the latter two in when Kubernetes'
-	// DRAConsumableCapacity gate is on, so the gate has to move with the allocator variant -
-	// otherwise the incubating case would be handed two empty collections and the
-	// assertions on them would hold no matter what the allocator did.
+	// GatherAllocatedState only fills AllocatedSharedDeviceIDs and AggregatedCapacity when
+	// Kubernetes' DRAConsumableCapacity gate is on, so the gate has to move with the test
+	// case - otherwise the ConsumableCapacity cases would be handed two empty collections
+	// and the assertions on them would hold no matter what the allocator did.
 	for _, tc := range []struct {
 		name               string
 		allocatorFeatures  structured.Features
 		consumableCapacity bool
 	}{
 		{name: "stable", allocatorFeatures: structured.Features{}},
-		{name: "incubating/ConsumableCapacity", allocatorFeatures: structured.Features{ConsumableCapacity: true}, consumableCapacity: true},
+		{name: "stable/ConsumableCapacity", allocatorFeatures: structured.Features{ConsumableCapacity: true}, consumableCapacity: true},
+		{name: "incubating/ConsumableCapacity", allocatorFeatures: structured.Features{ConsumableCapacity: true, ListTypeAttributes: true}, consumableCapacity: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAConsumableCapacity, tc.consumableCapacity)
@@ -403,13 +403,21 @@ func TestSnapshotClaimTrackerBorrowedCollectionsAreReadOnly(t *testing.T) {
 				},
 			}
 
+			slices, err := snapshot.ResourceSlices().ListWithDeviceTaintRules()
+			if err != nil {
+				t.Fatalf("ListWithDeviceTaintRules(): %v", err)
+			}
+
 			allocator, err := structured.NewAllocator(
 				ctx,
 				tc.allocatorFeatures,
 				*state,
 				snapshot.DeviceClasses(),
-				[]*resourceapi.ResourceSlice{slice},
-				cel.NewCache(10, cel.Features{EnableConsumableCapacity: tc.allocatorFeatures.ConsumableCapacity}),
+				slices,
+				cel.NewCache(10, cel.Features{
+					EnableConsumableCapacity: tc.allocatorFeatures.ConsumableCapacity,
+					EnableListTypeAttributes: tc.allocatorFeatures.ListTypeAttributes,
+				}),
 			)
 			if err != nil {
 				t.Fatalf("structured.NewAllocator(): %v", err)

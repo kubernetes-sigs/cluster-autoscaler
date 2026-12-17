@@ -27,6 +27,7 @@ import (
 	apiv1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	drautils "sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
@@ -596,11 +597,34 @@ func TestSnapshotResourceSlices(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ResourceSlices().List(): unexpected error: %v", err)
 				}
-				if diff := cmp.Diff(tc.wantAllSlices, allSlices, cmpopts.EquateEmpty(), test.IgnoreObjectOrder[*resourceapi.ResourceSlice]()); diff != "" {
+				wantDRASlices := toTestDRASlices(t, tc.wantAllSlices)
+				if diff := cmp.Diff(wantDRASlices, allSlices, draSliceCmpOpts()...); diff != "" {
 					t.Errorf("Snapshot: unexpected ResourceSlice state (-want +got): %s", diff)
 				}
 			}
 		})
+	}
+}
+
+func toTestDRASlices(t *testing.T, v1Slices []*resourceapi.ResourceSlice) []*draapi.ResourceSlice {
+	t.Helper()
+	out := make([]*draapi.ResourceSlice, len(v1Slices))
+	for i, slice := range v1Slices {
+		var converted draapi.ResourceSlice
+		if err := draapi.Convert_v1_ResourceSlice_To_api_ResourceSlice(slice, &converted, nil); err != nil {
+			t.Fatalf("converting ResourceSlice %s to draapi: %v", slice.Name, err)
+		}
+		out[i] = &converted
+	}
+	return out
+}
+
+func draSliceCmpOpts() []cmp.Option {
+	return []cmp.Option{
+		cmpopts.EquateEmpty(),
+		cmpopts.IgnoreUnexported(draapi.ResourceSlice{}),
+		cmp.Comparer(func(x, y draapi.UniqueString) bool { return x == y }),
+		test.IgnoreObjectOrder[*draapi.ResourceSlice](),
 	}
 }
 
