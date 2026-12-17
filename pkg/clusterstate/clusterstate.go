@@ -26,6 +26,7 @@ import (
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/api"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown"
@@ -47,7 +48,7 @@ import (
 
 const (
 	// MaxNodeStartupTime is the maximum time from the moment the node is registered to the time the node is ready.
-	MaxNodeStartupTime = 15 * time.Minute
+	MaxNodeStartupTime = observer.MaxNodeStartupTime
 	// maxErrorMessageSize is the maximum size of error messages displayed in config map as the max size of configmap is 1MB.
 	maxErrorMessageSize = 500
 	// messageTrancated is displayed at the end of a trancated message.
@@ -112,12 +113,7 @@ type IncorrectNodeGroupSize struct {
 
 // UnregisteredNode contains information about nodes that are present on the cluster provider side
 // but failed to register in Kubernetes.
-type UnregisteredNode struct {
-	// Node is a dummy node that contains only the name of the node.
-	Node *apiv1.Node
-	// UnregisteredSince is the time when the node was first spotted.
-	UnregisteredSince time.Time
-}
+type UnregisteredNode = observer.UnregisteredNode
 
 // TemplateNodeInfoRegistry is an interface for getting template node infos.
 type TemplateNodeInfoRegistry interface {
@@ -737,31 +733,7 @@ func (csr *ClusterStateRegistry) updateAcceptableRanges(ctx context.Context, tar
 }
 
 // Readiness contains readiness information about a group of nodes.
-type Readiness struct {
-	// Names of ready nodes.
-	Ready []string
-	// Names of unready nodes that broke down after they started.
-	Unready []string
-	// Names of nodes that are being currently deleted. They exist in K8S but
-	// are not included in NodeGroup.TargetSize().
-	Deleted []string
-	// Names of nodes that are not yet fully started.
-	NotStarted []string
-	// Names of suspended nodes, identified by node condition "Suspended=True".
-	Suspended []string
-	// Names of all registered nodes in the group (ready/unready/deleted/etc).
-	Registered []string
-	// Names of nodes that failed to register within a reasonable limit.
-	LongUnregistered []string
-	// Names of nodes that haven't yet registered.
-	Unregistered []string
-	// Time when the readiness was measured.
-	Time time.Time
-	// Names of nodes that are Unready due to missing resources.
-	// This field is only used for exposing information externally and
-	// doesn't influence CA behavior.
-	ResourceUnready []string
-}
+type Readiness = observer.Readiness
 
 func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, currentTime time.Time) {
 	logger := klog.FromContext(ctx)
@@ -995,9 +967,9 @@ func (csr *ClusterStateRegistry) GetStatus(ctx context.Context, now time.Time) *
 	return result
 }
 
-// GetClusterReadiness returns current readiness stats of cluster
+// GetClusterReadiness returns a cloned copy of the current readiness stats of the cluster.
 func (csr *ClusterStateRegistry) GetClusterReadiness() Readiness {
-	return csr.totalReadiness
+	return csr.totalReadiness.Clone()
 }
 
 func buildNodeCount(readiness Readiness) api.NodeCount {
@@ -1465,19 +1437,9 @@ func (csr *ClusterStateRegistry) InvalidateNodeInstancesCacheEntry(ctx context.C
 	csr.cloudProviderNodeInstancesCache.InvalidateCacheEntry(ctx, nodeGroup)
 }
 
-// FakeNode creates a fake node with Name field populated and FakeNodeReasonAnnotation added
+// FakeNode creates a fake node with Name and ProviderID populated and FakeNodeReasonAnnotation added.
 func FakeNode(instance cloudprovider.Instance, reason string) *apiv1.Node {
-	return &apiv1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: instance.Id,
-			Annotations: map[string]string{
-				cloudprovider.FakeNodeReasonAnnotation: reason,
-			},
-		},
-		Spec: apiv1.NodeSpec{
-			ProviderID: instance.Id,
-		},
-	}
+	return observer.FakeNode(instance, reason)
 }
 
 // GetScaleUpFailures returns the scale-up failures map.
@@ -1485,9 +1447,13 @@ func (csr *ClusterStateRegistry) GetScaleUpFailures() map[string][]scaleupfailur
 	return csr.scaleUpFailures.Get()
 }
 
-// GetPerNodeGroupReadiness returns the perNodeGroupReadiness map.
+// GetPerNodeGroupReadiness returns a cloned copy of the perNodeGroupReadiness map and its Readiness slices.
 func (csr *ClusterStateRegistry) GetPerNodeGroupReadiness() map[string]Readiness {
-	return csr.perNodeGroupReadiness
+	result := make(map[string]Readiness, len(csr.perNodeGroupReadiness))
+	for ngID, readiness := range csr.perNodeGroupReadiness {
+		result[ngID] = readiness.Clone()
+	}
+	return result
 }
 
 func truncateIfExceedMaxLength(s string, maxLength int) string {
