@@ -73,3 +73,41 @@ func TestAutoscalerBuilderNoError(t *testing.T) {
 		time.Sleep(1 * time.Second)
 	})
 }
+
+func TestAutoscalerBuilderWithSkippedNodeGroupsEnabled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := testutils.GetTestContextWithCancel(t)
+
+		options := config.DefaultAutoscalingOptions()
+		options.CloudProviderName = "gce"
+		options.ScaleUpSimulationForSkippedNodeGroupsEnabled = true
+		options.ProactiveScaleupEnabled = true
+
+		debuggingSnapshotter := debuggingsnapshot.NewDebuggingSnapshotter(false)
+		kubeClient := fake.NewClientset()
+
+		mgr, err := manager.New(&rest.Config{}, manager.Options{
+			Metrics: metricsserver.Options{
+				BindAddress: "0",
+			},
+			HealthProbeBindAddress: "0",
+		})
+		assert.NoError(t, err)
+
+		autoscaler, trigger, err := New(options).
+			WithDebuggingSnapshotter(debuggingSnapshotter).
+			WithManager(mgr).
+			WithKubeClient(kubeClient).
+			WithInformerFactory(informers.NewSharedInformerFactory(kubeClient, 0)).
+			WithCloudProvider(test.NewCloudProvider(nil)).
+			WithPodObserver(&loop.UnschedulablePodObserver{}).
+			Build(ctx)
+
+		assert.NoError(t, err)
+		assert.NotNil(t, autoscaler)
+		assert.NotNil(t, trigger)
+
+		cancel()
+		time.Sleep(1 * time.Second)
+	})
+}
