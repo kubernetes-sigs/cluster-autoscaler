@@ -151,6 +151,15 @@ func (o *ScaleUpOrchestrator) ScaleUp(
 		o.processors.BinpackingLimiter.MarkProcessed(o.autoscalingCtx, nodegroupID)
 	}
 
+	// Schedulable pod groups are computed lazily, only for node groups reached by binpacking (and
+	// their similar node groups), so that the simulation is bounded by the binpacking limiter. If lazy
+	// computation is disabled, they are computed for all node groups upfront.
+	schedulablePodGroups := newSchedulablePodGroupsCache(o, podEquivalenceGroups, nodeInfos, validNodeGroups)
+	if !o.autoscalingCtx.LazySchedulablePodGroupsEnabled {
+		schedulablePodGroups.computeAll(ctx)
+	}
+	reporting := o.newScaleUpReporting(schedulablePodGroups)
+
 	plan, st, aErr := o.prepareScaleUp(ctx, scaleUpCtx{
 		validNodeGroups:      validNodeGroups,
 		podEquivalenceGroups: podEquivalenceGroups,
@@ -163,6 +172,8 @@ func (o *ScaleUpOrchestrator) ScaleUp(
 		skippedNodeGroups:    skippedNodeGroups,
 		tracker:              tracker,
 		daemonSets:           daemonSets,
+		schedulablePodGroups: schedulablePodGroups,
+		reporting:            reporting,
 	})
 	if st != nil || aErr != nil {
 		return st, aErr
@@ -173,12 +184,14 @@ func (o *ScaleUpOrchestrator) ScaleUp(
 	if aErr != nil {
 		failedGroupsMap := o.buildFailedGroupsMap(failedNodeGroups, plan.scaleUpInfos)
 		markedEquivalenceGroups := markFailedGroupsAsUnschedulable(podEquivalenceGroups, failedGroupsMap, ScaleUpExecutionErrorReason)
+		remaining, notEvaluated := reporting.remainingPods(ctx, markedEquivalenceGroups, plan.nodeGroups, skippedNodeGroups, nodeInfos)
 		return status.UpdateScaleUpError(
 			&status.ScaleUpStatus{
 				CreateNodeGroupResults:  plan.createNodeGroupResults,
 				FailedResizeNodeGroups:  failedNodeGroups,
 				PodsTriggeredScaleUp:    plan.bestOption.Pods,
-				PodsRemainUnschedulable: o.GetRemainingPods(ctx, markedEquivalenceGroups, plan.nodeGroups, skippedNodeGroups, nodeInfos),
+				PodsRemainUnschedulable: remaining,
+				PodsAwaitEvaluation:     notEvaluated,
 				ConsideredNodeGroups:    plan.nodeGroups,
 			},
 			aErr,
@@ -186,14 +199,15 @@ func (o *ScaleUpOrchestrator) ScaleUp(
 	}
 
 	o.clusterStateRegistry.Recalculate(ctx)
+	remaining, notEvaluated := reporting.remainingPods(ctx, podEquivalenceGroups, plan.nodeGroups, skippedNodeGroups, nodeInfos)
 	return &status.ScaleUpStatus{
 		Result:                  status.ScaleUpSuccessful,
 		ScaleUpInfos:            plan.scaleUpInfos,
-		PodsRemainUnschedulable: o.GetRemainingPods(ctx, podEquivalenceGroups, plan.nodeGroups, skippedNodeGroups, nodeInfos),
+		PodsRemainUnschedulable: remaining,
 		ConsideredNodeGroups:    plan.nodeGroups,
 		CreateNodeGroupResults:  plan.createNodeGroupResults,
 		PodsTriggeredScaleUp:    plan.bestOption.Pods,
-		PodsAwaitEvaluation:     GetPodsAwaitingEvaluation(podEquivalenceGroups, plan.bestOption.NodeGroup.Id()),
+		PodsAwaitEvaluation:     appendMissingPods(GetPodsAwaitingEvaluation(podEquivalenceGroups, plan.bestOption.NodeGroup.Id()), notEvaluated),
 	}, nil
 }
 
@@ -876,6 +890,10 @@ func (o *ScaleUpOrchestrator) GetRemainingPods(ctx context.Context, egs []*equiv
 			nonSchedulableEgs = append(nonSchedulableEgs, eg.Clone())
 		}
 	}
+	if len(nonSchedulableEgs) == 0 {
+		// Nothing to simulate the skipped node groups for.
+		return []status.NoScaleUpInfo{}
+	}
 	noScaleUpInfosAfterSimulation := o.getRemainingPodsConsideringSkippedNodeGroups(ctx, nonSchedulableEgs, nodeGroups, skipped, nodeInfos)
 	metrics.UpdateDurationFromStart(ctx, metrics.SkipNodeGroupSimulation, skippedNodeGroupsSimulationStart)
 	return noScaleUpInfosAfterSimulation
@@ -939,9 +957,11 @@ func deletePodEquivalenceGroupsId(podEquivalenceGroups []*equivalence.PodGroup, 
 }
 
 func (o *ScaleUpOrchestrator) noOptionsAvailableStatus(ctx context.Context, args scaleUpCtx) *status.ScaleUpStatus {
+	remaining, notEvaluated := args.reporting.remainingPods(ctx, args.podEquivalenceGroups, args.nodeGroups, args.skippedNodeGroups, args.nodeInfos)
 	return &status.ScaleUpStatus{
 		Result:                  status.ScaleUpNoOptionsAvailable,
-		PodsRemainUnschedulable: o.GetRemainingPods(ctx, args.podEquivalenceGroups, args.nodeGroups, args.skippedNodeGroups, args.nodeInfos),
+		PodsRemainUnschedulable: remaining,
+		PodsAwaitEvaluation:     notEvaluated,
 		ConsideredNodeGroups:    args.nodeGroups,
 	}
 }
@@ -950,18 +970,29 @@ func (o *ScaleUpOrchestrator) abortAllOrNothing(ctx context.Context, args scaleU
 	// Can't execute a scale-up that will accommodate all pods, so nothing is considered schedulable.
 	logger := klog.FromContext(ctx)
 	logger.V(1).Info("Not attempting scale-up due to all-or-nothing strategy: not all pods would be accommodated")
-	args.podEquivalenceGroups = markAllGroupsAsUnschedulable(args.podEquivalenceGroups, AllOrNothingReason)
+	args.podEquivalenceGroups = o.markPendingAndUnschedulable(ctx, args, AllOrNothingReason)
 	return o.noOptionsAvailableStatus(ctx, args)
+}
+
+// markPendingAndUnschedulable marks pod groups which Cluster Autoscaler couldn't fully evaluate as
+// pending, then marks all pod groups as unschedulable with the given reason. Pending pod groups are
+// reported as awaiting evaluation instead of as unhelpable. They must be marked first, because
+// marking pod groups as unschedulable hides which node groups they fit.
+func (o *ScaleUpOrchestrator) markPendingAndUnschedulable(ctx context.Context, args scaleUpCtx, reason status.Reasons) []*equivalence.PodGroup {
+	args.reporting.markPending(ctx, args.podEquivalenceGroups, true)
+	return markAllGroupsAsUnschedulable(args.podEquivalenceGroups, reason)
 }
 
 // errorStatus returns the scale-up status for an error which occurred after the best option was picked.
 func (o *ScaleUpOrchestrator) errorStatus(ctx context.Context, args scaleUpCtx, bestOption *expander.Option, createNodeGroupResults []nodegroups.CreateNodeGroupResult, aErr errors.AutoscalerError) (*status.ScaleUpStatus, errors.AutoscalerError) {
-	markedEquivalenceGroups := markAllGroupsAsUnschedulable(args.podEquivalenceGroups, ScaleUpExecutionErrorReason)
+	markedEquivalenceGroups := o.markPendingAndUnschedulable(ctx, args, ScaleUpExecutionErrorReason)
+	remaining, notEvaluated := args.reporting.remainingPods(ctx, markedEquivalenceGroups, args.nodeGroups, args.skippedNodeGroups, args.nodeInfos)
 	return status.UpdateScaleUpError(
 		&status.ScaleUpStatus{
 			CreateNodeGroupResults:  createNodeGroupResults,
 			PodsTriggeredScaleUp:    bestOption.Pods,
-			PodsRemainUnschedulable: o.GetRemainingPods(ctx, markedEquivalenceGroups, args.nodeGroups, args.skippedNodeGroups, args.nodeInfos),
+			PodsRemainUnschedulable: remaining,
+			PodsAwaitEvaluation:     notEvaluated,
 			ConsideredNodeGroups:    args.nodeGroups,
 		},
 		aErr,
@@ -1101,6 +1132,8 @@ type scaleUpCtx struct {
 	skippedNodeGroups    map[string]status.Reasons
 	tracker              *resourcequotas.Tracker
 	daemonSets           []*appsv1.DaemonSet
+	schedulablePodGroups *schedulablePodGroupsCache
+	reporting            *scaleUpReporting
 }
 
 type scaleUpPlan struct {
@@ -1113,13 +1146,8 @@ type scaleUpPlan struct {
 func (o *ScaleUpOrchestrator) prepareScaleUp(ctx context.Context, args scaleUpCtx) (scaleUpPlan, *status.ScaleUpStatus, errors.AutoscalerError) {
 	// Calculate expansion options
 	logger := klog.FromContext(ctx)
-	schedulablePodGroups := staticSchedulablePodGroups{}
 	var options []expander.Option
-
-	// This code here runs a simulation to see which pods can be scheduled on which node groups.
-	for _, nodeGroup := range args.validNodeGroups {
-		schedulablePodGroups[nodeGroup.Id()] = o.SchedulablePodGroups(ctx, args.podEquivalenceGroups, nodeGroup, args.nodeInfos[nodeGroup.Id()])
-	}
+	schedulablePodGroups := args.schedulablePodGroups
 
 	for _, nodeGroup := range args.validNodeGroups {
 		option := o.computeExpansionOption(ctx, nodeGroup, schedulablePodGroups, args.nodeInfos, len(args.nodes), args.now, args.allOrNothing)
@@ -1140,10 +1168,14 @@ func (o *ScaleUpOrchestrator) prepareScaleUp(ctx context.Context, args scaleUpCt
 
 	// Finalize binpacking limiter.
 	o.processors.BinpackingLimiter.FinalizeBinpacking(o.autoscalingCtx, options)
+	metrics.ObserveSchedulablePodGroupsEvaluations(schedulablePodGroups.evaluations)
+	if notReached := schedulablePodGroups.notReached(); notReached > 0 {
+		logger.V(1).Info("Some node groups were not evaluated during binpacking", "evaluatedNodeGroups", schedulablePodGroups.evaluations, "notReachedNodeGroups", notReached)
+	}
 
 	if len(options) == 0 {
 		logger.V(1).Info("No expansion options")
-		args.podEquivalenceGroups = markAllGroupsAsUnschedulable(args.podEquivalenceGroups, NoScaleUpOptionsAvailableReason)
+		args.podEquivalenceGroups = o.markPendingAndUnschedulable(ctx, args, NoScaleUpOptionsAvailableReason)
 		return scaleUpPlan{}, o.noOptionsAvailableStatus(ctx, args), nil
 	}
 
@@ -1151,7 +1183,7 @@ func (o *ScaleUpOrchestrator) prepareScaleUp(ctx context.Context, args scaleUpCt
 	bestOption := o.autoscalingCtx.ExpanderStrategy.BestOption(ctx, options, args.nodeInfos)
 	if bestOption == nil || bestOption.NodeCount <= 0 {
 		logger.Info("Expander filtered out all options", "optionsCount", len(options))
-		args.podEquivalenceGroups = markAllGroupsAsUnschedulable(args.podEquivalenceGroups, ExpansionOptionsFilteredOutReason)
+		args.podEquivalenceGroups = o.markPendingAndUnschedulable(ctx, args, ExpansionOptionsFilteredOutReason)
 		return scaleUpPlan{}, o.noOptionsAvailableStatus(ctx, args), nil
 	}
 	logger.V(1).Info("Found best node group option to resize", "nodeGroupId", bestOption.NodeGroup.Id())
@@ -1196,8 +1228,8 @@ func (o *ScaleUpOrchestrator) prepareScaleUp(ctx context.Context, args scaleUpCt
 			createNodeGroupResults, scaleUpStatus, aErr = o.createNodeGroup(ctx, bestOption, args.nodeInfos, schedulablePodGroups, args.podEquivalenceGroups, args.daemonSets)
 		}
 		if aErr != nil {
-			markedEquivalenceGroups := markAllGroupsAsUnschedulable(args.podEquivalenceGroups, ScaleUpExecutionErrorReason)
-			scaleUpStatus.PodsRemainUnschedulable = o.GetRemainingPods(ctx, markedEquivalenceGroups, args.nodeGroups, args.skippedNodeGroups, args.nodeInfos)
+			markedEquivalenceGroups := o.markPendingAndUnschedulable(ctx, args, ScaleUpExecutionErrorReason)
+			scaleUpStatus.PodsRemainUnschedulable, scaleUpStatus.PodsAwaitEvaluation = args.reporting.remainingPods(ctx, markedEquivalenceGroups, args.nodeGroups, args.skippedNodeGroups, args.nodeInfos)
 			scaleUpStatus.ConsideredNodeGroups = args.nodeGroups
 			return scaleUpPlan{}, scaleUpStatus, aErr
 		}
