@@ -305,5 +305,9 @@ data:
     kind: List
     metadata:
       resourceVersion: ""
+  {{- with .Values.templateResourceSlices }}
+  resourceSlices: |-
+    {{- . | nindent 4 }}
+  {{- end }}
 
 

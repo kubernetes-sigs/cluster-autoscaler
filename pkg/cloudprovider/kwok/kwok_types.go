@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	apiv1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/client-go/kubernetes"
 	listersv1 "k8s.io/client-go/listers/core/v1"
 
@@ -56,8 +57,15 @@ type NodeGroup struct {
 	kubeClient   kubernetes.Interface
 	lister       kube_util.NodeLister
 	nodeTemplate *apiv1.Node
-	minSize      int
-	maxSize      int
+	// resourceSlices are the DRA ResourceSlice templates advertised by a node of
+	// this group. Empty unless the templates ConfigMap carries a 'resourceSlices'
+	// key. They are returned by TemplateNodeInfo, which CA falls back to when the
+	// group has no ready node to build a template from (e.g. when scaling from
+	// zero); without them such a group is never scaled up for a pod with a
+	// ResourceClaim.
+	resourceSlices []*resourceapi.ResourceSlice
+	minSize        int
+	maxSize        int
 
 	// mu guards targetSize. Cluster Autoscaler calls DeleteNodes()
 	// asynchronously (e.g. from the node deletion batcher) while the main

@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -524,6 +525,47 @@ func TestTemplateNodeInfo(t *testing.T) {
 	assert.Equal(t, ng.nodeTemplate, ti.Node())
 	assert.NotSame(t, ng.nodeTemplate, ti.Node())
 
+}
+
+func TestTemplateNodeInfoResourceSlices(t *testing.T) {
+	nodeName := "template-node-ng"
+	slice := &resourceapi.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "slice-ng"},
+		Spec: resourceapi.ResourceSliceSpec{
+			NodeName: &nodeName,
+			Driver:   "gpu.example.com",
+			Pool:     resourceapi.ResourcePool{Name: nodeName, ResourceSliceCount: 1},
+			Devices:  []resourceapi.Device{{Name: "gpu-0"}},
+		},
+	}
+
+	ng := NodeGroup{
+		name:           "ng",
+		kubeClient:     &fake.Clientset{},
+		lister:         kube_util.NewTestNodeLister(nil),
+		nodeTemplate:   &apiv1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}},
+		resourceSlices: []*resourceapi.ResourceSlice{slice},
+		minSize:        0,
+		targetSize:     2,
+		maxSize:        3,
+	}
+
+	ti, err := ng.TemplateNodeInfo(context.Background())
+	assert.Nil(t, err)
+	assert.Len(t, ti.LocalResourceSlices, 1)
+	assert.Equal(t, "gpu-0", ti.LocalResourceSlices[0].Spec.Devices[0].Name)
+
+	// The returned slices must be copies: the estimator sanitizes them per
+	// simulated node, and mutating the group's template would corrupt every
+	// later simulation.
+	ti.LocalResourceSlices[0].Spec.Pool.Name = "mutated"
+	assert.Equal(t, nodeName, ng.resourceSlices[0].Spec.Pool.Name)
+
+	// A group with no slices must behave exactly as before.
+	ng.resourceSlices = nil
+	ti, err = ng.TemplateNodeInfo(context.Background())
+	assert.Nil(t, err)
+	assert.Empty(t, ti.LocalResourceSlices)
 }
 
 func TestGetOptions(t *testing.T) {

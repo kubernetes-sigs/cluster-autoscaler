@@ -30,6 +30,7 @@ import (
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 
 	apiv1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -251,7 +252,15 @@ func BuildKwokProvider(ko *kwokOptions) (*KwokCloudProvider, error) {
 		}
 	}
 
-	nodegroups = createNodegroups(nodeTemplates, ko.kubeClient, kwokConfig, ko.ngNodeListerFn, ko.allNodesLister)
+	// Optional: absent unless the templates ConfigMap declares DRA devices.
+	var sliceTemplates []*resourceapi.ResourceSlice
+	if kwokConfig.ReadNodesFrom == nodeTemplatesFromConfigMap {
+		if sliceTemplates, err = LoadResourceSliceTemplatesFromConfigMap(kwokConfig.ConfigMap.Name, ko.kubeClient); err != nil {
+			return nil, err
+		}
+	}
+
+	nodegroups = createNodegroups(nodeTemplates, sliceTemplates, ko.kubeClient, kwokConfig, ko.ngNodeListerFn, ko.allNodesLister)
 
 	return &KwokCloudProvider{
 		nodeGroups:      nodegroups,
