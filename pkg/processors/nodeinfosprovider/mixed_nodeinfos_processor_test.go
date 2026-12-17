@@ -26,9 +26,13 @@ import (
 	caerror "sigs.k8s.io/cluster-autoscaler/pkg/utils/errors"
 
 	apiv1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/testsnapshot"
+	drasnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources/snapshot"
+	drautils "sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/taints"
@@ -397,4 +401,90 @@ func setToBeDeletedTaint(node *apiv1.Node) {
 		Value:  fmt.Sprint(time.Now().Unix()),
 		Effect: apiv1.TaintEffectNoSchedule,
 	})
+}
+
+func TestMixedNodeInfosProviderWithGlobalDRAClaimOnRegularPod(t *testing.T) {
+	now := time.Now()
+	ttl := time.Minute
+
+	node := BuildTestNode("n", 2000, 40)
+	SetNodeReadyState(node, true, now.Add(-2*time.Minute))
+	allNodes := []*apiv1.Node{node}
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng", 0, 10, 1)
+	provider.AddNode("ng", node)
+
+	regularPod := BuildTestPod("p1", 100, 1, WithNodeName("n"), WithResourceClaim("claim1", "global-claim", "global-template"))
+	regularPod.UID = "p1-uid"
+
+	globalAllocation := &resourceapi.AllocationResult{
+		Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "req1", Driver: "driver.example.com", Pool: "global-pool", Device: "device1"},
+			},
+		},
+	}
+	globalClaim := drautils.TestClaimWithPodReservations(
+		drautils.TestClaimWithAllocation(
+			drautils.TestClaimWithPodOwnership(regularPod, &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "global-claim",
+					UID:       "global-claim-uid",
+					Namespace: regularPod.Namespace,
+				},
+			}),
+			globalAllocation,
+		),
+		regularPod,
+	)
+	globalSlice := &resourceapi.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "global-slice", UID: "global-slice-uid"},
+		Spec: resourceapi.ResourceSliceSpec{
+			Pool: resourceapi.ResourcePool{
+				Name:               "global-pool",
+				ResourceSliceCount: 1,
+			},
+		},
+	}
+	draSnapshot := drasnapshot.NewSnapshot(
+		map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
+			drasnapshot.GetClaimId(globalClaim): globalClaim,
+		},
+		nil,
+		[]*resourceapi.ResourceSlice{globalSlice},
+		nil,
+	)
+
+	snapshot := testsnapshot.NewTestSnapshotOrDie(t)
+	err := snapshot.SetClusterState(context.Background(), allNodes, []*apiv1.Pod{regularPod}, draSnapshot, nil)
+	assert.NoError(t, err)
+
+	// Guard against vacuous pass: ensure the regular pod and its global DRA claim were loaded into the snapshot.
+	nodeInfoInSnapshot, err := snapshot.GetNodeInfo("n")
+	assert.NoError(t, err)
+	assert.Len(t, nodeInfoInSnapshot.Pods(), 1)
+	assert.Len(t, nodeInfoInSnapshot.Pods()[0].NeededResourceClaims, 1)
+
+	podLister := kube_util.NewTestPodLister([]*apiv1.Pod{regularPod})
+	registry := kube_util.NewListerRegistry(nil, nil, podLister, nil, nil, nil, nil, nil, nil)
+
+	ctx := &ca_context.AutoscalingContext{
+		CloudProvider:   provider,
+		ClusterSnapshot: snapshot,
+		AutoscalingKubeClients: ca_context.AutoscalingKubeClients{
+			ListerRegistry: registry,
+		},
+	}
+
+	processor := NewMixedTemplateNodeInfoProvider(&ttl, false)
+	nodeInfos, aErr := processor.Process(context.Background(), ctx, allNodes, nil, taints.TaintConfig{}, now)
+	assert.Nil(t, aErr)
+	assert.Len(t, nodeInfos, 1)
+
+	ngInfo, found := nodeInfos["ng"]
+	assert.True(t, found)
+	assertEqualNodeCapacities(t, node, ngInfo.Node())
+	assert.Empty(t, ngInfo.Pods())
+	assert.Contains(t, processor.nodeInfoCache, "ng")
 }
