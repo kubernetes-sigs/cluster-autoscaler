@@ -151,6 +151,9 @@ type TimeoutType string
 const (
 	// BinpackingTimeout means that binpacking was cut short because it exceeded the maximum binpacking time.
 	BinpackingTimeout TimeoutType = "binpacking"
+	// SchedulablePodGroupsTimeout means that computing schedulable pod groups for a node group
+	// exceeded its maximum duration, so only the pod equivalence groups evaluated before were used.
+	SchedulablePodGroupsTimeout TimeoutType = "schedulable_pod_groups"
 )
 
 // ResourceMismatchType mismatch type discovered when comparing DRA resources
@@ -716,7 +719,7 @@ func (m *caMetrics) InitMetrics() {
 	m.skippedScaleEventsCount.WithLabelValues(DirectionScaleUp, CpuResourceLimit).Add(0)
 	m.skippedScaleEventsCount.WithLabelValues(DirectionScaleUp, MemoryResourceLimit).Add(0)
 
-	for _, timeoutType := range []TimeoutType{BinpackingTimeout} {
+	for _, timeoutType := range []TimeoutType{BinpackingTimeout, SchedulablePodGroupsTimeout} {
 		m.timeoutsCount.WithLabelValues(string(timeoutType)).Add(0)
 	}
 }

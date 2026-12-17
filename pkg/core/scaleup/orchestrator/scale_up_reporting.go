@@ -31,7 +31,8 @@ import (
 // which pods await evaluation.
 //
 // Schedulable pod groups are computed lazily during binpacking, so node groups after the point where
-// the binpacking limiter stopped are never evaluated. Pod groups which weren't evaluated against all
+// the binpacking limiter stopped are never evaluated, and node groups which exceeded their maximum
+// duration are evaluated only for some pod groups. Pod groups which weren't evaluated against all
 // node groups are reported as awaiting evaluation instead of remaining unschedulable, so that no
 // false "pod didn't trigger scale-up" is reported for them. They are evaluated again in a later loop.
 type scaleUpReporting struct {
@@ -58,23 +59,28 @@ func (o *ScaleUpOrchestrator) newScaleUpReporting(cache *schedulablePodGroupsCac
 // includeSchedulable tells which pod groups are about to be reported as unschedulable:
 //   - true: all pod groups are about to be marked unschedulable (by markAllGroupsAsUnschedulable),
 //     including the ones which are schedulable now, so this must be called before they are marked.
+//     A pod group which is schedulable on a partially evaluated node group is pending too: binpacking
+//     considered that node group only for the pod groups evaluated before it exceeded its maximum
+//     duration, and its complete option might have changed the outcome, e.g. fit all pods with the
+//     all-or-nothing strategy.
 //   - false: pod groups which are schedulable now are not reported as unschedulable (they triggered
 //     the scale-up or await evaluation), so only pod groups which are unschedulable now are checked.
 func (r *scaleUpReporting) markPending(ctx context.Context, egs []*equivalence.PodGroup, includeSchedulable bool) {
 	notReached := r.cache.notReached()
+	evaluatedOnPartial, fitsPartial := r.cache.partialResults()
 	newPending := 0
 	for _, eg := range egs {
 		if r.pending[eg] || (!includeSchedulable && eg.Schedulable) {
 			continue
 		}
-		if notReached > 0 {
+		if notReached > 0 || evaluatedOnPartial[eg] < len(r.cache.partial) || (includeSchedulable && fitsPartial[eg]) {
 			r.pending[eg] = true
 			newPending++
 		}
 	}
 	if newPending > 0 {
 		klog.FromContext(ctx).V(1).Info("Some pods weren't evaluated against all node groups, they will be reported as awaiting evaluation",
-			"notReachedNodeGroups", notReached, "pendingPodGroups", newPending)
+			"notReachedNodeGroups", notReached, "partiallyEvaluatedNodeGroups", len(r.cache.partial), "pendingPodGroups", newPending)
 	}
 }
 
@@ -104,6 +110,25 @@ func (r *scaleUpReporting) remainingPods(
 		}
 	}
 	return r.orchestrator.GetRemainingPods(ctx, evaluated, nodeGroups, skipped, nodeInfos), notEvaluated
+}
+
+// podsNotEvaluatedOnBestOption returns the pods of schedulable pod groups which binpacking didn't
+// evaluate against the best option, if it evaluated it only partially. Binpacking didn't consider
+// scaling up the best option for them, and they fit other node groups, so they await evaluation.
+// Without this, they would be reported neither as triggering the scale-up nor as remaining
+// unschedulable or awaiting evaluation.
+func (r *scaleUpReporting) podsNotEvaluatedOnBestOption(egs []*equivalence.PodGroup, bestOptionId string) []*apiv1.Pod {
+	evaluatedInBinpacking, partial := r.cache.partial[bestOptionId]
+	if !partial {
+		return nil
+	}
+	var pods []*apiv1.Pod
+	for _, eg := range egs {
+		if eg.Schedulable && !evaluatedInBinpacking[eg] {
+			pods = append(pods, eg.Pods...)
+		}
+	}
+	return pods
 }
 
 // appendMissingPods appends pods which are not in dst yet.
