@@ -576,7 +576,7 @@ func newCaMetrics() *caMetrics {
 		timeoutsCount: k8smetrics.NewCounterVec(
 			&k8smetrics.CounterOpts{
 				Namespace: caNamespace,
-				Name:      "timeouts_total",
+				Name:      "timeouts",
 				Help:      "Number of times Cluster Autoscaler degraded gracefully because an operation exceeded its maximum duration, per timeout type.",
 			}, []string{"type"},
 		),
