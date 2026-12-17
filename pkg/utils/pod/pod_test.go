@@ -19,9 +19,14 @@ package pod
 import (
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	apiv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuretesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/types"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
@@ -287,6 +292,114 @@ func TestClearPodNodeNames(t *testing.T) {
 				cleanedPod.Spec.NodeName = tc.pods[i].Spec.NodeName
 				assert.Equal(t, tc.pods[i], cleanedPod)
 			}
+		})
+	}
+}
+
+func TestPodRequests(t *testing.T) {
+	testCases := []struct {
+		name string
+		pod  *apiv1.Pod
+		want apiv1.ResourceList
+	}{
+		{
+			name: "shrunk container with stale pod-level status memory uses pod-level status",
+			pod:  shrunkContainer(),
+			want: resList("500m", "4Gi"),
+		},
+		{
+			name: "pod-level shrink keeps higher pod status requests",
+			pod: podLevel(resList("500m", "1Gi"), resList("500m", "2Gi"), func(p *apiv1.Pod) {
+				p.Status.AllocatedResources = resList("500m", "1Gi")
+			}),
+			want: resList("500m", "2Gi"),
+		},
+		{
+			name: "pod-level infeasible resize ignores unallocated spec increase",
+			pod:  podLevel(resList("4", "8Gi"), resList("1", "2Gi"), withResizePending(apiv1.PodReasonInfeasible)),
+			want: resList("1", "2Gi"),
+		},
+		{
+			name: "pod-level deferred resize increase uses higher spec requests",
+			pod:  podLevel(resList("4", "8Gi"), resList("1", "2Gi"), withResizePending(apiv1.PodReasonDeferred)),
+			want: resList("4", "8Gi"),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PodRequests(tc.pod)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("PodRequests(%q) mismatch (-want +got):\n%s", tc.name, diff)
+			}
+		})
+	}
+}
+
+func TestPodRequests_FeatureGateDisabled(t *testing.T) {
+	featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, false)
+
+	got := PodRequests(shrunkContainer())
+	want := resList("500m", "1Gi")
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("PodRequests() with %s=false mismatch (-want +got):\n%s", features.InPlacePodLevelResourcesVerticalScaling, diff)
+	}
+}
+
+func resList(cpu, memory string) apiv1.ResourceList {
+	return apiv1.ResourceList{
+		apiv1.ResourceCPU:    resource.MustParse(cpu),
+		apiv1.ResourceMemory: resource.MustParse(memory),
+	}
+}
+
+func shrunkContainer() *apiv1.Pod {
+	return &apiv1.Pod{
+		Spec: apiv1.PodSpec{
+			Containers: []apiv1.Container{
+				{
+					Name:      "app",
+					Resources: apiv1.ResourceRequirements{Requests: resList("500m", "1Gi")},
+				},
+			},
+		},
+		Status: apiv1.PodStatus{
+			ContainerStatuses: []apiv1.ContainerStatus{
+				{
+					Name:               "app",
+					AllocatedResources: resList("500m", "1Gi"),
+					Resources:          &apiv1.ResourceRequirements{Requests: resList("500m", "1Gi")},
+				},
+			},
+			AllocatedResources: resList("500m", "1Gi"),
+			Resources:          &apiv1.ResourceRequirements{Requests: resList("500m", "4Gi")},
+		},
+	}
+}
+
+func podLevel(specReqs, statusReqs apiv1.ResourceList, mutate ...func(*apiv1.Pod)) *apiv1.Pod {
+	p := &apiv1.Pod{
+		Spec: apiv1.PodSpec{
+			Resources:  &apiv1.ResourceRequirements{Requests: specReqs},
+			Containers: []apiv1.Container{{Name: "app"}},
+		},
+		Status: apiv1.PodStatus{
+			AllocatedResources: statusReqs,
+			Resources:          &apiv1.ResourceRequirements{Requests: statusReqs},
+		},
+	}
+	for _, fn := range mutate {
+		fn(p)
+	}
+	return p
+}
+
+func withResizePending(reason string) func(*apiv1.Pod) {
+	return func(p *apiv1.Pod) {
+		p.Status.Conditions = append(p.Status.Conditions, apiv1.PodCondition{
+			Type:   apiv1.PodResizePending,
+			Status: apiv1.ConditionTrue,
+			Reason: reason,
 		})
 	}
 }
