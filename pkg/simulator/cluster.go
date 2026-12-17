@@ -237,8 +237,10 @@ func (r *RemovalSimulator) SimulateNodeRemoval(
 
 func (r *RemovalSimulator) withForkedSnapshot(ctx context.Context, f func() error) (err error) {
 	r.clusterSnapshot.Fork()
+	// If f panics, err stays nil, so track whether f returned before committing.
+	returned := false
 	defer func() {
-		if err == nil && r.canPersist {
+		if returned && err == nil && r.canPersist {
 			cleanupErr := r.clusterSnapshot.Commit()
 			if cleanupErr != nil {
 				klog.FromContext(ctx).Error(cleanupErr, "Got error when calling ClusterSnapshot.Commit()")
@@ -249,6 +251,7 @@ func (r *RemovalSimulator) withForkedSnapshot(ctx context.Context, f func() erro
 		}
 	}()
 	err = f()
+	returned = true
 	return err
 }
 

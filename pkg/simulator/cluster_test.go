@@ -18,6 +18,7 @@ package simulator
 
 import (
 	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -239,6 +240,42 @@ func TestSimulateNodeRemoval(t *testing.T) {
 			toRemove, unremovable := r.SimulateNodeRemoval(context.Background(), test.nodeName, destinations, time.Now(), nil)
 			assert.Equal(t, test.toRemove, toRemove)
 			assert.Equal(t, test.unremovable, unremovable)
+		})
+	}
+}
+
+func TestWithForkedSnapshot(t *testing.T) {
+	tests := map[string]struct {
+		result        error
+		panics        bool
+		wantPersisted bool
+	}{
+		"Success": {wantPersisted: true},
+		"Error":   {result: errors.New("simulation failed")},
+		"Panic":   {panics: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			node := BuildTestNode("n1", 1000, 2000000)
+			clusterSnapshot := testsnapshot.NewTestSnapshotOrDie(t)
+			clustersnapshot.InitializeClusterSnapshotOrDie(t, clusterSnapshot, []*apiv1.Node{node}, nil)
+			r := NewRemovalSimulator(nil, clusterSnapshot, testDeleteOptions(), nil, true)
+			func() {
+				defer func() { _ = recover() }()
+				_ = r.withForkedSnapshot(context.Background(), func() error {
+					if err := clusterSnapshot.RemoveNodeInfo(context.Background(), node.Name); err != nil {
+						t.Fatalf("RemoveNodeInfo() failed: %v", err)
+					}
+					if tc.panics {
+						panic("simulation panicked")
+					}
+					return tc.result
+				})
+			}()
+			_, err := clusterSnapshot.GetNodeInfo(node.Name)
+			if gotPersisted := err != nil; gotPersisted != tc.wantPersisted {
+				t.Errorf("node removal persisted = %v, want %v", gotPersisted, tc.wantPersisted)
+			}
 		})
 	}
 }
