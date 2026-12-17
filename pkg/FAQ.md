@@ -1051,6 +1051,7 @@ The following startup parameters are supported for cluster autoscaler:
 | `kube-client-qps` | QPS value for kubernetes client. | 5 |
 | `kubeconfig` | Path to kubeconfig file with authorization and master location information. |  |
 | `kubernetes` | Kubernetes master location. Leave blank for default |  |
+| `lazy-schedulable-pod-groups-enabled` | Whether to compute schedulable pod groups only for node groups reached by binpacking during scale-up. Pods which weren't evaluated against all node groups are reported as awaiting evaluation: no event is emitted for them, and they are evaluated again in a later loop. When disabled, all node groups are evaluated before binpacking. |  |
 | `leader-elect` | Start a leader election client and gain leadership before executing the main loop. Enable this when running replicated components for high availability. | true |
 | `leader-elect-lease-duration` | The duration that non-leader candidates will wait after observing a leadership renewal until attempting to acquire leadership of a led but unrenewed leader slot. This is effectively the maximum duration that a leader can be stopped before it is replaced by another candidate. This is only applicable if leader election is enabled. | 15s |
 | `leader-elect-renew-deadline` | The interval between attempts by the acting master to renew a leadership slot before it stops leading. This must be less than the lease duration. This is only applicable if leader election is enabled. | 10s |
