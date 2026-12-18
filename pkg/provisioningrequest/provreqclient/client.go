@@ -74,6 +74,21 @@ func (c *ProvisioningRequestClient) ProvisioningRequest(ctx context.Context, nam
 	return provreqwrapper.NewProvisioningRequest(v1PR, podTemplates), nil
 }
 
+// GetProvisioningRequestNoCache gets a specific ProvisioningRequest CR directly from the API server, bypassing the informer cache.
+func (c *ProvisioningRequestClient) GetProvisioningRequestNoCache(ctx context.Context, namespace, name string) (*provreqwrapper.ProvisioningRequest, error) {
+	ctx, cancel := context.WithTimeout(ctx, provisioningRequestClientCallTimeout)
+	defer cancel()
+	v1PR, err := c.client.AutoscalingV1().ProvisioningRequests(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	podTemplates, err := c.FetchPodTemplates(ctx, v1PR)
+	if err != nil {
+		return nil, fmt.Errorf("while fetching pod templates for Get Provisioning Request %s/%s got error: %v", namespace, name, err)
+	}
+	return provreqwrapper.NewProvisioningRequest(v1PR, podTemplates), nil
+}
+
 // ProvisioningRequests gets all ProvisioningRequest CRs.
 func (c *ProvisioningRequestClient) ProvisioningRequests(ctx context.Context) ([]*provreqwrapper.ProvisioningRequest, error) {
 	v1PRs, err := c.provReqLister.List(labels.Everything())
