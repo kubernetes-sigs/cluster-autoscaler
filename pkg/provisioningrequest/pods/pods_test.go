@@ -351,3 +351,129 @@ func TestPodsForProvisioningRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestPodsForProvisioningRequestPodSets(t *testing.T) {
+	makeTemplate := func(name string) *corev1.PodTemplate {
+		return &corev1.PodTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "c", Image: "img"}},
+				},
+			},
+		}
+	}
+
+	pr := provreqwrapper.NewProvisioningRequest(
+		&v1.ProvisioningRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "pr", Namespace: "ns"},
+			Spec: v1.ProvisioningRequestSpec{
+				ProvisioningClassName: testProvisioningClassName,
+				PodSets: []v1.PodSet{
+					{PodTemplateRef: v1.Reference{Name: "tpl-a"}, Count: 2},
+					{PodTemplateRef: v1.Reference{Name: "tpl-b"}, Count: 3},
+					{PodTemplateRef: v1.Reference{Name: "tpl-a"}, Count: 1}, // duplicate template name
+				},
+			},
+		},
+		[]*corev1.PodTemplate{makeTemplate("tpl-a"), makeTemplate("tpl-b"), makeTemplate("tpl-a")},
+	)
+
+	tests := []struct {
+		name           string
+		allowedIndices map[int]bool
+		wantNames      []string
+	}{
+		{
+			name:           "nil allowedIndices includes all podsets",
+			allowedIndices: nil,
+			wantNames:      []string{"pr-0-0", "pr-0-1", "pr-1-0", "pr-1-1", "pr-1-2", "pr-2-0"},
+		},
+		{
+			name:           "empty allowedIndices returns no pods",
+			allowedIndices: map[int]bool{},
+			wantNames:      []string{},
+		},
+		{
+			name:           "only index 0 (does not include duplicate template at index 2)",
+			allowedIndices: map[int]bool{0: true},
+			wantNames:      []string{"pr-0-0", "pr-0-1"},
+		},
+		{
+			name:           "indices 1 and 2",
+			allowedIndices: map[int]bool{1: true, 2: true},
+			wantNames:      []string{"pr-1-0", "pr-1-1", "pr-1-2", "pr-2-0"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := PodsForProvisioningRequestPodSets(pr, tc.allowedIndices)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			gotNames := make([]string, len(got))
+			for i, p := range got {
+				gotNames[i] = p.Name
+			}
+			if diff := cmp.Diff(tc.wantNames, gotNames); diff != "" {
+				t.Errorf("unexpected pod names (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestPodSetIndexForPod(t *testing.T) {
+	tests := []struct {
+		name    string
+		pod     *corev1.Pod
+		wantIdx int
+		wantOK  bool
+	}{
+		{
+			name:    "nil pod",
+			pod:     nil,
+			wantIdx: 0,
+			wantOK:  false,
+		},
+		{
+			name:    "standard pod with GenerateName",
+			pod:     &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "my-pr-2-15", GenerateName: "my-pr-"}},
+			wantIdx: 2,
+			wantOK:  true,
+		},
+		{
+			name:    "pod without GenerateName",
+			pod:     &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "my-pr-1-0"}},
+			wantIdx: 1,
+			wantOK:  true,
+		},
+		{
+			name:    "pod with GenerateName without trailing dash",
+			pod:     &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo3-4", GenerateName: "foo"}},
+			wantIdx: 3,
+			wantOK:  true,
+		},
+		{
+			name:    "pod with bare index name",
+			pod:     &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "0-0"}},
+			wantIdx: 0,
+			wantOK:  true,
+		},
+		{
+			name:    "unmatched pod name",
+			pod:     &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "regular-pod"}},
+			wantIdx: 0,
+			wantOK:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			idx, ok := PodSetIndexForPod(tc.pod)
+			if idx != tc.wantIdx || ok != tc.wantOK {
+				t.Errorf("PodSetIndexForPod() = (%d, %v), want (%d, %v)", idx, ok, tc.wantIdx, tc.wantOK)
+			}
+		})
+	}
+}
