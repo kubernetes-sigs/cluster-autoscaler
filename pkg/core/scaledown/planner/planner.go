@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/eligibility"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/nodeevaltracker"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/pdb"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/strategy"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/unneeded"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/unremovable"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors"
@@ -288,6 +289,41 @@ func (p *Planner) injectPods(pods []*apiv1.Pod) error {
 	return nil
 }
 
+// rankNodes scores, normalizes, weights, totals and sorts candidates based on provided Strategy
+// If any error occurs, original unsorted unneededNodes slice is returned.
+func (p *Planner) rankNodes(ctx context.Context, unneededNodes []string) []string {
+	logger := klog.FromContext(ctx)
+	sdStrategy := p.autoscalingCtx.ScaleDownStrategy
+	if sdStrategy == nil || len(sdStrategy.Dimensions) == 0 {
+		return unneededNodes
+	}
+	rs := strategy.NewRankingSession(sdStrategy)
+	for _, nodeName := range unneededNodes {
+		nodeInfo, err := p.autoscalingCtx.ClusterSnapshot.GetNodeInfo(nodeName)
+		if err != nil {
+			logger.Error(err, "error getting node info for scoring, returning original unneededNodes slice", "node", nodeName)
+			return unneededNodes
+		}
+		err = rs.ScoreNode(nodeInfo)
+		if err != nil {
+			logger.Error(err, "error scoring nodes, returning original unneededNodes slice")
+			return unneededNodes
+		}
+	}
+	err := rs.Normalize()
+	if err != nil {
+		logger.Error(err, "error normalizing scores, returning original unneededNodes slice")
+		return unneededNodes
+	}
+	err = rs.WeightTotal()
+	if err != nil {
+		logger.Error(err, "error weighting and totaling scores, returning original unneededNodes slice")
+		return unneededNodes
+	}
+	unneededNodes = rs.Sort(unneededNodes)
+	return unneededNodes
+}
+
 // categorizeNodes determines, for each node, whether it can be eventually
 // removed or if there are reasons preventing that.
 func (p *Planner) categorizeNodes(ctx context.Context, podDestinations map[string]bool, scaleDownCandidates []*apiv1.Node) {
@@ -304,6 +340,8 @@ func (p *Planner) categorizeNodes(ctx context.Context, podDestinations map[strin
 	p.nodeUtilizationMap = utilizationMap
 	timer := time.NewTimer(p.autoscalingCtx.ScaleDownSimulationTimeout)
 	var skippedNodes []string
+
+	currentlyUnneededNodeNames = p.rankNodes(ctx, currentlyUnneededNodeNames)
 
 	for i, node := range currentlyUnneededNodeNames {
 		if timedOut(timer) {

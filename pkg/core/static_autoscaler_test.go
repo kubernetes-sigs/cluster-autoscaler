@@ -412,7 +412,6 @@ func setupAutoscaler(config *autoscalerSetupConfig) (*StaticAutoscaler, error) {
 		CustomResourcesProcessor: processors.CustomResourcesProcessor,
 		QuotaProvider:            minQuotaProvider,
 	})
-
 	sdPlanner := planner.New(&autoscalingCtx, processors, deleteOptions, drainabilityRules, minQuotasTrackerFactory)
 
 	processorCallbacks.scaleDownPlanner = sdPlanner

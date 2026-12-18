@@ -22,6 +22,7 @@ import (
 	kubelet_config "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	scheduler_config "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	gce_localssdsize "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/gce/localssdsize"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown/strategy"
 )
 
 // GpuLimits define lower and upper bound on GPU instances of given type in cluster
@@ -401,6 +402,8 @@ type AutoscalingOptions struct {
 	PendingPodsBatchingTimeout time.Duration
 	// GracefulDegradationEnabled tells if graceful degradation for unschedulable pods is enabled.
 	GracefulDegradationEnabled bool
+	// ScaleDownStrategy defines the scoring dimensions and weights used to prioritize and order nodes for scale down.
+	ScaleDownStrategy *strategy.Strategy
 }
 
 // KubeClientOptions specify options for kube client
