@@ -34,6 +34,7 @@ import (
 	apiv1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	kube_record "k8s.io/client-go/tools/record"
 	"k8s.io/component-base/metrics/legacyregistry"
@@ -58,6 +59,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	processorstest "sigs.k8s.io/cluster-autoscaler/pkg/processors/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas"
+	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	csisnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/csi/snapshot"
 	drasnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources/snapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
@@ -2979,4 +2981,354 @@ func TestScaleUpErrorsPopulateConsideredNodeGroups(t *testing.T) {
 			assert.ElementsMatch(t, []string{"p-trigger", "p-unsched"}, simplified.PodsRemainUnschedulable)
 		})
 	}
+}
+
+type stubEstimator func(nodeGroupID string, podGroups []estimator.PodEquivalenceGroup) (int, []*apiv1.Pod)
+
+func (s stubEstimator) Estimate(_ context.Context, podGroups []estimator.PodEquivalenceGroup, _ *framework.NodeInfo, nodeGroup cloudprovider.NodeGroup) (int, []*apiv1.Pod) {
+	return s(nodeGroup.Id(), podGroups)
+}
+
+func TestMarkRejectedGroupsAsUnschedulable(t *testing.T) {
+	priorReason := NewRejectedReasons("predicate failed")
+	reason1 := NewRejectedReasons("no options")
+	reason2 := NewRejectedReasons("all-or-nothing")
+	rejected := map[string]status.Reasons{"ng2": reason1, "ng3": reason2}
+
+	testCases := []struct {
+		name            string
+		eg              *equivalence.PodGroup
+		wantSchedulable bool
+		wantGroups      []string
+		wantErrors      map[string]status.Reasons
+	}{
+		{
+			name: "skips already unschedulable group",
+			eg: &equivalence.PodGroup{
+				Pods:              []*apiv1.Pod{BuildTestPod("p0", 100, 100)},
+				SchedulableGroups: []string{"ng2"},
+				Schedulable:       false,
+			},
+			wantSchedulable: false,
+			wantGroups:      []string{"ng2"},
+		},
+		{
+			name: "prunes rejected group while keeping viable groups and prior errors",
+			eg: &equivalence.PodGroup{
+				Pods:              []*apiv1.Pod{BuildTestPod("p1", 100, 100)},
+				SchedulableGroups: []string{"ng1", "ng2"},
+				SchedulingErrors:  map[string]status.Reasons{"ng0": priorReason},
+				Schedulable:       true,
+			},
+			wantSchedulable: true,
+			wantGroups:      []string{"ng1"},
+			wantErrors:      map[string]status.Reasons{"ng0": priorReason, "ng2": reason1},
+		},
+		{
+			name: "marks unschedulable when all groups are rejected",
+			eg: &equivalence.PodGroup{
+				Pods:              []*apiv1.Pod{BuildTestPod("p2", 100, 100)},
+				SchedulableGroups: []string{"ng2", "ng3"},
+				Schedulable:       true,
+			},
+			wantSchedulable: false,
+			wantErrors:      map[string]status.Reasons{"ng2": reason1, "ng3": reason2},
+		},
+		{
+			name: "keeps empty SchedulableGroups schedulable",
+			eg: &equivalence.PodGroup{
+				Pods:        []*apiv1.Pod{BuildTestPod("p3", 100, 100)},
+				Schedulable: true,
+			},
+			wantSchedulable: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			markRejectedGroupsAsUnschedulable([]*equivalence.PodGroup{tc.eg}, rejected)
+
+			assert.Equal(t, tc.wantSchedulable, tc.eg.Schedulable)
+			if len(tc.wantGroups) == 0 {
+				assert.Empty(t, tc.eg.SchedulableGroups)
+			} else {
+				assert.Equal(t, tc.wantGroups, tc.eg.SchedulableGroups)
+			}
+			if len(tc.wantErrors) == 0 {
+				assert.Empty(t, tc.eg.SchedulingErrors)
+			} else {
+				assert.Equal(t, tc.wantErrors, tc.eg.SchedulingErrors)
+			}
+		})
+	}
+}
+
+func TestScaleUpRejectedCandidateGroups(t *testing.T) {
+	setStubEstimator := func(env *lazyTestEnv, fn stubEstimator) {
+		env.orchestrator.estimatorBuilder = func(clustersnapshot.ClusterSnapshot, estimator.EstimationContext) estimator.Estimator {
+			return fn
+		}
+	}
+
+	t.Run("partial stockout with SkippedNodeGroups populates PodsRemainUnschedulable", func(t *testing.T) {
+		env := newLazyTestEnv(t, []lazyTestNodeGroup{
+			{id: "ng1", cpu: 1000, mem: 1000, size: 1, max: 5},
+			{id: "ng2", cpu: 2000, mem: 1000, size: 1, max: 5},
+			{id: "ng3", cpu: 2000, mem: 1000, size: 1, max: 1},
+		}, func(o *config.AutoscalingOptions) {
+			o.ScaleUpSimulationForSkippedNodeGroupsEnabled = true
+		}, 0)
+
+		p1 := BuildTestPod("p1", 500, 0)
+		p2 := BuildTestPod("p2", 1500, 0)
+		setStubEstimator(env, func(id string, _ []estimator.PodEquivalenceGroup) (int, []*apiv1.Pod) {
+			if id == "ng2" {
+				return 0, nil
+			}
+			return 1, []*apiv1.Pod{p1}
+		})
+
+		st := env.scaleUp(t, p1, p2)
+		assert.Equal(t, status.ScaleUpSuccessful, st.Result)
+		assert.Equal(t, []string{"p2"}, remainingPodNames(st.PodsRemainUnschedulable))
+		assert.Empty(t, st.PodsAwaitEvaluation)
+		p2Info := findNoScaleUpInfo(st.PodsRemainUnschedulable, "p2")
+		if assert.NotNil(t, p2Info) {
+			assert.Equal(t, NoScaleUpOptionsAvailableReason, p2Info.RejectedNodeGroups["ng2"])
+			assert.Equal(t, MaxLimitReachedReason, p2Info.SkippedNodeGroups["ng3"])
+		}
+	})
+
+	t.Run("stop binpacking keeps unreached fallback in PodsAwaitEvaluation", func(t *testing.T) {
+		for _, lazy := range []bool{true, false} {
+			t.Run(fmt.Sprintf("lazy=%v", lazy), func(t *testing.T) {
+				env := newLazyTestEnv(t, []lazyTestNodeGroup{
+					{id: "ng1", cpu: 2000, mem: 1000, size: 1, max: 5},
+					{id: "ng2", cpu: 1000, mem: 1000, size: 1, max: 5},
+					{id: "ng3", cpu: 2000, mem: 1000, size: 1, max: 5},
+				}, func(o *config.AutoscalingOptions) {
+					o.LazySchedulablePodGroupsEnabled = lazy
+				}, 1)
+
+				p1 := BuildTestPod("p1", 500, 0)
+				p2 := BuildTestPod("p2", 1500, 0)
+				setStubEstimator(env, func(id string, _ []estimator.PodEquivalenceGroup) (int, []*apiv1.Pod) {
+					if id == "ng1" {
+						return 0, nil
+					}
+					return 1, []*apiv1.Pod{p1}
+				})
+
+				st := env.scaleUp(t, p1, p2)
+				assert.Equal(t, status.ScaleUpSuccessful, st.Result)
+				assert.Empty(t, st.PodsRemainUnschedulable)
+				assert.Equal(t, []string{"p2"}, podNames(st.PodsAwaitEvaluation))
+			})
+		}
+	})
+
+	t.Run("allOrNothing and ZeroOrMaxNodeScaling preserve per-group rejection reasons", func(t *testing.T) {
+		env := newLazyTestEnv(t, []lazyTestNodeGroup{
+			{id: "ng1", cpu: 1000, mem: 1000, size: 1, max: 5},
+			{id: "ng2", cpu: 2000, mem: 1000, size: 1, max: 2},
+		}, nil, 0)
+		env.provider.GetNodeGroup("ng2").(*testprovider.TestNodeGroup).SetOptions(&config.NodeGroupAutoscalingOptions{ZeroOrMaxNodeScaling: true})
+
+		p1 := BuildTestPod("p1", 500, 0, WithNodeNamesAffinity(env.nodeInfos["ng1"].Node().Name))
+		p2 := BuildTestPod("p2", 1500, 0)
+		setStubEstimator(env, func(id string, _ []estimator.PodEquivalenceGroup) (int, []*apiv1.Pod) {
+			if id == "ng1" {
+				return 1, []*apiv1.Pod{p1}
+			}
+			// Exceeds ng2 MaxSize (2) under ZeroOrMaxNodeScaling, clearing the option.
+			return 3, []*apiv1.Pod{p2}
+		})
+
+		st, aErr := env.tryScaleUp(true, p1, p2)
+		assert.NoError(t, aErr)
+		assert.Equal(t, status.ScaleUpNoOptionsAvailable, st.Result)
+		if info := findNoScaleUpInfo(st.PodsRemainUnschedulable, "p1"); assert.NotNil(t, info) {
+			assert.Equal(t, AllOrNothingReason, info.RejectedNodeGroups["ng1"])
+		}
+		if info := findNoScaleUpInfo(st.PodsRemainUnschedulable, "p2"); assert.NotNil(t, info) {
+			assert.Equal(t, NoScaleUpOptionsAvailableReason, info.RejectedNodeGroups["ng2"])
+			assert.NotNil(t, info.RejectedNodeGroups["ng1"])
+			assert.NotContains(t, []status.Reasons{AllOrNothingReason, NoScaleUpOptionsAvailableReason}, info.RejectedNodeGroups["ng1"])
+		}
+	})
+
+	t.Run("balanceScaleUps excludes rejected similar node group", func(t *testing.T) {
+		env := newLazyTestEnv(t, []lazyTestNodeGroup{
+			{id: "ng1", cpu: 1000, mem: 1000, size: 1, max: 5},
+			{id: "ng2", cpu: 1000, mem: 1000, size: 1, max: 5},
+		}, func(o *config.AutoscalingOptions) {
+			o.BalanceSimilarNodeGroups = true
+		}, 0)
+
+		p1a := BuildTestPod("p1-a", 600, 0)
+		p1b := BuildTestPod("p1-b", 600, 0)
+		p2 := BuildTestPod("p2", 600, 0, WithNodeNamesAffinity(env.nodeInfos["ng2"].Node().Name))
+		setStubEstimator(env, func(id string, _ []estimator.PodEquivalenceGroup) (int, []*apiv1.Pod) {
+			if id == "ng2" {
+				return 0, nil
+			}
+			return 2, []*apiv1.Pod{p1a, p1b}
+		})
+
+		st := env.scaleUp(t, p1a, p1b, p2)
+		assert.Equal(t, status.ScaleUpSuccessful, st.Result)
+		if assert.Len(t, st.ScaleUpInfos, 1) {
+			assert.Equal(t, "ng1", st.ScaleUpInfos[0].Group.Id())
+		}
+		assert.Equal(t, []string{"p2"}, remainingPodNames(st.PodsRemainUnschedulable))
+		if info := findNoScaleUpInfo(st.PodsRemainUnschedulable, "p2"); assert.NotNil(t, info) {
+			assert.Equal(t, NoScaleUpOptionsAvailableReason, info.RejectedNodeGroups["ng2"])
+		}
+	})
+
+	type estimateSpec struct {
+		nodes int
+		pods  []string
+	}
+
+	execCases := []struct {
+		name                 string
+		allOrNothing         bool
+		balance              bool
+		parallel             bool
+		failGroup            string
+		estimates            map[string]estimateSpec
+		wantRemain           []string
+		wantRejected         map[string]status.Reasons
+		wantPredicateFailNG1 bool
+	}{
+		{
+			name:      "parallel balanced execution failure with dropped candidate",
+			balance:   true,
+			parallel:  true,
+			failGroup: "ng2",
+			estimates: map[string]estimateSpec{
+				"ng1": {nodes: 2, pods: []string{"p1-a", "p1-b"}},
+				"ng2": {nodes: 2, pods: []string{"p1-a", "p1-b", "p2"}},
+			},
+			wantRemain: []string{"p2"},
+			wantRejected: map[string]status.Reasons{
+				"ng2": ScaleUpExecutionErrorReason,
+				"ng3": NoScaleUpOptionsAvailableReason,
+			},
+			wantPredicateFailNG1: true,
+		},
+		{
+			name:      "sync balanced execution failure with dropped candidate",
+			balance:   true,
+			failGroup: "ng1",
+			estimates: map[string]estimateSpec{
+				"ng1": {nodes: 2, pods: []string{"p1-a", "p1-b"}},
+				"ng2": {nodes: 2, pods: []string{"p1-a", "p1-b", "p2"}},
+			},
+			wantRemain: []string{"p1-a", "p1-b", "p2"},
+			wantRejected: map[string]status.Reasons{
+				"ng2": ScaleUpExecutionErrorReason,
+				"ng3": NoScaleUpOptionsAvailableReason,
+			},
+			wantPredicateFailNG1: true,
+		},
+		{
+			name:         "allOrNothing execution failure with dropped candidate",
+			allOrNothing: true,
+			failGroup:    "ng1",
+			estimates: map[string]estimateSpec{
+				"ng1": {nodes: 2, pods: []string{"p1-a", "p1-b", "p2"}},
+				"ng3": {nodes: 1, pods: []string{"p2"}},
+			},
+			wantRemain: []string{"p1-a", "p1-b", "p2"},
+			wantRejected: map[string]status.Reasons{
+				"ng1": ScaleUpExecutionErrorReason,
+				"ng3": AllOrNothingReason,
+			},
+		},
+		{
+			name:      "bestOption subset execution failure with dropped candidate",
+			failGroup: "ng1",
+			estimates: map[string]estimateSpec{
+				"ng1": {nodes: 1, pods: []string{"p1-a", "p1-b"}},
+			},
+			wantRemain: []string{"p1-a", "p1-b", "p2"},
+			wantRejected: map[string]status.Reasons{
+				"ng1": ScaleUpExecutionErrorReason,
+				"ng3": NoScaleUpOptionsAvailableReason,
+			},
+		},
+	}
+
+	for _, tc := range execCases {
+		t.Run(tc.name, func(t *testing.T) {
+			nodeGroups := []lazyTestNodeGroup{
+				{id: "ng1", cpu: 1000, mem: 1000, size: 1, max: 5},
+				{id: "ng3", cpu: 1000, mem: 1000, size: 1, max: 5},
+			}
+			if tc.balance {
+				nodeGroups = append(nodeGroups, lazyTestNodeGroup{id: "ng2", cpu: 1000, mem: 1000, size: 1, max: 5})
+			}
+			env := newLazyTestEnv(t, nodeGroups, func(o *config.AutoscalingOptions) {
+				o.BalanceSimilarNodeGroups = tc.balance
+				o.ParallelScaleUp = tc.parallel
+			}, 0)
+			env.failScaleUp[tc.failGroup] = true
+
+			p1a := BuildTestPod("p1-a", 400, 0)
+			p1b := BuildTestPod("p1-b", 400, 0)
+			p2 := BuildTestPod("p2", 400, 0)
+			if tc.balance {
+				p2.Spec.Affinity = &apiv1.Affinity{
+					NodeAffinity: &apiv1.NodeAffinity{
+						RequiredDuringSchedulingIgnoredDuringExecution: &apiv1.NodeSelector{
+							NodeSelectorTerms: []apiv1.NodeSelectorTerm{{
+								MatchFields: []apiv1.NodeSelectorRequirement{{
+									Key:      metav1.ObjectNameField,
+									Operator: apiv1.NodeSelectorOpNotIn,
+									Values:   []string{env.nodeInfos["ng1"].Node().Name},
+								}},
+							}},
+						},
+					},
+				}
+			}
+			podsByName := map[string]*apiv1.Pod{"p1-a": p1a, "p1-b": p1b, "p2": p2}
+			setStubEstimator(env, func(id string, _ []estimator.PodEquivalenceGroup) (int, []*apiv1.Pod) {
+				spec, ok := tc.estimates[id]
+				if !ok {
+					return 0, nil
+				}
+				var scaled []*apiv1.Pod
+				for _, name := range spec.pods {
+					scaled = append(scaled, podsByName[name])
+				}
+				return spec.nodes, scaled
+			})
+
+			st, aErr := env.tryScaleUp(tc.allOrNothing, p1a, p1b, p2)
+			assert.Error(t, aErr)
+			assert.Equal(t, status.ScaleUpError, st.Result)
+			assert.Equal(t, tc.wantRemain, remainingPodNames(st.PodsRemainUnschedulable))
+			if info := findNoScaleUpInfo(st.PodsRemainUnschedulable, "p2"); assert.NotNil(t, info) {
+				for ngID, wantReason := range tc.wantRejected {
+					assert.Equal(t, wantReason, info.RejectedNodeGroups[ngID])
+				}
+				if tc.wantPredicateFailNG1 {
+					assert.NotNil(t, info.RejectedNodeGroups["ng1"])
+					assert.NotContains(t, []status.Reasons{ScaleUpExecutionErrorReason, NoScaleUpOptionsAvailableReason, AllOrNothingReason}, info.RejectedNodeGroups["ng1"])
+				}
+			}
+		})
+	}
+}
+
+func findNoScaleUpInfo(infos []status.NoScaleUpInfo, podName string) *status.NoScaleUpInfo {
+	for i := range infos {
+		if infos[i].Pod.Name == podName {
+			return &infos[i]
+		}
+	}
+	return nil
 }
