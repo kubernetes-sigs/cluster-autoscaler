@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/api"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -1636,7 +1637,12 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
 			}
 
-			clusterState.updateAcceptableRanges(context.Background(), tc.targetSizes)
+			obs := &observer.Observation{
+				RunningNodeGroups: provider.NodeGroups(context.Background()),
+				TargetSizes:       tc.targetSizes,
+			}
+
+			clusterState.updateAcceptableRanges(obs)
 			assert.Equal(t, tc.wantAcceptableRanges, clusterState.acceptableRanges)
 		})
 	}
@@ -2919,23 +2925,16 @@ func failingTargetSizeNodeGroup(id string, targetSizeErr error) *mockprovider.No
 	return ng
 }
 
-func TestGetTargetSizesContinuesOnPartialFailure(t *testing.T) {
-	provider := testprovider.NewTestCloudProviderBuilder().Build()
-	provider.AddNodeGroup("healthy", 1, 10, 5)
-	provider.InsertNodeGroup(failingTargetSizeNodeGroup("broken", fmt.Errorf("could not find vmss: broken")))
-
-	sizes, err := getTargetSizes(context.Background(), provider)
-	assert.ErrorContains(t, err, "node group broken")
-	assert.Equal(t, map[string]int{"healthy": 5}, sizes)
-}
-
-func TestGetTargetSizesAllFail(t *testing.T) {
+func TestUpdateNodesFailsWhenAllNodeGroupTargetSizesFail(t *testing.T) {
 	provider := testprovider.NewTestCloudProviderBuilder().Build()
 	provider.InsertNodeGroup(failingTargetSizeNodeGroup("broken", fmt.Errorf("could not find vmss: broken")))
 
-	sizes, err := getTargetSizes(context.Background(), provider)
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	clusterstate := newTestClusterStateRegistry(provider, fakeLogRecorder)
+
+	err := clusterstate.UpdateNodes(context.Background(), nil, time.Now())
 	assert.ErrorContains(t, err, "node group broken")
-	assert.Empty(t, sizes)
 }
 
 func TestUpdateNodesContinuesWhenOneNodeGroupTargetSizeFails(t *testing.T) {

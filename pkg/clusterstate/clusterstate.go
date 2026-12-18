@@ -126,6 +126,7 @@ type TemplateNodeInfoRegistry interface {
 type ClusterStateRegistry struct {
 	sync.Mutex
 	config                             ClusterStateRegistryConfig
+	observer                           *observer.ClusterObserver
 	scaleUpRequests                    map[string]*ScaleUpRequest // nodeGroupName -> ScaleUpRequest
 	nodes                              []*apiv1.Node
 	cloudProvider                      cloudprovider.CloudProvider
@@ -218,7 +219,13 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 		opt(&registryOpts)
 	}
 
+	clusterObserver := observer.New(
+		cloudProvider,
+		observer.WithAsyncNodeGroupStateChecker(registryOpts.asyncNodeGroupStateChecker),
+	)
+
 	return &ClusterStateRegistry{
+		observer:                        clusterObserver,
 		scaleUpRequests:                 make(map[string]*ScaleUpRequest),
 		nodes:                           make([]*apiv1.Node, 0),
 		templateNodeInfoRegistry:        templateNodeInfoRegistry,
@@ -440,15 +447,16 @@ func (csr *ClusterStateRegistry) RegisterFailedScaleDown(_ cloudprovider.NodeGro
 // UpdateNodes updates the state of the nodes in the ClusterStateRegistry and recalculates the stats
 func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1.Node, currentTime time.Time) error {
 	csr.updateNodeGroupMetrics(ctx)
-	targetSizes, err := getTargetSizes(ctx, csr.cloudProvider)
+	obs, err := csr.observer.RefreshTargetSizes(ctx)
+	allTargetSizes := obs.AllTargetSizes()
 	if err != nil {
 		logger := klog.FromContext(ctx)
 		logger.Info("Failed to get target sizes for some node groups", "err", err)
-		if len(targetSizes) == 0 {
+		if len(allTargetSizes) == 0 {
 			return err
 		}
 	}
-	metrics.UpdateNodeGroupTargetSize(targetSizes)
+	metrics.UpdateNodeGroupTargetSize(allTargetSizes)
 
 	cloudProviderNodeInstances, err := csr.getCloudProviderNodeInstances(ctx)
 	if err != nil {
@@ -457,7 +465,7 @@ func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1
 	failedScaleUps := csr.updateClusterStateRegistry(ctx, nodes,
 		cloudProviderNodeInstances,
 		currentTime,
-		targetSizes,
+		obs,
 	)
 
 	// Notify outside the ClusterStateRegistry lock, because observers may take their own locks.
@@ -468,7 +476,7 @@ func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1
 }
 
 func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context, nodes []*apiv1.Node,
-	cloudProviderNodeInstances map[string][]cloudprovider.Instance, currentTime time.Time, targetSizes map[string]int) []failedScaleUp {
+	cloudProviderNodeInstances map[string][]cloudprovider.Instance, currentTime time.Time, obs *observer.Observation) []failedScaleUp {
 	cloudProviderNodesRemoved := csr.getCloudProviderDeletedNodes(ctx, nodes)
 	notRegistered := getNotRegisteredNodes(nodes, cloudProviderNodeInstances, currentTime)
 
@@ -484,11 +492,11 @@ func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context,
 
 	// update acceptable ranges based on requests from last loop and targetSizes
 	// updateScaleRequests relies on acceptableRanges being up to date
-	csr.updateAcceptableRanges(ctx, targetSizes)
+	csr.updateAcceptableRanges(obs)
 	failedScaleUps := csr.updateScaleRequests(ctx, currentTime)
 	failedScaleUps = append(failedScaleUps, csr.handleInstanceCreationErrors(ctx, currentTime)...)
 	//  recalculate acceptable ranges after removing timed out requests
-	csr.updateAcceptableRanges(ctx, targetSizes)
+	csr.updateAcceptableRanges(obs)
 	csr.updateIncorrectNodeGroupSizes(ctx, currentTime)
 	return failedScaleUps
 }
@@ -496,34 +504,14 @@ func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context,
 // Recalculate recalculates cluster state after scale-ups or scale-downs.
 func (csr *ClusterStateRegistry) Recalculate(ctx context.Context) {
 	logger := klog.FromContext(ctx)
-	targetSizes, err := getTargetSizes(ctx, csr.cloudProvider)
+	obs, err := csr.observer.RefreshTargetSizes(ctx)
 	if err != nil {
 		logger.Info("Failed to get target sizes, when trying to recalculate cluster state", "err", err)
 	}
 
 	csr.Lock()
 	defer csr.Unlock()
-	csr.updateAcceptableRanges(ctx, targetSizes)
-}
-
-// getTargetSizes gets target sizes of node groups.
-// If TargetSize() fails for a node group, that group is skipped so healthy
-// groups can still be autoscaled. The returned error is a join of per-group
-// failures; the map contains sizes for groups that succeeded.
-func getTargetSizes(ctx context.Context, cp cloudprovider.CloudProvider) (map[string]int, error) {
-	result := make(map[string]int)
-	var errs []error
-	logger := klog.FromContext(ctx)
-	for _, ng := range cp.NodeGroups(ctx) {
-		size, err := ng.TargetSize(ctx)
-		if err != nil {
-			logger.Info("Failed to get target size for node group", "nodeGroup", ng.Id(), "err", err)
-			errs = append(errs, fmt.Errorf("node group %s: %w", ng.Id(), err))
-			continue
-		}
-		result[ng.Id()] = size
-	}
-	return result, errors.Join(errs...)
+	csr.updateAcceptableRanges(obs)
 }
 
 // IsClusterHealthy returns true if the cluster health is within the acceptable limits
@@ -705,21 +693,23 @@ type acceptableRange struct {
 // The function assumes that the nodeGroup.TargetSize() is the desired number of nodes.
 // So if there has been a recent scale up of size 5 then there should be at least targetSize-5
 // nodes in ready state.
-func (csr *ClusterStateRegistry) updateAcceptableRanges(ctx context.Context, targetSize map[string]int) {
+func (csr *ClusterStateRegistry) updateAcceptableRanges(obs *observer.Observation) {
 	result := make(map[string]acceptableRange)
 	// The target size of node groups for which it couldn't be determined must not be assumed to be 0, otherwise
 	// their scale-up requests would be considered fulfilled.
 	unknownTargetSizes := make(map[string]bool)
-	for _, nodeGroup := range csr.getRunningNodeGroups(ctx) {
-		size, found := targetSize[nodeGroup.Id()]
-		if !found {
-			unknownTargetSizes[nodeGroup.Id()] = true
-			continue
-		}
-		readiness := csr.perNodeGroupReadiness[nodeGroup.Id()]
-		result[nodeGroup.Id()] = acceptableRange{
-			minNodes:      size - len(readiness.LongUnregistered),
-			currentTarget: size,
+	if obs != nil {
+		for _, nodeGroup := range obs.RunningNodeGroups {
+			size, found := obs.TargetSizes[nodeGroup.Id()]
+			if !found {
+				unknownTargetSizes[nodeGroup.Id()] = true
+				continue
+			}
+			readiness := csr.perNodeGroupReadiness[nodeGroup.Id()]
+			result[nodeGroup.Id()] = acceptableRange{
+				minNodes:      size - len(readiness.LongUnregistered),
+				currentTarget: size,
+			}
 		}
 	}
 	for nodeGroupName, scaleUpRequest := range csr.scaleUpRequests {

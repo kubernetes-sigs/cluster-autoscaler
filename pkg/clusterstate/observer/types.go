@@ -84,6 +84,33 @@ type UnregisteredNode struct {
 	UnregisteredSince time.Time
 }
 
+// Observation is an immutable snapshot of cluster and cloud provider state captured by ClusterObserver.
+// Callers must treat all maps, slices, and pointed-to objects inside Observation as read-only.
+type Observation struct {
+	// RunningNodeGroups contains non-upcoming node groups returned by the cloud provider.
+	RunningNodeGroups []cloudprovider.NodeGroup
+	// TargetSizes maps running node group ID to its observed target size.
+	TargetSizes map[string]int
+	// UpcomingNodeGroupTargetSizes maps async upcoming node group ID to its observed target size.
+	UpcomingNodeGroupTargetSizes map[string]int
+}
+
+// AllTargetSizes returns a newly allocated map containing observed target sizes for both
+// running node groups and async upcoming node groups.
+func (o *Observation) AllTargetSizes() map[string]int {
+	if o == nil {
+		return map[string]int{}
+	}
+	result := make(map[string]int, len(o.TargetSizes)+len(o.UpcomingNodeGroupTargetSizes))
+	for id, size := range o.TargetSizes {
+		result[id] = size
+	}
+	for id, size := range o.UpcomingNodeGroupTargetSizes {
+		result[id] = size
+	}
+	return result
+}
+
 // FakeNode creates a fake node with Name and ProviderID populated and FakeNodeReasonAnnotation added.
 func FakeNode(instance cloudprovider.Instance, reason string) *apiv1.Node {
 	return &apiv1.Node{
