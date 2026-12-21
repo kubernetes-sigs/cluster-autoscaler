@@ -114,6 +114,17 @@ func TestDynamicWatcherReconcile(t *testing.T) {
 			wantErr:         true,
 			wantWatched:     []schema.GroupKind{otherGroupKind},
 		},
+		{
+			name:            "tears down the watch of a kind no buffer references",
+			knownKinds:      []schema.GroupKind{customGroupKind},
+			informersSynced: true,
+			watchedKinds:    []schema.GroupKind{customGroupKind, otherGroupKind},
+			wantWatched:     []schema.GroupKind{otherGroupKind},
+		},
+		{
+			name:       "does nothing for an unreferenced kind that is not watched",
+			knownKinds: []schema.GroupKind{customGroupKind},
+		},
 	}
 
 	for _, test := range tests {
@@ -124,7 +135,7 @@ func TestDynamicWatcherReconcile(t *testing.T) {
 				watcher.maxWatches = test.maxWatches
 			}
 			for _, groupKind := range test.watchedKinds {
-				watcher.watches[groupKind] = newInformer(test.informersSynced)
+				watcher.watches[groupKind] = dynamicWatch{informer: newInformer(test.informersSynced), gvk: groupKind.WithVersion(testVersion)}
 			}
 
 			result, err := watcher.Reconcile(t.Context(), customGroupKind)
@@ -140,6 +151,100 @@ func TestDynamicWatcherReconcile(t *testing.T) {
 	}
 }
 
+// TestDynamicWatcherTearsDownAndReestablishesWatch checks that deleting the last buffer
+// referencing a kind removes its informer from the cache, and that a new buffer
+// referencing the kind gets a fresh watch.
+func TestDynamicWatcherTearsDownAndReestablishesWatch(t *testing.T) {
+	cache := newMetadataCache(true)
+	buffer := newScalableRefBuffer()
+	watcher := newTestDynamicWatcher(t, cache, []*v1.CapacityBuffer{buffer}, []schema.GroupKind{customGroupKind})
+	gvk := customGroupKind.WithVersion(testVersion)
+
+	_, err := watcher.Reconcile(t.Context(), customGroupKind)
+	assert.NoError(t, err)
+	assert.Contains(t, cache.InformersByGVK, gvk)
+
+	assert.NoError(t, watcher.client.Delete(t.Context(), buffer))
+	_, err = watcher.Reconcile(t.Context(), customGroupKind)
+	assert.NoError(t, err)
+	assert.Empty(t, watchedKinds(watcher))
+	assert.NotContains(t, cache.InformersByGVK, gvk, "expected the informer to be removed from the cache")
+
+	assert.NoError(t, watcher.client.Create(t.Context(), newScalableRefBuffer()))
+	_, err = watcher.Reconcile(t.Context(), customGroupKind)
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []schema.GroupKind{customGroupKind}, watchedKinds(watcher))
+	assert.Contains(t, cache.InformersByGVK, gvk)
+}
+
+// TestDynamicWatcherRechecksNamespacesOnFirstSync checks that the namespaces of the
+// referencing buffers are enqueued once when a watch first syncs, including when it is
+// re-established after a teardown, so deletions missed in between are noticed.
+func TestDynamicWatcherRechecksNamespacesOnFirstSync(t *testing.T) {
+	cache := newMetadataCache(true)
+	other := testutil.NewBuffer(
+		testutil.WithName("other"),
+		testutil.WithNamespace[*v1.CapacityBuffer]("other"),
+		testutil.WithScalableRef(customGroupKind.Group, customGroupKind.Kind, scalableObject.Name),
+	)
+	sameNamespace := testutil.NewBuffer(
+		testutil.WithName("same-namespace"),
+		testutil.WithNamespace[*v1.CapacityBuffer]("default"),
+		testutil.WithScalableRef(customGroupKind.Group, customGroupKind.Kind, scalableObject.Name),
+	)
+	buffer := newScalableRefBuffer()
+	watcher := newTestDynamicWatcher(t, cache, []*v1.CapacityBuffer{buffer, sameNamespace, other}, []schema.GroupKind{customGroupKind})
+	var enqueued []string
+	watcher.enqueueNamespace = func(namespace string) { enqueued = append(enqueued, namespace) }
+
+	_, err := watcher.Reconcile(t.Context(), customGroupKind)
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []string{"default", "other"}, enqueued, "expected each namespace once after the first sync")
+
+	enqueued = nil
+	_, err = watcher.Reconcile(t.Context(), customGroupKind)
+	assert.NoError(t, err)
+	assert.Empty(t, enqueued, "expected no recheck for a watch that already synced")
+
+	for _, b := range []*v1.CapacityBuffer{buffer, sameNamespace, other} {
+		assert.NoError(t, watcher.client.Delete(t.Context(), b))
+	}
+	_, err = watcher.Reconcile(t.Context(), customGroupKind)
+	assert.NoError(t, err)
+	assert.Empty(t, watchedKinds(watcher))
+
+	assert.NoError(t, watcher.client.Create(t.Context(), newScalableRefBuffer()))
+	_, err = watcher.Reconcile(t.Context(), customGroupKind)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"default"}, enqueued, "expected a recheck after the watch was re-established")
+}
+
+// TestDynamicWatcherDoesNotRecheckBeforeSync checks that no namespace is enqueued while
+// the watch has not synced yet.
+func TestDynamicWatcherDoesNotRecheckBeforeSync(t *testing.T) {
+	cache := newMetadataCache(false)
+	watcher := newTestDynamicWatcher(t, cache, []*v1.CapacityBuffer{newScalableRefBuffer()}, []schema.GroupKind{customGroupKind})
+	var enqueued []string
+	watcher.enqueueNamespace = func(namespace string) { enqueued = append(enqueued, namespace) }
+
+	_, err := watcher.Reconcile(t.Context(), customGroupKind)
+	assert.Error(t, err)
+	assert.Empty(t, enqueued)
+}
+
+// TestDynamicWatcherKeepsWatchWhenRemovalFails checks that a failed informer removal
+// keeps the watch recorded and returns an error, so the teardown is retried.
+func TestDynamicWatcherKeepsWatchWhenRemovalFails(t *testing.T) {
+	cache := newMetadataCache(true)
+	cache.removeErr = assert.AnError
+	watcher := newTestDynamicWatcher(t, cache, nil, []schema.GroupKind{customGroupKind})
+	watcher.watches[customGroupKind] = dynamicWatch{informer: newInformer(true), gvk: customGroupKind.WithVersion(testVersion)}
+
+	_, err := watcher.Reconcile(t.Context(), customGroupKind)
+	assert.ErrorIs(t, err, assert.AnError)
+	assert.ElementsMatch(t, []schema.GroupKind{customGroupKind}, watchedKinds(watcher))
+}
+
 // TestDynamicWatcherHandlesEventsOnce checks that repeated reconciliations of a kind
 // leave a single event handler on its informer.
 func TestDynamicWatcherHandlesEventsOnce(t *testing.T) {
@@ -152,6 +257,8 @@ func TestDynamicWatcherHandlesEventsOnce(t *testing.T) {
 		_, err := watcher.Reconcile(t.Context(), customGroupKind)
 		assert.NoError(t, err)
 	}
+	// Ignore the recheck enqueued when the watch first synced, only count event handling.
+	enqueued = nil
 
 	informer, found := cache.InformersByGVK[customGroupKind.WithVersion(testVersion)]
 	assert.True(t, found, "expected an informer to have been created")
@@ -355,6 +462,8 @@ type metadataCache struct {
 	*informertest.FakeInformers
 
 	informersSynced bool
+	// removeErr, if set, is returned by RemoveInformer.
+	removeErr error
 }
 
 func newMetadataCache(informersSynced bool) *metadataCache {
@@ -376,4 +485,13 @@ func (c *metadataCache) GetInformer(_ context.Context, object ctrlclient.Object,
 		c.InformersByGVK[gvk] = informer
 	}
 	return informer, nil
+}
+
+// RemoveInformer overrides FakeInformers.RemoveInformer to support metadata-only informers.
+func (c *metadataCache) RemoveInformer(_ context.Context, object ctrlclient.Object) error {
+	if c.removeErr != nil {
+		return c.removeErr
+	}
+	delete(c.InformersByGVK, object.GetObjectKind().GroupVersionKind())
+	return nil
 }
