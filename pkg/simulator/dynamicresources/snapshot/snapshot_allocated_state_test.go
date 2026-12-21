@@ -43,8 +43,8 @@ import (
 // incremental tracker has to agree with this at all times.
 //
 // It deliberately shares no traversal code with the implementation it checks: it walks the
-// allocation results itself rather than going through forEachAllocatedResult, and lists the
-// claims with listResourceClaims rather than the PatchSet.Values iterator the tracker builds
+// allocation results itself rather than going through structured.ForEachAllocatedDevice, and lists
+// the claims with listResourceClaims rather than the PatchSet.Values iterator the tracker builds
 // itself from. Both of those are part of what is under test here, and a
 // reference that called them would agree with a broken tracker about a skipped or
 // double-counted result.
@@ -58,6 +58,9 @@ func referenceAllocatedState(snapshot *Snapshot, enabledConsumableCapacity bool)
 			continue
 		}
 		for _, result := range claim.Status.Allocation.Devices.Results {
+			if ptr.Deref(result.AdminAccess, false) {
+				continue
+			}
 			deviceID := structured.MakeDeviceID(result.Driver, result.Pool, result.Device)
 			if enabledConsumableCapacity && result.ShareID != nil {
 				sharedDevices.Insert(deviceID)
@@ -585,6 +588,12 @@ func TestAllocatedStateTrackerAliasedClaim(t *testing.T) {
 func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 	dev1 := structured.MakeDeviceID("driver", "pool", "dev-1")
 	dev2 := structured.MakeDeviceID("driver", "pool", "dev-2")
+	adminDedicated := dedicatedResult("driver", "pool", "dev-1")
+	adminDedicated.AdminAccess = ptr.To(true)
+	adminShared := sharedResult("driver", "pool", "dev-2", "share-a", 4)
+	adminShared.AdminAccess = ptr.To(true)
+	nonAdminFalse := dedicatedResult("driver", "pool", "dev-1")
+	nonAdminFalse.AdminAccess = ptr.To(false)
 
 	// capacityOf builds an expected AggregatedCapacity holding one device's total. The
 	// totals in the cases below are worked out by hand, not derived from the claims.
@@ -704,6 +713,49 @@ func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 			wantAllDevices: sets.New(dev1, dev2),
 		},
 		{
+			// AdminAccess allocations do not reserve devices and are skipped when
+			// DRAConsumableCapacity is enabled.
+			name:               "adminAccess/gateOn",
+			consumableCapacity: true,
+			claims: []*resourceapi.ResourceClaim{allocatedStateTestClaim("default", "a", allocationForDevices(
+				adminDedicated,
+				adminShared,
+			))},
+			wantDevices:    sets.New[structured.DeviceID](),
+			wantShared:     sets.New[structured.DeviceID](),
+			wantCapacity:   structured.NewConsumedCapacityCollection(),
+			wantAllDevices: sets.New[structured.DeviceID](),
+		},
+		{
+			// AdminAccess allocations are also skipped when DRAConsumableCapacity is off.
+			name:               "adminAccess/gateOff",
+			consumableCapacity: false,
+			claims: []*resourceapi.ResourceClaim{allocatedStateTestClaim("default", "a", allocationForDevices(
+				adminDedicated,
+				adminShared,
+			))},
+			wantDevices:    sets.New[structured.DeviceID](),
+			wantShared:     sets.New[structured.DeviceID](),
+			wantCapacity:   structured.NewConsumedCapacityCollection(),
+			wantAllDevices: sets.New[structured.DeviceID](),
+		},
+		{
+			// A claim mixing AdminAccess: true, AdminAccess: false, and AdminAccess: nil
+			// tracks only the non-admin results.
+			name:               "adminAccess/mixed",
+			consumableCapacity: true,
+			claims: []*resourceapi.ResourceClaim{allocatedStateTestClaim("default", "a", allocationForDevices(
+				adminDedicated,
+				adminShared,
+				nonAdminFalse,
+				sharedResult("driver", "pool", "dev-2", "share-b", 3),
+			))},
+			wantDevices:    sets.New(dev1),
+			wantShared:     sets.New(dev2),
+			wantCapacity:   capacityOf(dev2, 3),
+			wantAllDevices: sets.New(dev1, dev2),
+		},
+		{
 			name:               "unallocated",
 			consumableCapacity: true,
 			claims:             []*resourceapi.ResourceClaim{allocatedStateTestClaim("default", "a", nil)},
@@ -743,5 +795,46 @@ func TestAllocatedStateTrackerExpectedStates(t *testing.T) {
 				t.Errorf("ListAllAllocatedDevices(): unexpected output (-want +got): %s", diff)
 			}
 		})
+	}
+}
+
+// TestAllocatedStateTrackerAdminAccessTransitions verifies that transitioning a claim
+// between normal and AdminAccess-only allocations (including across Fork/Revert) withdraws
+// prior contributions cleanly and leaves no stale contribution entries for admin-only claims.
+func TestAllocatedStateTrackerAdminAccessTransitions(t *testing.T) {
+	featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAConsumableCapacity, true)
+
+	claim := allocatedStateTestClaim("default", "a", allocationForDevices(
+		dedicatedResult("driver", "pool", "dev-1"),
+	))
+	claimId := GetClaimId(claim)
+	snapshot := NewSnapshot(map[ResourceClaimId]*resourceapi.ResourceClaim{claimId: claim}, nil, nil, nil)
+
+	// Force lazy tracker creation and verify initial allocated state.
+	assertStateMatchesReference(t, snapshot, "initial")
+	if _, found := snapshot.allocatedStateTracker.contributions[claimId]; !found {
+		t.Fatalf("expected initial contribution entry for %v", claimId)
+	}
+
+	adminOnly := dedicatedResult("driver", "pool", "dev-1")
+	adminOnly.AdminAccess = ptr.To(true)
+
+	// Fork and replace with an admin-only allocation: prior contribution must be withdrawn
+	// with no stale entry left behind.
+	snapshot.Fork()
+	adminClaim := allocatedStateTestClaim("default", "a", allocationForDevices(adminOnly))
+	if err := snapshot.ResourceClaims().SignalClaimPendingAllocation(claim.UID, adminClaim); err != nil {
+		t.Fatalf("SignalClaimPendingAllocation(adminOnly): %v", err)
+	}
+	assertStateMatchesReference(t, snapshot, "after replacing with admin-only claim")
+	if _, found := snapshot.allocatedStateTracker.contributions[claimId]; found {
+		t.Errorf("admin-only claim %v unexpectedly kept a contribution entry", claimId)
+	}
+
+	// Revert must restore the original non-admin contribution.
+	snapshot.Revert()
+	assertStateMatchesReference(t, snapshot, "after Revert")
+	if _, found := snapshot.allocatedStateTracker.contributions[claimId]; !found {
+		t.Errorf("expected contribution entry for %v after Revert", claimId)
 	}
 }
