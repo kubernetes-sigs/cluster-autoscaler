@@ -297,6 +297,9 @@ func TestClearPodNodeNames(t *testing.T) {
 }
 
 func TestPodRequests(t *testing.T) {
+	featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+	featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, true)
+
 	testCases := []struct {
 		name string
 		pod  *apiv1.Pod
@@ -304,24 +307,24 @@ func TestPodRequests(t *testing.T) {
 	}{
 		{
 			name: "shrunk container with stale pod-level status memory uses pod-level status",
-			pod:  shrunkContainer(),
+			pod:  shrunkContainerPod(),
 			want: resList("500m", "4Gi"),
 		},
 		{
 			name: "pod-level shrink keeps higher pod status requests",
-			pod: podLevel(resList("500m", "1Gi"), resList("500m", "2Gi"), func(p *apiv1.Pod) {
+			pod: podWithPodLevelRequests(resList("500m", "1Gi"), resList("500m", "2Gi"), func(p *apiv1.Pod) {
 				p.Status.AllocatedResources = resList("500m", "1Gi")
 			}),
 			want: resList("500m", "2Gi"),
 		},
 		{
 			name: "pod-level infeasible resize ignores unallocated spec increase",
-			pod:  podLevel(resList("4", "8Gi"), resList("1", "2Gi"), withResizePending(apiv1.PodReasonInfeasible)),
+			pod:  podWithPodLevelRequests(resList("4", "8Gi"), resList("1", "2Gi"), withResizePending(apiv1.PodReasonInfeasible)),
 			want: resList("1", "2Gi"),
 		},
 		{
 			name: "pod-level deferred resize increase uses higher spec requests",
-			pod:  podLevel(resList("4", "8Gi"), resList("1", "2Gi"), withResizePending(apiv1.PodReasonDeferred)),
+			pod:  podWithPodLevelRequests(resList("4", "8Gi"), resList("1", "2Gi"), withResizePending(apiv1.PodReasonDeferred)),
 			want: resList("4", "8Gi"),
 		},
 	}
@@ -330,19 +333,47 @@ func TestPodRequests(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := PodRequests(tc.pod)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("PodRequests(%q) mismatch (-want +got):\n%s", tc.name, diff)
+				t.Errorf("PodRequests() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
 }
 
 func TestPodRequests_FeatureGateDisabled(t *testing.T) {
+	featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
 	featuretesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, false)
 
-	got := PodRequests(shrunkContainer())
-	want := resList("500m", "1Gi")
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("PodRequests() with %s=false mismatch (-want +got):\n%s", features.InPlacePodLevelResourcesVerticalScaling, diff)
+	testCases := []struct {
+		name string
+		pod  *apiv1.Pod
+		want apiv1.ResourceList
+	}{
+		{
+			name: "shrunk container ignores stale pod-level status memory",
+			pod:  shrunkContainerPod(),
+			want: resList("500m", "1Gi"),
+		},
+		{
+			name: "pod-level shrink ignores higher pod status requests",
+			pod: podWithPodLevelRequests(resList("500m", "1Gi"), resList("500m", "2Gi"), func(p *apiv1.Pod) {
+				p.Status.AllocatedResources = resList("500m", "1Gi")
+			}),
+			want: resList("500m", "1Gi"),
+		},
+		{
+			name: "pod-level infeasible resize uses spec requests",
+			pod:  podWithPodLevelRequests(resList("4", "8Gi"), resList("1", "2Gi"), withResizePending(apiv1.PodReasonInfeasible)),
+			want: resList("4", "8Gi"),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PodRequests(tc.pod)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("PodRequests() with %s=false mismatch (-want +got):\n%s", features.InPlacePodLevelResourcesVerticalScaling, diff)
+			}
+		})
 	}
 }
 
@@ -353,7 +384,7 @@ func resList(cpu, memory string) apiv1.ResourceList {
 	}
 }
 
-func shrunkContainer() *apiv1.Pod {
+func shrunkContainerPod() *apiv1.Pod {
 	return &apiv1.Pod{
 		Spec: apiv1.PodSpec{
 			Containers: []apiv1.Container{
@@ -377,7 +408,7 @@ func shrunkContainer() *apiv1.Pod {
 	}
 }
 
-func podLevel(specReqs, statusReqs apiv1.ResourceList, mutate ...func(*apiv1.Pod)) *apiv1.Pod {
+func podWithPodLevelRequests(specReqs, statusReqs apiv1.ResourceList, opts ...func(*apiv1.Pod)) *apiv1.Pod {
 	p := &apiv1.Pod{
 		Spec: apiv1.PodSpec{
 			Resources:  &apiv1.ResourceRequirements{Requests: specReqs},
@@ -388,8 +419,8 @@ func podLevel(specReqs, statusReqs apiv1.ResourceList, mutate ...func(*apiv1.Pod
 			Resources:          &apiv1.ResourceRequirements{Requests: statusReqs},
 		},
 	}
-	for _, fn := range mutate {
-		fn(p)
+	for _, opt := range opts {
+		opt(p)
 	}
 	return p
 }
