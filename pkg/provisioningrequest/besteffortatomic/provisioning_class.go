@@ -167,7 +167,12 @@ func (o *bestEffortAtomicProvClass) Provision(
 		logger.Error(updateErr, "failed to add Provisioned=false condition to ProvReq", "provReq", klog.KObj(pr))
 	}
 	if err != nil {
-		return status.UpdateScaleUpError(&status.ScaleUpStatus{}, errors.NewAutoscalerErrorf(errors.InternalError, "error during ScaleUp: %s", err.Error()))
+		// Keep resizes that succeeded before the error so later steps in this loop account for them.
+		failedSt := &status.ScaleUpStatus{}
+		if st != nil {
+			failedSt.ScaleUpInfos = st.ScaleUpInfos
+		}
+		return status.UpdateScaleUpError(failedSt, errors.NewAutoscalerErrorf(errors.InternalError, "error during ScaleUp: %s", err.Error()))
 	}
 	return st, nil
 }

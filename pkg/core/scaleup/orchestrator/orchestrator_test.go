@@ -3176,6 +3176,109 @@ func TestScaleUpPartialSuccessPopulatesPodsRemainUnschedulableSync(t *testing.T)
 	assert.NotContains(t, result.ScaleUpStatus.PodsRemainUnschedulable, "p1_2")
 }
 
+func TestScaleUpPartialFailureLimitsMinSizeEnforcement(t *testing.T) {
+	testCases := []struct {
+		desc                    string
+		parallel                bool
+		wantExecutedScaleUps    int
+		wantMinSizeNodeIncrease int
+	}{
+		{
+			// The first resize succeeds, the second fails and the third is never attempted.
+			desc:                    "synchronous scale up",
+			parallel:                false,
+			wantExecutedScaleUps:    1,
+			wantMinSizeNodeIncrease: 2,
+		},
+		{
+			desc:                    "parallel scale up",
+			parallel:                true,
+			wantExecutedScaleUps:    2,
+			wantMinSizeNodeIncrease: 1,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Now()
+
+			// Fail the second resize call, regardless of which balanced group it targets.
+			var resizeCalls atomic.Int32
+			provider := testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(func(nodeGroup string, _ int) error {
+				if resizeCalls.Add(1) == 2 {
+					return fmt.Errorf("provider error for %s", nodeGroup)
+				}
+				return nil
+			}).Build()
+			provider.SetResourceLimiter(cloudprovider.NewResourceLimiter(
+				map[string]int64{cloudprovider.ResourceNameCores: 0, cloudprovider.ResourceNameMemory: 0},
+				map[string]int64{cloudprovider.ResourceNameCores: 100, cloudprovider.ResourceNameMemory: 100000},
+			))
+
+			// ng1, ng2 and ng3 are full and similar. ng-min is below its minimum and too small for the pending pods.
+			var nodes []*apiv1.Node
+			var scheduledPods []*apiv1.Pod
+			for _, id := range []string{"ng1", "ng2", "ng3"} {
+				n := BuildTestNode(id+"-n1", 1000, 1000)
+				SetNodeReadyState(n, true, now.Add(-2*time.Minute))
+				provider.AddNodeGroup(id, 1, 10, 1)
+				provider.AddNode(id, n)
+				nodes = append(nodes, n)
+				scheduledPods = append(scheduledPods, BuildScheduledTestPod(id+"-fill", 1000, 0, n.Name))
+			}
+			minNode := BuildTestNode("ng-min-n1", 500, 1000)
+			SetNodeReadyState(minNode, true, now.Add(-2*time.Minute))
+			provider.AddNodeGroup("ng-min", 5, 10, 1)
+			provider.AddNode("ng-min", minNode)
+			nodes = append(nodes, minNode)
+			var pendingPods []*apiv1.Pod
+			for i := range 3 {
+				pendingPods = append(pendingPods, BuildTestPod(fmt.Sprintf("p%d", i), 900, 0))
+			}
+
+			options := defaultOptions()
+			options.BalanceSimilarNodeGroups = true
+			options.ParallelScaleUp = tc.parallel
+			// Four existing nodes leave three slots, one per balanced resize.
+			options.MaxNodesTotal = 7
+			processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
+			autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, kube_util.NewListerRegistry(nil, nil, kube_util.NewTestPodLister(scheduledPods), nil, nil, nil, nil, nil, nil), provider, nil, nil, templateNodeInfoRegistry)
+			assert.NoError(t, err)
+			assert.NoError(t, autoscalingCtx.ClusterSnapshot.SetClusterState(ctx, nodes, scheduledPods, nil, nil))
+			assert.NoError(t, autoscalingCtx.TemplateNodeInfoRegistry.Recompute(ctx, &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now))
+			nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
+			clusterState := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.DefaultNodeGroupAutoscalingOptions()), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+			assert.NoError(t, clusterState.UpdateNodes(ctx, nodes, now))
+
+			trackerFactory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{
+				QuotaProvider:            resourcequotas.NewCloudQuotasProvider(provider),
+				CustomResourcesProcessor: processors.CustomResourcesProcessor,
+			})
+			suOrchestrator := New()
+			suOrchestrator.Initialize(&autoscalingCtx, processors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
+
+			// Regular scale-up reports only the resizes that went through.
+			scaleUpStatus, aErr := suOrchestrator.ScaleUp(ctx, pendingPods, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+			assert.Error(t, aErr)
+			assert.Equal(t, status.ScaleUpError, scaleUpStatus.Result)
+			assert.Len(t, scaleUpStatus.FailedResizeNodeGroups, 1)
+			assert.Len(t, scaleUpStatus.ScaleUpInfos, tc.wantExecutedScaleUps)
+			for _, info := range scaleUpStatus.ScaleUpInfos {
+				assert.NotEqual(t, scaleUpStatus.FailedResizeNodeGroups[0].Id(), info.Group.Id())
+			}
+
+			// Minimum enforcement only gets the slots that the successful resizes left.
+			minSizeStatus, aErr := suOrchestrator.ScaleUpToNodeGroupMinSize(ctx, nodes, nodeInfos, scaleUpStatus.ScaleUpInfos)
+			assert.NoError(t, aErr)
+			if assert.Len(t, minSizeStatus.ScaleUpInfos, 1) {
+				info := minSizeStatus.ScaleUpInfos[0]
+				assert.Equal(t, "ng-min", info.Group.Id())
+				assert.Equal(t, tc.wantMinSizeNodeIncrease, info.NewSize-info.CurrentSize)
+			}
+		})
+	}
+}
+
 func TestScaleUpMetricsEmission(t *testing.T) {
 	now := time.Now()
 	gpuNode := &apiv1.Node{

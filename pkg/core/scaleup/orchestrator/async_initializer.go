@@ -122,7 +122,7 @@ func (s *AsyncNodeGroupInitializer) InitializeNodeGroup(result nodegroups.AsyncN
 	}
 
 	klog.InfoS("Starting scale-up for async created node groups.", "scaleUps", nodegroupset.ScaleUpInfos(scaleUpInfos))
-	err, failedNodeGroups := s.scaleUpExecutor.ExecuteScaleUps(context.TODO(), scaleUpInfos, time.Now(), s.atomicScaleUp)
+	err, failedNodeGroups, _ := s.scaleUpExecutor.ExecuteScaleUps(context.TODO(), scaleUpInfos, time.Now(), s.atomicScaleUp)
 	if err != nil {
 		var failedNodeGroupIds []string
 		for _, failedNodeGroup := range failedNodeGroups {

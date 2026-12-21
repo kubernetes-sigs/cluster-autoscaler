@@ -458,9 +458,9 @@ func TestStaticAutoscalerRunOnceContinuesScalingAfterError(t *testing.T) {
 			expectedReturnedErr: scaleDownErr,
 		},
 		{
-			name: "scale up returning ScaleUpInfos with error still forwards priorScaleUps",
+			name: "partial scale up failure still forwards executed scale ups",
 			scaleUpStatus: &scaleupstatus.ScaleUpStatus{
-				Result: scaleupstatus.ScaleUpSuccessful,
+				Result: scaleupstatus.ScaleUpError,
 				ScaleUpInfos: []nodegroupset.ScaleUpInfo{
 					{CurrentSize: 1, NewSize: 2, MaxSize: 10},
 				},
