@@ -1637,7 +1637,7 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
 			}
 
-			clusterState.updateAcceptableRanges(context.Background(), tc.targetSizes)
+			clusterState.updateAcceptableRanges(tc.targetSizes, provider.NodeGroups(context.Background()))
 			assert.Equal(t, tc.wantAcceptableRanges, clusterState.acceptableRanges)
 		})
 	}
@@ -1815,7 +1815,7 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
 			}
 
-			clusterState.updateIncorrectNodeGroupSizes(context.Background(), timeNow)
+			clusterState.updateIncorrectNodeGroupSizes(context.Background(), timeNow, provider.NodeGroups(context.Background()))
 			assert.Equal(t, tc.wantIncorrectSizes, clusterState.incorrectNodeGroupSizes)
 		})
 	}
@@ -3063,4 +3063,138 @@ func TestCSRConcurrentReadWriteLocking(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+type lockProbeCloudProvider struct {
+	cloudprovider.CloudProvider
+	check func(site string)
+}
+
+func (p *lockProbeCloudProvider) NodeGroups(ctx context.Context) []cloudprovider.NodeGroup {
+	p.check("NodeGroups")
+	return p.CloudProvider.NodeGroups(ctx)
+}
+
+func (p *lockProbeCloudProvider) NodeGroupForNode(ctx context.Context, node *apiv1.Node) (cloudprovider.NodeGroup, error) {
+	p.check("NodeGroupForNode")
+	return p.CloudProvider.NodeGroupForNode(ctx, node)
+}
+
+type lockProbeNodeGroup struct {
+	cloudprovider.NodeGroup
+	check          func(site string)
+	skipGetOptions bool
+}
+
+func (ng *lockProbeNodeGroup) DecreaseTargetSize(ctx context.Context, delta int) error {
+	ng.check("DecreaseTargetSize")
+	return ng.NodeGroup.DecreaseTargetSize(ctx, delta)
+}
+
+func (ng *lockProbeNodeGroup) GetOptions(ctx context.Context, defaults config.NodeGroupAutoscalingOptions) (*config.NodeGroupAutoscalingOptions, error) {
+	if !ng.skipGetOptions {
+		ng.check("GetOptions")
+	}
+	return ng.NodeGroup.GetOptions(ctx, defaults)
+}
+
+func (ng *lockProbeNodeGroup) MinSize(ctx context.Context) int {
+	ng.check("MinSize")
+	return ng.NodeGroup.MinSize(ctx)
+}
+
+func (ng *lockProbeNodeGroup) MaxSize(ctx context.Context) int {
+	ng.check("MaxSize")
+	return ng.NodeGroup.MaxSize(ctx)
+}
+
+func (ng *lockProbeNodeGroup) TargetSize(ctx context.Context) (int, error) {
+	ng.check("TargetSize")
+	return ng.NodeGroup.TargetSize(ctx)
+}
+
+type lockProbeBackoff struct {
+	inner backoff.Backoff
+	check func(site string)
+}
+
+func (b *lockProbeBackoff) Backoff(ng cloudprovider.NodeGroup, info *framework.NodeInfo, errorInfo cloudprovider.InstanceErrorInfo, now time.Time) time.Time {
+	return b.inner.Backoff(ng, info, errorInfo, now)
+}
+
+func (b *lockProbeBackoff) RemoveBackoff(ng cloudprovider.NodeGroup, info *framework.NodeInfo) {
+	b.inner.RemoveBackoff(ng, info)
+}
+
+func (b *lockProbeBackoff) RemoveStaleBackoffData(now time.Time) {
+	b.check("RemoveStaleBackoffData")
+	b.inner.RemoveStaleBackoffData(now)
+}
+
+func (b *lockProbeBackoff) BackoffStatus(ng cloudprovider.NodeGroup, info *framework.NodeInfo, now time.Time) backoff.Status {
+	b.check("BackoffStatus")
+	return b.inner.BackoffStatus(ng, info, now)
+}
+
+func TestCSRLockFreedomForNonReadinessRPCs(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	ng1Node := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(ng1Node, true, now.Add(-time.Hour))
+
+	var csr *ClusterStateRegistry
+	calls := map[string]int{}
+	skipNodeGroupForNode := true
+	checkUnlocked := func(site string) {
+		if site == "NodeGroupForNode" && skipNodeGroupForNode {
+			return
+		}
+		calls[site]++
+		if csr != nil && assert.True(t, csr.TryLock(), "csr.Mutex must not be held during %s", site) {
+			csr.Unlock()
+		}
+	}
+
+	baseProvider := testprovider.NewTestCloudProviderBuilder().
+		WithOnScaleUp(func(string, int) error { return nil }).
+		WithOnScaleDown(func(string, string) error { return nil }).
+		Build()
+	baseProvider.AddNodeGroup("ng1", 0, 10, 2)
+	baseProvider.AddUpcomingNodeGroup("ng-upcoming", 0, 10, 1)
+
+	ng1 := &lockProbeNodeGroup{NodeGroup: baseProvider.GetNodeGroup("ng1"), check: checkUnlocked}
+	ngUpcoming := &lockProbeNodeGroup{NodeGroup: baseProvider.GetNodeGroup("ng-upcoming"), check: checkUnlocked}
+	baseProvider.InsertNodeGroup(ng1)
+	baseProvider.InsertNodeGroup(ngUpcoming)
+	baseProvider.AddNode("ng1", ng1Node)
+
+	probeProvider := &lockProbeCloudProvider{CloudProvider: baseProvider, check: checkUnlocked}
+	probeBackoff := &lockProbeBackoff{inner: newBackoff(), check: checkUnlocked}
+	asyncChecker := &asyncnodegroups.MockAsyncNodeGroupStateChecker{IsUpcomingNodeGroup: map[string]bool{"ng-upcoming": true}}
+
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{"ng1": framework.NewTestNodeInfo(ng1Node)})
+	cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 2 * time.Minute})
+	csr = NewNotifiedClusterStateRegistry(probeProvider, fakeLogRecorder, probeBackoff, cfgProc, registry, WithAsyncNodeGroupStateChecker(asyncChecker))
+
+	csr.RegisterScaleUp(ctx, ng1, 1, now.Add(-5*time.Minute))
+	ng1.skipGetOptions = true // updateReadinessStats still calls GetOptions under lock until readiness extraction.
+
+	csr.Recalculate(ctx)
+
+	upcoming, _ := csr.GetUpcomingNodes(ctx)
+	assert.Equal(t, 1, upcoming["ng-upcoming"])
+	assert.Equal(t, 2, upcoming["ng1"])
+
+	assert.NotNil(t, csr.GetStatus(ctx, now))
+
+	skipNodeGroupForNode = false
+	csr.UpdateScaleDownCandidates(ctx, []*scaledown.UnneededNode{{Node: ng1Node}}, now)
+	skipNodeGroupForNode = true
+
+	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, now))
+
+	for _, site := range []string{"GetOptions", "NodeGroups", "TargetSize", "MinSize", "MaxSize", "BackoffStatus", "NodeGroupForNode", "RemoveStaleBackoffData", "DecreaseTargetSize"} {
+		assert.GreaterOrEqual(t, calls[site], 1, "expected %s to be exercised", site)
+	}
 }
