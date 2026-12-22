@@ -2919,25 +2919,6 @@ func failingTargetSizeNodeGroup(id string, targetSizeErr error) *mockprovider.No
 	return ng
 }
 
-func TestGetTargetSizesContinuesOnPartialFailure(t *testing.T) {
-	provider := testprovider.NewTestCloudProviderBuilder().Build()
-	provider.AddNodeGroup("healthy", 1, 10, 5)
-	provider.InsertNodeGroup(failingTargetSizeNodeGroup("broken", fmt.Errorf("could not find vmss: broken")))
-
-	sizes, err := getTargetSizes(context.Background(), provider)
-	assert.ErrorContains(t, err, "node group broken")
-	assert.Equal(t, map[string]int{"healthy": 5}, sizes)
-}
-
-func TestGetTargetSizesAllFail(t *testing.T) {
-	provider := testprovider.NewTestCloudProviderBuilder().Build()
-	provider.InsertNodeGroup(failingTargetSizeNodeGroup("broken", fmt.Errorf("could not find vmss: broken")))
-
-	sizes, err := getTargetSizes(context.Background(), provider)
-	assert.ErrorContains(t, err, "node group broken")
-	assert.Empty(t, sizes)
-}
-
 func TestUpdateNodesContinuesWhenOneNodeGroupTargetSizeFails(t *testing.T) {
 	now := time.Now()
 	ng1_1 := BuildTestNode("ng1-1", 1000, 1000)

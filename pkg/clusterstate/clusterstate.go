@@ -126,6 +126,7 @@ type TemplateNodeInfoRegistry interface {
 type ClusterStateRegistry struct {
 	sync.Mutex
 	config                             ClusterStateRegistryConfig
+	observer                           *observer.ClusterObserver
 	scaleUpRequests                    map[string]*ScaleUpRequest // nodeGroupName -> ScaleUpRequest
 	nodes                              []*apiv1.Node
 	cloudProvider                      cloudprovider.CloudProvider
@@ -219,6 +220,7 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 	}
 
 	return &ClusterStateRegistry{
+		observer:                        observer.New(cloudProvider),
 		scaleUpRequests:                 make(map[string]*ScaleUpRequest),
 		nodes:                           make([]*apiv1.Node, 0),
 		templateNodeInfoRegistry:        templateNodeInfoRegistry,
@@ -440,15 +442,15 @@ func (csr *ClusterStateRegistry) RegisterFailedScaleDown(_ cloudprovider.NodeGro
 // UpdateNodes updates the state of the nodes in the ClusterStateRegistry and recalculates the stats
 func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1.Node, currentTime time.Time) error {
 	csr.updateNodeGroupMetrics(ctx)
-	targetSizes, err := getTargetSizes(ctx, csr.cloudProvider)
+	obs, err := csr.observer.RefreshTargetSizes(ctx)
 	if err != nil {
 		logger := klog.FromContext(ctx)
 		logger.Info("Failed to get target sizes for some node groups", "err", err)
-		if len(targetSizes) == 0 {
+		if len(obs.TargetSizes) == 0 {
 			return err
 		}
 	}
-	metrics.UpdateNodeGroupTargetSize(targetSizes)
+	metrics.UpdateNodeGroupTargetSize(obs.TargetSizes)
 
 	cloudProviderNodeInstances, err := csr.getCloudProviderNodeInstances(ctx)
 	if err != nil {
@@ -457,7 +459,7 @@ func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1
 	failedScaleUps := csr.updateClusterStateRegistry(ctx, nodes,
 		cloudProviderNodeInstances,
 		currentTime,
-		targetSizes,
+		obs.TargetSizes,
 	)
 
 	// Notify outside the ClusterStateRegistry lock, because observers may take their own locks.
@@ -496,34 +498,14 @@ func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context,
 // Recalculate recalculates cluster state after scale-ups or scale-downs.
 func (csr *ClusterStateRegistry) Recalculate(ctx context.Context) {
 	logger := klog.FromContext(ctx)
-	targetSizes, err := getTargetSizes(ctx, csr.cloudProvider)
+	obs, err := csr.observer.RefreshTargetSizes(ctx)
 	if err != nil {
 		logger.Info("Failed to get target sizes, when trying to recalculate cluster state", "err", err)
 	}
 
 	csr.Lock()
 	defer csr.Unlock()
-	csr.updateAcceptableRanges(ctx, targetSizes)
-}
-
-// getTargetSizes gets target sizes of node groups.
-// If TargetSize() fails for a node group, that group is skipped so healthy
-// groups can still be autoscaled. The returned error is a join of per-group
-// failures; the map contains sizes for groups that succeeded.
-func getTargetSizes(ctx context.Context, cp cloudprovider.CloudProvider) (map[string]int, error) {
-	result := make(map[string]int)
-	var errs []error
-	logger := klog.FromContext(ctx)
-	for _, ng := range cp.NodeGroups(ctx) {
-		size, err := ng.TargetSize(ctx)
-		if err != nil {
-			logger.Info("Failed to get target size for node group", "nodeGroup", ng.Id(), "err", err)
-			errs = append(errs, fmt.Errorf("node group %s: %w", ng.Id(), err))
-			continue
-		}
-		result[ng.Id()] = size
-	}
-	return result, errors.Join(errs...)
+	csr.updateAcceptableRanges(ctx, obs.TargetSizes)
 }
 
 // IsClusterHealthy returns true if the cluster health is within the acceptable limits
