@@ -24,6 +24,7 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 )
@@ -87,9 +88,69 @@ type UnregisteredNode struct {
 // Observation is an immutable snapshot of cluster and cloud provider state captured by ClusterObserver.
 // Callers must treat all maps, slices, and pointed-to objects inside Observation as read-only.
 type Observation struct {
-	// TargetSizes maps observed node group IDs (running and upcoming) to their target size.
+	// RunningNodeGroups contains non-upcoming node groups returned by the cloud provider,
+	// including groups whose TargetSize call failed.
+	RunningNodeGroups []cloudprovider.NodeGroup
+	// UpcomingNodeGroupIDs contains IDs of async upcoming node groups returned by the cloud provider,
+	// including groups whose TargetSize call failed.
+	UpcomingNodeGroupIDs sets.Set[string]
+	// TargetSizes maps all observed node group IDs (running and upcoming) to their target size.
 	// Node groups whose TargetSize call failed are omitted.
 	TargetSizes map[string]int
+	// RunningTargetSizes maps running node group IDs to their observed target size.
+	// Node groups whose TargetSize call failed are omitted (while remaining in RunningNodeGroups).
+	RunningTargetSizes map[string]int
+	// AutoscaledNodeGroupsCount is the number of non-autoprovisioned running node groups observed.
+	AutoscaledNodeGroupsCount int
+	// AutoprovisionedNodeGroupsCount is the number of autoprovisioned running node groups observed.
+	AutoprovisionedNodeGroupsCount int
+	// TotalReadiness is the cluster-wide readiness summary from the latest full Observe call.
+	TotalReadiness Readiness
+	// PerNodeGroupReadiness maps node group ID to its readiness summary from the latest full Observe call.
+	PerNodeGroupReadiness map[string]Readiness
+	// UnregisteredNodes maps node name to unregistered node metadata from the latest full Observe call.
+	UnregisteredNodes map[string]UnregisteredNode
+	// DeletedNodes is the set of Kubernetes node names that no longer exist in the cloud provider.
+	DeletedNodes sets.Set[string]
+	// Instances maps running node group ID to its cloud provider instances from the latest full Observe call.
+	Instances map[string][]cloudprovider.Instance
+	// PreviousInstances maps node group ID to its cloud provider instances from the prior full Observe call.
+	PreviousInstances map[string][]cloudprovider.Instance
+	// ObservedAt is the timestamp of the latest full Observe call.
+	ObservedAt time.Time
+}
+
+// UnregisteredNodesList returns a copy of all unregistered nodes in this observation
+// with deep-copied *apiv1.Node objects so callers can safely pass them to cloud provider APIs.
+// Safe to call on a nil Observation.
+func (o *Observation) UnregisteredNodesList() []UnregisteredNode {
+	if o == nil || len(o.UnregisteredNodes) == 0 {
+		return []UnregisteredNode{}
+	}
+	result := make([]UnregisteredNode, 0, len(o.UnregisteredNodes))
+	for _, u := range o.UnregisteredNodes {
+		u.Node = u.Node.DeepCopy()
+		result = append(result, u)
+	}
+	return result
+}
+
+// CreatedNodesWithErrors returns a map from node group ID to fake nodes representing
+// instances currently in InstanceCreating state with a non-nil ErrorInfo.
+// Safe to call on a nil Observation.
+func (o *Observation) CreatedNodesWithErrors() map[string][]*apiv1.Node {
+	result := make(map[string][]*apiv1.Node)
+	if o == nil {
+		return result
+	}
+	for ngID, instances := range o.Instances {
+		for _, inst := range instances {
+			if inst.Status != nil && inst.Status.State == cloudprovider.InstanceCreating && inst.Status.ErrorInfo != nil {
+				result[ngID] = append(result[ngID], FakeNode(inst, cloudprovider.FakeNodeCreateError))
+			}
+		}
+	}
+	return result
 }
 
 // FakeNode creates a fake node with Name and ProviderID populated and FakeNodeReasonAnnotation added.

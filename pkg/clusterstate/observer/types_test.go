@@ -70,3 +70,54 @@ func TestFakeNode(t *testing.T) {
 	assert.Equal(t, "provider://ng1-inst-1", node.Spec.ProviderID)
 	assert.Equal(t, cloudprovider.FakeNodeUnregistered, node.Annotations[cloudprovider.FakeNodeReasonAnnotation])
 }
+
+func TestObservationHelpers(t *testing.T) {
+	t.Run("nil receiver returns empty non-nil collections", func(t *testing.T) {
+		var nilObs *Observation
+		assert.NotNil(t, nilObs.UnregisteredNodesList())
+		assert.Empty(t, nilObs.UnregisteredNodesList())
+		assert.NotNil(t, nilObs.CreatedNodesWithErrors())
+		assert.Empty(t, nilObs.CreatedNodesWithErrors())
+	})
+
+	t.Run("UnregisteredNodesList deep-copies Node pointers", func(t *testing.T) {
+		now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+		origNode := FakeNode(cloudprovider.Instance{Id: "inst-1"}, cloudprovider.FakeNodeUnregistered)
+		obs := &Observation{
+			UnregisteredNodes: map[string]UnregisteredNode{
+				"inst-1": {Node: origNode, UnregisteredSince: now},
+			},
+		}
+
+		list := obs.UnregisteredNodesList()
+		assert.Len(t, list, 1)
+		list[0].Node.Name = "mutated"
+		list[0].Node.Annotations["extra"] = "bad"
+		assert.Equal(t, "inst-1", obs.UnregisteredNodes["inst-1"].Node.Name)
+		assert.NotContains(t, obs.UnregisteredNodes["inst-1"].Node.Annotations, "extra")
+	})
+
+	t.Run("CreatedNodesWithErrors filters creating instances with ErrorInfo", func(t *testing.T) {
+		obs := &Observation{
+			Instances: map[string][]cloudprovider.Instance{
+				"ng1": {
+					{Id: "running-1", Status: &cloudprovider.InstanceStatus{State: cloudprovider.InstanceRunning}},
+					{Id: "creating-ok", Status: &cloudprovider.InstanceStatus{State: cloudprovider.InstanceCreating}},
+					{Id: "deleting-err", Status: &cloudprovider.InstanceStatus{
+						State:     cloudprovider.InstanceDeleting,
+						ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorCode: "ERR"},
+					}},
+					{Id: "creating-err", Status: &cloudprovider.InstanceStatus{
+						State:     cloudprovider.InstanceCreating,
+						ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorCode: "STOCKOUT"},
+					}},
+				},
+			},
+		}
+
+		got := obs.CreatedNodesWithErrors()
+		assert.Len(t, got["ng1"], 1)
+		assert.Equal(t, "creating-err", got["ng1"][0].Name)
+		assert.Equal(t, cloudprovider.FakeNodeCreateError, got["ng1"][0].Annotations[cloudprovider.FakeNodeReasonAnnotation])
+	})
+}
