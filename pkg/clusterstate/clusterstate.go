@@ -278,6 +278,9 @@ func (csr *ClusterStateRegistry) MaxNodeProvisionTime(ctx context.Context, nodeG
 
 // NodeGroupScaleUpTime returns the start time of the most recent scale-up request for the given node group.
 // NOTE: Don't remove. This is used by providers who import CA as a framework/library.
+// Intentionally unlocked until updateReadinessStats moves outside csr.Mutex: cloud providers may call
+// NodeGroupScaleUpTime from NodeGroup.Nodes() / NodeGroupForNode() while holding a provider mutex, which
+// would cause an AB-BA or same-goroutine deadlock while updateReadinessStats invokes those methods under csr.Mutex.
 func (csr *ClusterStateRegistry) NodeGroupScaleUpTime(nodeGroup cloudprovider.NodeGroup) (time.Time, error) {
 	if nodeGroup == nil {
 		return time.Time{}, fmt.Errorf("failed to find scaleUpRequest for node group: unexpected node group passed")
@@ -512,7 +515,10 @@ func (csr *ClusterStateRegistry) Recalculate(ctx context.Context) {
 func (csr *ClusterStateRegistry) IsClusterHealthy() bool {
 	csr.Lock()
 	defer csr.Unlock()
+	return csr.isClusterHealthyLocked()
+}
 
+func (csr *ClusterStateRegistry) isClusterHealthyLocked() bool {
 	totalUnready := len(csr.totalReadiness.Unready)
 
 	if totalUnready > csr.config.OkTotalUnreadyCount &&
@@ -525,6 +531,12 @@ func (csr *ClusterStateRegistry) IsClusterHealthy() bool {
 
 // IsNodeGroupHealthy returns true if the node group health is within the acceptable limits
 func (csr *ClusterStateRegistry) IsNodeGroupHealthy(ctx context.Context, nodeGroupName string) bool {
+	csr.Lock()
+	defer csr.Unlock()
+	return csr.isNodeGroupHealthyLocked(ctx, nodeGroupName)
+}
+
+func (csr *ClusterStateRegistry) isNodeGroupHealthyLocked(ctx context.Context, nodeGroupName string) bool {
 	logger := klog.FromContext(ctx)
 	acceptable, found := csr.acceptableRanges[nodeGroupName]
 	if !found {
@@ -596,7 +608,15 @@ func (csr *ClusterStateRegistry) NodeGroupScaleUpSafety(ctx context.Context, nod
 	} else {
 		backoffStatus = csr.backoff.BackoffStatus(nodeGroup, nodeGroupInfo, now)
 	}
-	return NodeGroupScalingSafety{SafeToScale: isHealthy && !backoffStatus.IsBackedOff, Healthy: isHealthy, BackoffStatus: backoffStatus}
+	return newNodeGroupScalingSafety(isHealthy, backoffStatus)
+}
+
+func newNodeGroupScalingSafety(isHealthy bool, backoffStatus backoff.Status) NodeGroupScalingSafety {
+	return NodeGroupScalingSafety{
+		SafeToScale:   isHealthy && !backoffStatus.IsBackedOff,
+		Healthy:       isHealthy,
+		BackoffStatus: backoffStatus,
+	}
 }
 
 func (csr *ClusterStateRegistry) getUpcomingNodesInNodeGroup(ctx context.Context, nodeGroupName string) (upcoming int, ok bool) {
@@ -642,12 +662,16 @@ func (csr *ClusterStateRegistry) areThereUpcomingNodesInNodeGroup(ctx context.Co
 
 // IsNodeGroupRegistered returns true if the node group is registered in cluster state.
 func (csr *ClusterStateRegistry) IsNodeGroupRegistered(nodeGroupName string) bool {
+	csr.Lock()
+	defer csr.Unlock()
 	_, found := csr.acceptableRanges[nodeGroupName]
 	return found
 }
 
 // IsNodeGroupAtTargetSize returns true if the number of nodes provisioned in the group is equal to the target number of nodes.
 func (csr *ClusterStateRegistry) IsNodeGroupAtTargetSize(nodeGroupName string) bool {
+	csr.Lock()
+	defer csr.Unlock()
 	upcoming, ok := csr.getUpcomingNodesInNodeGroup(context.TODO(), nodeGroupName)
 	if !ok {
 		return false
@@ -657,6 +681,12 @@ func (csr *ClusterStateRegistry) IsNodeGroupAtTargetSize(nodeGroupName string) b
 
 // IsNodeGroupScalingUp returns true if the node group is currently scaling up.
 func (csr *ClusterStateRegistry) IsNodeGroupScalingUp(ctx context.Context, nodeGroupName string) bool {
+	csr.Lock()
+	defer csr.Unlock()
+	return csr.isNodeGroupScalingUpLocked(ctx, nodeGroupName)
+}
+
+func (csr *ClusterStateRegistry) isNodeGroupScalingUpLocked(ctx context.Context, nodeGroupName string) bool {
 	scaleUpRequest, found := csr.scaleUpRequests[nodeGroupName]
 	if !found {
 		return false
@@ -902,46 +932,72 @@ func (csr *ClusterStateRegistry) UpdateScaleDownCandidates(ctx context.Context, 
 		}
 		result[group.Id()] = append(result[group.Id()], node.Node.Name)
 	}
+	csr.Lock()
+	defer csr.Unlock()
 	csr.candidatesForScaleDown = result
 	csr.lastScaleDownUpdateTime = now
 }
 
+type nodeGroupStatusMeta struct {
+	id            string
+	minSize       int
+	maxSize       int
+	backoffStatus backoff.Status
+}
+
 // GetStatus returns ClusterAutoscalerStatus with the current cluster autoscaler status.
 func (csr *ClusterStateRegistry) GetStatus(ctx context.Context, now time.Time) *api.ClusterAutoscalerStatus {
+	// Collect cloud provider and backoff metadata outside csr.Lock().
+	runningNodeGroups := csr.getRunningNodeGroups(ctx)
+	metas := make([]nodeGroupStatusMeta, 0, len(runningNodeGroups))
+	for _, nodeGroup := range runningNodeGroups {
+		metas = append(metas, nodeGroupStatusMeta{
+			id:            nodeGroup.Id(),
+			minSize:       nodeGroup.MinSize(ctx),
+			maxSize:       nodeGroup.MaxSize(ctx),
+			backoffStatus: csr.BackoffStatusForNodeGroup(ctx, nodeGroup, now),
+		})
+	}
+
+	csr.Lock()
+	defer csr.Unlock()
+
 	result := &api.ClusterAutoscalerStatus{
 		AutoscalerStatus: api.ClusterAutoscalerRunning,
-		NodeGroups:       make([]api.NodeGroupStatus, 0),
+		NodeGroups:       make([]api.NodeGroupStatus, 0, len(metas)),
 	}
 	nodeGroupsLastStatus := make(map[string]api.NodeGroupStatus)
 	for _, nodeGroup := range csr.lastStatus.NodeGroups {
 		nodeGroupsLastStatus[nodeGroup.Name] = nodeGroup
 	}
-	for _, nodeGroup := range csr.getRunningNodeGroups(ctx) {
+	for _, meta := range metas {
 		nodeGroupStatus := api.NodeGroupStatus{
-			Name: nodeGroup.Id(),
+			Name: meta.id,
 		}
-		readiness := csr.perNodeGroupReadiness[nodeGroup.Id()]
-		acceptable := csr.acceptableRanges[nodeGroup.Id()]
+		readiness := csr.perNodeGroupReadiness[meta.id]
+		acceptable := csr.acceptableRanges[meta.id]
+		nodeGroupLastStatus := nodeGroupsLastStatus[meta.id]
 
-		nodeGroupLastStatus := nodeGroupsLastStatus[nodeGroup.Id()]
+		isHealthy := csr.isNodeGroupHealthyLocked(ctx, meta.id)
+		isScaleUpInProgress := csr.isNodeGroupScalingUpLocked(ctx, meta.id)
+		scaleUpSafety := newNodeGroupScalingSafety(isHealthy, meta.backoffStatus)
 
 		// Health.
 		nodeGroupStatus.Health = buildHealthStatusNodeGroup(
-			csr.IsNodeGroupHealthy(ctx, nodeGroup.Id()), readiness, acceptable, nodeGroup.MinSize(ctx), nodeGroup.MaxSize(ctx), nodeGroupLastStatus.Health)
+			isHealthy, readiness, acceptable, meta.minSize, meta.maxSize, nodeGroupLastStatus.Health)
 
 		// Scale up.
-		nodeGroupStatus.ScaleUp = csr.buildScaleUpStatusNodeGroup(ctx, nodeGroup,
-			readiness,
-			acceptable, now, nodeGroupLastStatus.ScaleUp)
+		nodeGroupStatus.ScaleUp = buildScaleUpStatusNodeGroup(
+			readiness, isScaleUpInProgress, scaleUpSafety, nodeGroupLastStatus.ScaleUp)
 
 		// Scale down.
 		nodeGroupStatus.ScaleDown = buildScaleDownStatusNodeGroup(
-			csr.candidatesForScaleDown[nodeGroup.Id()], csr.lastScaleDownUpdateTime, nodeGroupLastStatus.ScaleDown)
+			csr.candidatesForScaleDown[meta.id], csr.lastScaleDownUpdateTime, nodeGroupLastStatus.ScaleDown)
 
 		result.NodeGroups = append(result.NodeGroups, nodeGroupStatus)
 	}
 	result.ClusterWide.Health =
-		buildHealthStatusClusterwide(csr.IsClusterHealthy(), csr.totalReadiness, csr.lastStatus.ClusterWide.Health)
+		buildHealthStatusClusterwide(csr.isClusterHealthyLocked(), csr.totalReadiness, csr.lastStatus.ClusterWide.Health)
 	result.ClusterWide.ScaleUp =
 		buildScaleUpStatusClusterwide(result.NodeGroups, csr.totalReadiness, csr.lastStatus.ClusterWide.ScaleUp)
 	result.ClusterWide.ScaleDown =
@@ -953,6 +1009,8 @@ func (csr *ClusterStateRegistry) GetStatus(ctx context.Context, now time.Time) *
 
 // GetClusterReadiness returns a cloned copy of the current readiness stats of the cluster.
 func (csr *ClusterStateRegistry) GetClusterReadiness() Readiness {
+	csr.Lock()
+	defer csr.Unlock()
 	return csr.totalReadiness.Clone()
 }
 
@@ -995,9 +1053,7 @@ func buildHealthStatusNodeGroup(isHealthy bool, readiness Readiness, acceptable 
 	return condition
 }
 
-func (csr *ClusterStateRegistry) buildScaleUpStatusNodeGroup(ctx context.Context, nodeGroup cloudprovider.NodeGroup, readiness Readiness, acceptable acceptableRange, now time.Time, lastStatus api.NodeGroupScaleUpCondition) api.NodeGroupScaleUpCondition {
-	isScaleUpInProgress := csr.IsNodeGroupScalingUp(ctx, nodeGroup.Id())
-	scaleUpSafety := csr.NodeGroupScaleUpSafety(ctx, nodeGroup, now)
+func buildScaleUpStatusNodeGroup(readiness Readiness, isScaleUpInProgress bool, scaleUpSafety NodeGroupScalingSafety, lastStatus api.NodeGroupScaleUpCondition) api.NodeGroupScaleUpCondition {
 	condition := api.NodeGroupScaleUpCondition{
 		LastProbeTime: metav1.Time{Time: readiness.Time},
 	}
@@ -1106,6 +1162,8 @@ func buildScaleDownStatusClusterwide(candidates map[string][]string, lastProbed 
 
 // GetIncorrectNodeGroupSize gets IncorrectNodeGroupSizeInformation for the given node group.
 func (csr *ClusterStateRegistry) GetIncorrectNodeGroupSize(nodeGroupName string) *IncorrectNodeGroupSize {
+	csr.Lock()
+	defer csr.Unlock()
 	result, found := csr.incorrectNodeGroupSizes[nodeGroupName]
 	if !found {
 		return nil
@@ -1330,7 +1388,7 @@ func (csr *ClusterStateRegistry) handleInstanceCreationErrorsForNodeGroup(
 			}
 		}
 		logger.V(1).Info("Failed adding nodes to group", "instancesCount", len(instances), "previouslyUnseenInstancesCount", len(unseenInstanceIds), "nodeGroupId", nodeGroup.Id(), "errorCode", errorCode, "errorMessages", currentUniqueErrorMessagesForErrorCode[errorCode])
-		if len(unseenInstanceIds) > 0 && csr.IsNodeGroupScalingUp(ctx, nodeGroup.Id()) {
+		if len(unseenInstanceIds) > 0 && csr.isNodeGroupScalingUpLocked(ctx, nodeGroup.Id()) {
 			csr.logRecorder.Eventf(
 				apiv1.EventTypeWarning,
 				"ScaleUpFailed",
@@ -1448,6 +1506,8 @@ func (csr *ClusterStateRegistry) GetScaleUpFailures() map[string][]scaleupfailur
 
 // GetPerNodeGroupReadiness returns a cloned copy of the perNodeGroupReadiness map and its Readiness slices.
 func (csr *ClusterStateRegistry) GetPerNodeGroupReadiness() map[string]Readiness {
+	csr.Lock()
+	defer csr.Unlock()
 	result := make(map[string]Readiness, len(csr.perNodeGroupReadiness))
 	for ngID, readiness := range csr.perNodeGroupReadiness {
 		result[ngID] = readiness.Clone()

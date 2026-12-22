@@ -19,6 +19,7 @@ package clusterstate
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -3005,4 +3006,61 @@ func TestUpdateReadinessStatsMaxNodeStartupTimeUsesFlagDefaultWithoutLeak(t *tes
 	total := csr.GetClusterReadiness()
 	assert.Equal(t, []string{"unmanaged-node", "ng-err-node"}, total.NotStarted)
 	assert.Equal(t, []string{"ng-short-node"}, total.Unready)
+}
+
+func TestCSRConcurrentReadWriteLocking(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	ng1Node := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(ng1Node, true, now.Add(-time.Minute))
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng1", 0, 10, 1)
+	provider.AddNode("ng1", ng1Node)
+	ng1 := provider.GetNodeGroup("ng1")
+
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(100), false, "my-cool-configmap")
+	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{"ng1": framework.NewTestNodeInfo(ng1Node)})
+	cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 5 * time.Minute})
+	csr := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, registry)
+
+	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, now))
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			ts := now.Add(time.Duration(i) * time.Second)
+			_ = csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, ts)
+			csr.Recalculate(ctx)
+			csr.UpdateScaleDownCandidates(ctx, []*scaledown.UnneededNode{{Node: ng1Node}}, ts)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			ts := now.Add(time.Duration(i) * time.Second)
+			csr.RegisterScaleUp(ctx, ng1, 1, ts)
+			csr.RegisterScaleUp(ctx, ng1, -1, ts)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 30 {
+			ts := now.Add(time.Duration(i) * time.Second)
+			_ = csr.IsClusterHealthy()
+			_ = csr.IsNodeGroupHealthy(ctx, "ng1")
+			_ = csr.NodeGroupScaleUpSafety(ctx, ng1, ts)
+			_ = csr.IsNodeGroupRegistered("ng1")
+			_ = csr.IsNodeGroupAtTargetSize("ng1")
+			_ = csr.IsNodeGroupScalingUp(ctx, "ng1")
+			_ = csr.GetStatus(ctx, ts)
+			_ = csr.GetClusterReadiness()
+			_ = csr.GetIncorrectNodeGroupSize("ng1")
+			_ = csr.GetPerNodeGroupReadiness()
+			_, _ = csr.GetUpcomingNodes(ctx)
+		}
+	}()
+	wg.Wait()
 }
