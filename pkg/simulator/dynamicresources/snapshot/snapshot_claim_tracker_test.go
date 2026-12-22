@@ -185,6 +185,28 @@ func TestSnapshotClaimTrackerListAllAllocatedDevices(t *testing.T) {
 				structured.MakeDeviceID("driver2.example.com", "pool-2", "device-1"),
 			),
 		},
+		{
+			testName: "AdminAccess allocations are excluded",
+			claims: map[ResourceClaimId]*resourceapi.ResourceClaim{
+				GetClaimId(allocatedClaim1): allocatedClaim1,
+				{Name: "admin-claim", Namespace: "default"}: {
+					ObjectMeta: metav1.ObjectMeta{Name: "admin-claim", UID: "admin-claim", Namespace: "default"},
+					Status: resourceapi.ResourceClaimStatus{
+						Allocation: &resourceapi.AllocationResult{
+							Devices: resourceapi.DeviceAllocationResult{
+								Results: []resourceapi.DeviceRequestAllocationResult{
+									{Request: "req-1", Driver: "driver.example.com", Pool: "pool-1", Device: "device-admin", AdminAccess: ptr.To(true)},
+								},
+							},
+						},
+					},
+				},
+			},
+			wantDevices: sets.New(
+				structured.MakeDeviceID("driver.example.com", "pool-1", "device-1"),
+				structured.MakeDeviceID("driver.example.com", "pool-1", "device-2"),
+			),
+		},
 	} {
 		t.Run(tc.testName, func(t *testing.T) {
 			snapshot := NewSnapshot(tc.claims, nil, nil, nil)

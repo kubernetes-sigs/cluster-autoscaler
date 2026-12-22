@@ -64,14 +64,14 @@ import (
 // refcounting means a duplicate does not make the device disappear from the state when just
 // one of the claims goes away.
 type allocatedStateTracker struct {
-	// devices holds the devices claimed exclusively, matching what GatherAllocatedState
-	// reports when the DRAConsumableCapacity feature is enabled.
+	// devices holds the non-admin devices claimed exclusively, matching what
+	// GatherAllocatedState reports when the DRAConsumableCapacity feature is enabled.
 	devices refCountedSet[structured.DeviceID]
-	// allDevices holds every allocated device, including the shared ones. This is what
-	// ListAllAllocatedDevices reports, and what GatherAllocatedState reports as allocated
+	// allDevices holds every non-admin allocated device, including the shared ones. This is
+	// what ListAllAllocatedDevices reports, and what GatherAllocatedState reports as allocated
 	// when the DRAConsumableCapacity feature is disabled.
 	allDevices refCountedSet[structured.DeviceID]
-	// sharedDevices holds the devices with at least one shared allocation.
+	// sharedDevices holds the non-admin devices with at least one shared allocation.
 	sharedDevices refCountedSet[structured.DeviceID]
 	// capacity aggregates the consumed capacity of the shared devices.
 	capacity structured.ConsumedCapacityCollection
@@ -132,23 +132,26 @@ func (t *allocatedStateTracker) apply(claimId ResourceClaimId, claim *resourceap
 
 	// Both device set variants are maintained, because which one a caller wants depends on
 	// the DRAConsumableCapacity feature gate, and that can be flipped after the Snapshot was
-	// created. Deriving them in one pass keeps the DeviceID interning to a single call.
+	// created. Passing enabledConsumableCapacity=true to structured.ForEachAllocatedDevice
+	// separates dedicated and shared allocations in a single pass, normalizes consumed
+	// capacity, and skips AdminAccess results (which do not reserve devices).
 	contribution := &claimContribution{}
-	forEachAllocatedResult(claim, func(deviceID structured.DeviceID, result *resourceapi.DeviceRequestAllocationResult) {
-		if result.ShareID != nil {
-			contribution.sharedDevices = append(contribution.sharedDevices, deviceID)
-			if result.ConsumedCapacity != nil {
-				contribution.capacity = append(contribution.capacity,
-					structured.NewDeviceConsumedCapacity(deviceID, result.ConsumedCapacity))
-			}
-			return
-		}
-
-		contribution.devices = append(contribution.devices, deviceID)
-	})
+	structured.ForEachAllocatedDevice(
+		claim.Status.Allocation,
+		func(deviceID structured.DeviceID) {
+			contribution.devices = append(contribution.devices, deviceID)
+		},
+		true,
+		func(sharedDeviceID structured.SharedDeviceID) {
+			contribution.sharedDevices = append(contribution.sharedDevices, sharedDeviceID.GetDeviceID())
+		},
+		func(deviceCapacity structured.DeviceConsumedCapacity) {
+			contribution.capacity = append(contribution.capacity, deviceCapacity)
+		},
+	)
 
 	if contribution.isEmpty() {
-		// Unallocated claims are the common case - don't keep an entry for them.
+		// Unallocated and admin-only claims don't reserve any devices - don't keep an entry for them.
 		return
 	}
 
@@ -164,18 +167,6 @@ func (t *allocatedStateTracker) apply(claimId ResourceClaimId, claim *resourceap
 		t.capacity.Insert(deviceCapacity)
 	}
 	t.contributions[claimId] = contribution
-}
-
-// forEachAllocatedResult invokes the provided callback for each allocation result in the
-// claim, along with the DeviceID derived from it. It does nothing for an unallocated claim.
-func forEachAllocatedResult(claim *resourceapi.ResourceClaim, callback func(structured.DeviceID, *resourceapi.DeviceRequestAllocationResult)) {
-	if claim.Status.Allocation == nil {
-		return
-	}
-	for resultIndex := range claim.Status.Allocation.Devices.Results {
-		result := &claim.Status.Allocation.Devices.Results[resultIndex]
-		callback(structured.MakeDeviceID(result.Driver, result.Pool, result.Device), result)
-	}
 }
 
 // withdraw removes whatever the claim with the given id currently contributes.
