@@ -25,6 +25,7 @@ import (
 	apiv1 "k8s.io/api/core/v1"
 	v1 "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/api"
@@ -45,6 +46,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	mockprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/mocks"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/backoff"
 )
@@ -1989,28 +1991,8 @@ func TestHandleInstanceCreationErrors(t *testing.T) {
 	mockedNodeGroup := &mockprovider.NodeGroup{}
 	mockedNodeGroup.On("Id").Return("ng1")
 	mockedNodeGroup.On("Nodes").Return([]cloudprovider.Instance{
-		{
-			Id: "instance1",
-			Status: &cloudprovider.InstanceStatus{
-				State: cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{
-					ErrorClass:   cloudprovider.OutOfResourcesErrorClass,
-					ErrorCode:    "RESOURCE_POOL_EXHAUSTED",
-					ErrorMessage: "",
-				},
-			},
-		},
-		{
-			Id: "instance2",
-			Status: &cloudprovider.InstanceStatus{
-				State: cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{
-					ErrorClass:   cloudprovider.OutOfResourcesErrorClass,
-					ErrorCode:    "RESOURCE_POOL_EXHAUSTED",
-					ErrorMessage: "",
-				},
-			},
-		},
+		buildCreatingErrorInstance("instance1"),
+		buildCreatingErrorInstance("instance2"),
 	}, nil)
 	mockedNodeGroup.On("Autoprovisioned").Return(false)
 	mockedNodeGroup.On("TargetSize").Return(1, nil)
@@ -2107,17 +2089,7 @@ func TestFailedScaleUpWithDra(t *testing.T) {
 	mockedNodeGroup := &mockprovider.NodeGroup{}
 	mockedNodeGroup.On("Id").Return("ng1")
 	mockedNodeGroup.On("Nodes").Return([]cloudprovider.Instance{
-		{
-			Id: "instance1",
-			Status: &cloudprovider.InstanceStatus{
-				State: cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{
-					ErrorClass:   cloudprovider.OutOfResourcesErrorClass,
-					ErrorCode:    "RESOURCE_POOL_EXHAUSTED",
-					ErrorMessage: "",
-				},
-			},
-		},
+		buildCreatingErrorInstance("instance1"),
 	}, nil)
 	mockedNodeGroup.On("Autoprovisioned").Return(false)
 	mockedNodeGroup.On("TargetSize").Return(1, nil)
@@ -2168,17 +2140,7 @@ func TestFailedScaleUpWithDraAndGpu(t *testing.T) {
 	mockedNodeGroup := &mockprovider.NodeGroup{}
 	mockedNodeGroup.On("Id").Return("ng1")
 	mockedNodeGroup.On("Nodes").Return([]cloudprovider.Instance{
-		{
-			Id: "instance1",
-			Status: &cloudprovider.InstanceStatus{
-				State: cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{
-					ErrorClass:   cloudprovider.OutOfResourcesErrorClass,
-					ErrorCode:    "RESOURCE_POOL_EXHAUSTED",
-					ErrorMessage: "",
-				},
-			},
-		},
+		buildCreatingErrorInstance("instance1"),
 	}, nil)
 	mockedNodeGroup.On("Autoprovisioned").Return(false)
 	mockedNodeGroup.On("TargetSize").Return(1, nil)
@@ -3005,4 +2967,180 @@ func TestUpdateReadinessStatsMaxNodeStartupTimeUsesFlagDefaultWithoutLeak(t *tes
 	total := csr.GetClusterReadiness()
 	assert.Equal(t, []string{"unmanaged-node", "ng-err-node"}, total.NotStarted)
 	assert.Equal(t, []string{"ng-short-node"}, total.Unready)
+}
+
+func buildCreatingErrorInstance(id string) cloudprovider.Instance {
+	return cloudprovider.Instance{
+		Id: id,
+		Status: &cloudprovider.InstanceStatus{
+			State: cloudprovider.InstanceCreating,
+			ErrorInfo: &cloudprovider.InstanceErrorInfo{
+				ErrorClass: cloudprovider.OutOfResourcesErrorClass,
+				ErrorCode:  "RESOURCE_POOL_EXHAUSTED",
+			},
+		},
+	}
+}
+
+func TestScopedInstanceFetchPreventsUpcomingAndMidUpdateErrorSwallowing(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	healthyNode := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(healthyNode, true, now.Add(-time.Hour))
+
+	failingInst := buildCreatingErrorInstance("ng-new-fail-1")
+
+	ngNew := &mockprovider.NodeGroup{}
+	ngNew.On("Id").Return("ng-new")
+	ngNew.On("TargetSize").Return(1, nil)
+	ngNew.On("Nodes").Return([]cloudprovider.Instance{failingInst}, nil)
+	ngNew.On("Autoprovisioned").Return(false)
+	ngNew.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}, nil)
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng1", 0, 10, 1)
+	provider.AddNode("ng1", healthyNode)
+	provider.InsertNodeGroup(ngNew)
+
+	asyncChecker := &asyncnodegroups.MockAsyncNodeGroupStateChecker{
+		IsUpcomingNodeGroup: map[string]bool{"ng-new": true},
+	}
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{
+		"ng1":    framework.NewTestNodeInfo(healthyNode),
+		"ng-new": framework.NewTestNodeInfo(BuildTestNode("ng-new-template", 1000, 1000)),
+	})
+	cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+	csr := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, registry, WithAsyncNodeGroupStateChecker(asyncChecker))
+
+	// Pass 1: ng-new is upcoming, so scoped instance fetch excludes its failing instance
+	// from both GetCreatedNodesWithErrors (Path A) and previousCloudProviderNodeInstances (Path B).
+	require.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, now))
+	assert.NotContains(t, csr.GetCreatedNodesWithErrors(), "ng-new")
+	assert.NotContains(t, csr.cloudProviderNodeInstances, "ng-new")
+
+	// Pass 2: ng-new becomes running with an active scale-up request; failingInst is unseen and triggers backoff.
+	asyncChecker.IsUpcomingNodeGroup["ng-new"] = false
+	csr.RegisterScaleUp(ctx, ngNew, 1, now.Add(time.Second))
+	require.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, now.Add(2*time.Second)))
+	assert.Contains(t, csr.GetCreatedNodesWithErrors(), "ng-new")
+	backoffStatus := csr.BackoffStatusForNodeGroup(ctx, ngNew, now.Add(3*time.Second))
+	require.True(t, backoffStatus.IsBackedOff)
+	assert.Equal(t, "RESOURCE_POOL_EXHAUSTED", backoffStatus.ErrorInfo.ErrorCode)
+}
+
+func TestUpdateNodesExcludesUpcomingGroupFromUnregisteredNodes(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	healthyNode := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(healthyNode, true, now.Add(-time.Hour))
+	unregNode := BuildTestNode("ng-upcoming-unreg-1", 1000, 1000)
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng1", 0, 10, 1)
+	provider.AddNode("ng1", healthyNode)
+	provider.AddNodeGroup("ng-upcoming", 0, 10, 1)
+	provider.AddNode("ng-upcoming", unregNode)
+
+	asyncChecker := &asyncnodegroups.MockAsyncNodeGroupStateChecker{
+		IsUpcomingNodeGroup: map[string]bool{"ng-upcoming": true},
+	}
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{
+		"ng1":         framework.NewTestNodeInfo(healthyNode),
+		"ng-upcoming": framework.NewTestNodeInfo(unregNode),
+	})
+	cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+	csr := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, registry, WithAsyncNodeGroupStateChecker(asyncChecker))
+
+	// While upcoming, instances from ng-upcoming are excluded from findNotRegisteredNodes.
+	require.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, now))
+	assert.Empty(t, csr.GetUnregisteredNodes())
+	assert.Empty(t, csr.GetClusterReadiness().Unregistered)
+
+	// Once running, the unregistered instance is tracked with UnregisteredSince starting at that update.
+	asyncChecker.IsUpcomingNodeGroup["ng-upcoming"] = false
+	runningAt := now.Add(time.Minute)
+	require.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, runningAt))
+	unregistered := csr.GetUnregisteredNodes()
+	require.Len(t, unregistered, 1)
+	assert.Equal(t, "ng-upcoming-unreg-1", unregistered[0].Node.Name)
+	assert.Equal(t, runningAt, unregistered[0].UnregisteredSince)
+	assert.Equal(t, []string{"ng-upcoming-unreg-1"}, csr.GetClusterReadiness().Unregistered)
+	assert.Equal(t, []string{"ng-upcoming-unreg-1"}, csr.GetPerNodeGroupReadiness()["ng-upcoming"].Unregistered)
+}
+
+func TestPreviousInstancesPrunesDeletedNodeGroupsOnRotation(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	healthyNode := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(healthyNode, true, now.Add(-time.Hour))
+
+	failingInst := buildCreatingErrorInstance("ng-tmp-fail-1")
+
+	ngTmp := &mockprovider.NodeGroup{}
+	ngTmp.On("Id").Return("ng-tmp")
+	ngTmp.On("TargetSize").Return(1, nil)
+	ngTmp.On("Nodes").Return([]cloudprovider.Instance{failingInst}, nil)
+	ngTmp.On("Autoprovisioned").Return(false)
+	ngTmp.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}, nil)
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng1", 0, 10, 1)
+	provider.AddNode("ng1", healthyNode)
+	provider.InsertNodeGroup(ngTmp)
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{
+		"ng1":    framework.NewTestNodeInfo(healthyNode),
+		"ng-tmp": framework.NewTestNodeInfo(BuildTestNode("ng-tmp-template", 1000, 1000)),
+	})
+	cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+	csr := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, registry)
+
+	// Pass 1: observe ng-tmp with failingInst.
+	csr.RegisterScaleUp(ctx, ngTmp, 1, now)
+	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, now.Add(time.Second)))
+	assert.Contains(t, csr.cloudProviderNodeInstances, "ng-tmp")
+
+	// Pass 2: delete ng-tmp; previousCloudProviderNodeInstances must prune it.
+	provider.DeleteNodeGroup("ng-tmp")
+	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, now.Add(2*time.Second)))
+	assert.NotContains(t, csr.cloudProviderNodeInstances, "ng-tmp")
+	assert.NotContains(t, csr.previousCloudProviderNodeInstances, "ng-tmp")
+
+	// Pass 3: recreate ng-tmp with the same instance ID after backoff expires; error must be treated as unseen again.
+	provider.InsertNodeGroup(ngTmp)
+	later := now.Add(2 * time.Hour)
+	csr.RegisterScaleUp(ctx, ngTmp, 1, later)
+	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, later.Add(time.Second)))
+	assert.True(t, csr.BackoffStatusForNodeGroup(ctx, ngTmp, later.Add(2*time.Second)).IsBackedOff)
+}
+
+func TestRotatePreviousNodeInstances(t *testing.T) {
+	csr := &ClusterStateRegistry{
+		cloudProviderNodeInstances: map[string][]cloudprovider.Instance{
+			"ng-inspected": {{Id: "inspected-new"}},
+			"ng-new":       {{Id: "new-inst"}},
+			"ng-deleted":   {{Id: "deleted-inst"}},
+		},
+		previousCloudProviderNodeInstances: map[string][]cloudprovider.Instance{
+			"ng-inspected":   {{Id: "inspected-old"}},
+			"ng-uninspected": {{Id: "uninspected-prev"}},
+			"ng-deleted-old": {{Id: "deleted-old-inst"}},
+		},
+	}
+
+	csr.rotatePreviousNodeInstances(sets.New("ng-inspected", "ng-new", "ng-uninspected"))
+
+	assert.Equal(t, map[string][]cloudprovider.Instance{
+		"ng-inspected":   {{Id: "inspected-new"}},
+		"ng-new":         {{Id: "new-inst"}},
+		"ng-uninspected": {{Id: "uninspected-prev"}},
+	}, csr.previousCloudProviderNodeInstances)
 }

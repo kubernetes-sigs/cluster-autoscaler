@@ -18,11 +18,14 @@ package utils
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
+	mockprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/mocks"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
@@ -99,4 +102,52 @@ func buildRunningInstance(name string) cloudprovider.Instance {
 			State: cloudprovider.InstanceRunning,
 		},
 	}
+}
+
+func TestGetCloudProviderNodeInstancesForGroups(t *testing.T) {
+	t.Run("scopes results to requested groups without evicting unrequested cache entries", func(t *testing.T) {
+		ctx := t.Context()
+		n1 := BuildTestNode("ng1-1", 1000, 1000)
+		n2 := BuildTestNode("ng2-1", 1000, 1000)
+
+		provider := testprovider.NewTestCloudProviderBuilder().Build()
+		provider.AddNodeGroup("ng1", 0, 10, 1)
+		provider.AddNodeGroup("ng2", 0, 10, 1)
+		provider.AddNode("ng1", n1)
+		provider.AddNode("ng2", n2)
+
+		cache := NewCloudProviderNodeInstancesCache(provider)
+		// Populate both ng1 and ng2 via Refresh.
+		cache.Refresh(ctx)
+		require.Len(t, cache.cloudProviderNodeInstances, 2)
+
+		// Request only ng1 (plus a nil entry which must be ignored safely).
+		results, err := cache.GetCloudProviderNodeInstancesForGroups(ctx, []cloudprovider.NodeGroup{nil, provider.GetNodeGroup("ng1")})
+		require.NoError(t, err)
+		assert.Equal(t, map[string][]cloudprovider.Instance{"ng1": {buildRunningInstance("ng1-1")}}, results)
+		// ng2 remains cached and was not evicted.
+		assert.Contains(t, cache.cloudProviderNodeInstances, "ng2")
+
+		// Nil InvalidateCacheEntry is a safe no-op.
+		cache.InvalidateCacheEntry(ctx, nil)
+		assert.Len(t, cache.cloudProviderNodeInstances, 2)
+	})
+
+	t.Run("returns nil map and error when Nodes fails for a requested group", func(t *testing.T) {
+		ctx := t.Context()
+		wantErr := errors.New("test error")
+		broken := &mockprovider.NodeGroup{}
+		broken.On("Id").Return("broken")
+		broken.On("Nodes").Return(([]cloudprovider.Instance)(nil), wantErr)
+
+		provider := testprovider.NewTestCloudProviderBuilder().Build()
+		provider.AddNodeGroup("healthy", 0, 10, 1)
+		provider.AddNode("healthy", BuildTestNode("healthy-1", 1000, 1000))
+		provider.InsertNodeGroup(broken)
+
+		cache := NewCloudProviderNodeInstancesCache(provider)
+		results, err := cache.GetCloudProviderNodeInstancesForGroups(ctx, []cloudprovider.NodeGroup{provider.GetNodeGroup("healthy"), broken})
+		assert.Nil(t, results)
+		assert.ErrorIs(t, err, wantErr)
+	})
 }

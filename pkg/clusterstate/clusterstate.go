@@ -40,6 +40,7 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	klog "k8s.io/klog/v2"
 )
@@ -471,11 +472,15 @@ func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context,
 	cloudProviderNodeInstances map[string][]cloudprovider.Instance, currentTime time.Time, targetSizes map[string]int) []failedScaleUp {
 	cloudProviderNodesRemoved := csr.getCloudProviderDeletedNodes(ctx, nodes)
 	notRegistered := findNotRegisteredNodes(nodes, cloudProviderNodeInstances, currentTime)
+	existingGroupIDs := sets.New[string]()
+	for _, nodeGroup := range csr.cloudProvider.NodeGroups(ctx) {
+		existingGroupIDs.Insert(nodeGroup.Id())
+	}
 
 	csr.Lock()
 	defer csr.Unlock()
 	csr.nodes = nodes
-	csr.previousCloudProviderNodeInstances = csr.cloudProviderNodeInstances
+	csr.rotatePreviousNodeInstances(existingGroupIDs)
 	csr.cloudProviderNodeInstances = cloudProviderNodeInstances
 
 	csr.updateUnregisteredNodes(notRegistered)
@@ -491,6 +496,23 @@ func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context,
 	csr.updateAcceptableRanges(ctx, targetSizes)
 	csr.updateIncorrectNodeGroupSizes(ctx, currentTime)
 	return failedScaleUps
+}
+
+// rotatePreviousNodeInstances updates previousCloudProviderNodeInstances for all
+// existing node groups: groups fetched in the previous cycle (running groups in
+// cloudProviderNodeInstances) are rotated forward, other still-existing groups keep
+// their prior entry, and deleted groups are dropped.
+// To be executed under a lock.
+func (csr *ClusterStateRegistry) rotatePreviousNodeInstances(existingGroupIDs sets.Set[string]) {
+	nextPrevious := make(map[string][]cloudprovider.Instance, len(csr.cloudProviderNodeInstances))
+	for id := range existingGroupIDs {
+		if insts, ok := csr.cloudProviderNodeInstances[id]; ok {
+			nextPrevious[id] = insts
+		} else if insts, ok := csr.previousCloudProviderNodeInstances[id]; ok {
+			nextPrevious[id] = insts
+		}
+	}
+	csr.previousCloudProviderNodeInstances = nextPrevious
 }
 
 // Recalculate recalculates cluster state after scale-ups or scale-downs.
@@ -1177,14 +1199,15 @@ func (csr *ClusterStateRegistry) getRunningNodeGroups(ctx context.Context) []clo
 }
 
 // getCloudProviderNodeInstances returns map keyed on node group id where value is list of node instances
-// as returned by NodeGroup.Nodes().
+// as returned by NodeGroup.Nodes() for running node groups.
 func (csr *ClusterStateRegistry) getCloudProviderNodeInstances(ctx context.Context) (map[string][]cloudprovider.Instance, error) {
-	for _, nodeGroup := range csr.getRunningNodeGroups(ctx) {
+	runningNodeGroups := csr.getRunningNodeGroups(ctx)
+	for _, nodeGroup := range runningNodeGroups {
 		if csr.IsNodeGroupScalingUp(ctx, nodeGroup.Id()) {
 			csr.cloudProviderNodeInstancesCache.InvalidateCacheEntry(ctx, nodeGroup)
 		}
 	}
-	return csr.cloudProviderNodeInstancesCache.GetCloudProviderNodeInstances(ctx)
+	return csr.cloudProviderNodeInstancesCache.GetCloudProviderNodeInstancesForGroups(ctx, runningNodeGroups)
 }
 
 // Calculates which of the registered nodes in Kubernetes that do not exist in cloud provider.
