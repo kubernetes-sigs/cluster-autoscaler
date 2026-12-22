@@ -84,6 +84,14 @@ type UnregisteredNode struct {
 	UnregisteredSince time.Time
 }
 
+// Observation is an immutable snapshot of cluster and cloud provider state captured by ClusterObserver.
+// Callers must treat all maps, slices, and pointed-to objects inside Observation as read-only.
+type Observation struct {
+	// TargetSizes maps observed node group IDs (running and upcoming) to their target size.
+	// Node groups whose TargetSize call failed are omitted.
+	TargetSizes map[string]int
+}
+
 // FakeNode creates a fake node with Name and ProviderID populated and FakeNodeReasonAnnotation added.
 func FakeNode(instance cloudprovider.Instance, reason string) *apiv1.Node {
 	return &apiv1.Node{
