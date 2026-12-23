@@ -96,7 +96,16 @@ type dynamicWatcher struct {
 	syncTimeout time.Duration
 
 	mu      sync.Mutex
-	watches map[schema.GroupKind]ctrlcache.Informer
+	watches map[schema.GroupKind]dynamicWatch
+}
+
+// dynamicWatch is an established watch of a referenced kind.
+type dynamicWatch struct {
+	informer ctrlcache.Informer
+	// gvk is the resolved kind the informer was created for, needed to remove it from the cache.
+	gvk schema.GroupVersionKind
+	// synced records whether the informer has completed its initial sync.
+	synced bool
 }
 
 // dynamicWatcherOptions configures a dynamicWatcher.
@@ -123,7 +132,7 @@ func newDynamicWatcher(opts dynamicWatcherOptions) *dynamicWatcher {
 		baseCtx:          opts.BaseContext,
 		maxWatches:       maxDynamicWatches,
 		syncTimeout:      dynamicWatchSyncTimeout,
-		watches:          map[schema.GroupKind]ctrlcache.Informer{},
+		watches:          map[schema.GroupKind]dynamicWatch{},
 	}
 }
 
@@ -159,10 +168,14 @@ func (w *dynamicWatcher) Reconcile(ctx context.Context, groupKind schema.GroupKi
 		return reconcile.Result{}, fmt.Errorf("failed to list buffers referencing %s: %w", groupKind, err)
 	}
 
-	// Early exit if no buffers are referencing the kind. This can happen for example
-	// after a deletion of the last buffer referencing the kind.
-	// TODO(https://github.com/kubernetes-sigs/cluster-autoscaler/issues/158): tear down the informer if no more buffers are referencing the kind
+	// No buffers reference the kind anymore, for example after the last one was deleted.
+	// Tear down its watch, so it stops costing resources and frees up a watch slot.
+	// If a buffer referencing the kind is created again, it is reconciled again and the
+	// watch is re-established.
 	if len(buffers) == 0 {
+		if err := w.stopWatch(ctx, groupKind); err != nil {
+			return reconcile.Result{}, err
+		}
 		return reconcile.Result{}, nil
 	}
 
@@ -194,8 +207,49 @@ func (w *dynamicWatcher) Reconcile(ctx context.Context, groupKind schema.GroupKi
 		return reconcile.Result{}, errWatchNotSynced
 	}
 
+	// A new informer only reports objects that still exist when it lists them. An object
+	// deleted before that, for example while a torn down watch was being re-established,
+	// produces no event, so recheck the namespaces of the referencing buffers once.
+	// The buffers are listed again, so ones created while the informer was syncing are included.
+	if w.markSynced(groupKind) {
+		current, err := w.buffersReferencing(ctx, groupKind)
+		if err != nil {
+			utilruntime.HandleErrorWithContext(ctx, err, "Failed to relist buffers after the watch synced, rechecking the earlier list", "groupKind", groupKind)
+			current = buffers
+		}
+		w.enqueueBufferNamespaces(current)
+	}
+
 	w.reportEstablished(ctx, groupKind, buffers)
 	return reconcile.Result{}, nil
+}
+
+// markSynced records that the watch of the passed kind has synced, and reports whether
+// this is the first time it is recorded.
+func (w *dynamicWatcher) markSynced(groupKind schema.GroupKind) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	watch, found := w.watches[groupKind]
+	if !found || watch.synced {
+		return false
+	}
+	watch.synced = true
+	w.watches[groupKind] = watch
+	return true
+}
+
+// enqueueBufferNamespaces schedules each namespace of the passed buffers for reconciliation once.
+func (w *dynamicWatcher) enqueueBufferNamespaces(buffers []v1.CapacityBuffer) {
+	namespaces := map[string]struct{}{}
+	for i := range buffers {
+		namespace := buffers[i].Namespace
+		if _, seen := namespaces[namespace]; seen {
+			continue
+		}
+		namespaces[namespace] = struct{}{}
+		w.enqueueNamespace(namespace)
+	}
 }
 
 // startWatch creates the informer backing the watch of the passed kind and records it.
@@ -221,8 +275,29 @@ func (w *dynamicWatcher) startWatch(ctx context.Context, groupKind schema.GroupK
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.watches[groupKind] = informer
+	w.watches[groupKind] = dynamicWatch{informer: informer, gvk: gvk}
 	return informer, nil
+}
+
+// stopWatch removes the informer backing the watch of the passed kind, if there is one.
+// Removing the informer stops it, together with the event handler added by startWatch.
+func (w *dynamicWatcher) stopWatch(ctx context.Context, groupKind schema.GroupKind) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	watch, found := w.watches[groupKind]
+	if !found {
+		return nil
+	}
+
+	object := &metav1.PartialObjectMetadata{}
+	object.SetGroupVersionKind(watch.gvk)
+	if err := w.cache.RemoveInformer(ctx, object); err != nil {
+		return fmt.Errorf("failed to remove informer for %s: %w", watch.gvk, err)
+	}
+	delete(w.watches, groupKind)
+	klog.FromContext(ctx).V(4).Info("Stopped watching custom scalable kind, no buffers reference it", "groupKind", groupKind)
+	return nil
 }
 
 // waitForSync waits for the passed informer's cache to be populated, and reports whether it is.
@@ -291,9 +366,8 @@ func (w *dynamicWatcher) enqueueReferencingNamespace(groupKind schema.GroupKind,
 	// Without this check we'd just trigger namespace reconciliation of the buffer controller,
 	// despite no buffer needing to be reconciled.
 	//
-	// Also, we don't tear down the informers when all the buffers referencing a scalable kind are gone.
-	// Even if we were tearing down the informers, there could be a race where no more buffers
-	// reference the scalable kind, but the informer hasn't been torn down yet.
+	// Also, an informer is only torn down once Reconcile observes that no buffers reference
+	// its kind anymore, so events can still arrive in between.
 	if len(buffers.Items) > 0 {
 		w.enqueueNamespace(object.GetNamespace())
 	}
@@ -311,8 +385,8 @@ func (w *dynamicWatcher) buffersReferencing(ctx context.Context, groupKind schem
 func (w *dynamicWatcher) lookup(groupKind schema.GroupKind) (ctrlcache.Informer, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	informer, found := w.watches[groupKind]
-	return informer, found
+	watch, found := w.watches[groupKind]
+	return watch.informer, found
 }
 
 func (w *dynamicWatcher) activeCount() int {
