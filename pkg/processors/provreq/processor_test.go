@@ -342,7 +342,7 @@ func TestBookCapacityConsumed(t *testing.T) {
 			if booked := len(injector.pods) > 0; booked != test.booked {
 				t.Errorf("booked: got %v, want %v", booked, test.booked)
 			}
-			updated, err := client.ProvisioningRequest(context.Background(), "ns", "pr")
+			updated, err := client.ProvisioningRequestNoCache("ns", "pr")
 			if err != nil {
 				t.Fatalf("failed to get ProvisioningRequest: %v", err)
 			}

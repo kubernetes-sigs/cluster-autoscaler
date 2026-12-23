@@ -71,7 +71,8 @@ func (c *ProvisioningRequestClient) ProvisioningRequest(ctx context.Context, nam
 	if err != nil {
 		return nil, fmt.Errorf("while fetching pod templates for Get Provisioning Request %s/%s got error: %v", namespace, name, err)
 	}
-	return provreqwrapper.NewProvisioningRequest(v1PR, podTemplates), nil
+	// Copy to avoid mutating the shared informer cache.
+	return provreqwrapper.NewProvisioningRequest(v1PR.DeepCopy(), podTemplates), nil
 }
 
 // ProvisioningRequests gets all ProvisioningRequest CRs.
@@ -86,7 +87,7 @@ func (c *ProvisioningRequestClient) ProvisioningRequests(ctx context.Context) ([
 		if errPodTemplates != nil {
 			return nil, fmt.Errorf("while fetching pod templates for List Provisioning Request %s/%s got error: %v", v1PR.Namespace, v1PR.Name, errPodTemplates)
 		}
-		prs = append(prs, provreqwrapper.NewProvisioningRequest(v1PR, podTemplates))
+		prs = append(prs, provreqwrapper.NewProvisioningRequest(v1PR.DeepCopy(), podTemplates))
 	}
 	return prs, nil
 }
