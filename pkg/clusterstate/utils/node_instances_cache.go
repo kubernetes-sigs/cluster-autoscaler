@@ -93,12 +93,20 @@ func (cache *CloudProviderNodeInstancesCache) removeEntriesForNonExistingNodeGro
 
 // GetCloudProviderNodeInstances returns cloud provider node instances for all node groups returned by cloud provider.
 func (cache *CloudProviderNodeInstancesCache) GetCloudProviderNodeInstances(ctx context.Context) (map[string][]cloudprovider.Instance, error) {
+	return cache.GetCloudProviderNodeInstancesForGroups(ctx, cache.cloudProvider.NodeGroups(ctx))
+}
+
+// GetCloudProviderNodeInstancesForGroups returns cloud provider node instances for the given node groups.
+// Entries for node groups not in nodeGroups are excluded from the returned map without evicting them from the cache.
+func (cache *CloudProviderNodeInstancesCache) GetCloudProviderNodeInstancesForGroups(ctx context.Context, nodeGroups []cloudprovider.NodeGroup) (map[string][]cloudprovider.Instance, error) {
 	logger := klog.FromContext(ctx)
-	nodeGroups := cache.cloudProvider.NodeGroups(ctx)
 
 	// Fetch missing node instances.
 	var wg sync.WaitGroup
 	for _, nodeGroup := range nodeGroups {
+		if nodeGroup == nil {
+			continue
+		}
 		nodeGroup := nodeGroup
 		if _, found := cache.getCacheEntryLocked(nodeGroup); !found {
 			wg.Add(1)
@@ -115,6 +123,9 @@ func (cache *CloudProviderNodeInstancesCache) GetCloudProviderNodeInstances(ctx 
 	// Get data from cache.
 	results := map[string][]cloudprovider.Instance{}
 	for _, nodeGroup := range nodeGroups {
+		if nodeGroup == nil {
+			continue
+		}
 		nodeGroupInstances, err := cache.GetCloudProviderNodeInstancesForNodeGroup(ctx, nodeGroup)
 		if err != nil {
 			return nil, err
@@ -150,6 +161,9 @@ func (cache *CloudProviderNodeInstancesCache) fetchCloudProviderNodeInstancesFor
 
 // InvalidateCacheEntry removes entry for the given node group from cache.
 func (cache *CloudProviderNodeInstancesCache) InvalidateCacheEntry(ctx context.Context, nodeGroup cloudprovider.NodeGroup) {
+	if nodeGroup == nil {
+		return
+	}
 	logger := klog.FromContext(ctx)
 	logger.V(5).Info("Invalidate entry in cloud provider node instances cache", "nodeGroupId", nodeGroup.Id())
 	cache.removeCacheEntryLocked(nodeGroup)
