@@ -57,12 +57,13 @@ func newScaleUpExecutor(
 // May scale up groups concurrently when autoscler option is enabled.
 // In case of issues returns an error and a scale up info which failed to execute.
 // If there were multiple concurrent errors one combined error is returned.
+// Also returns the scale ups that executed successfully, including on error.
 func (e *scaleUpExecutor) ExecuteScaleUps(
 	ctx context.Context,
 	scaleUpInfos []nodegroupset.ScaleUpInfo,
 	now time.Time,
 	atomic bool,
-) (errors.AutoscalerError, []cloudprovider.NodeGroup) {
+) (errors.AutoscalerError, []cloudprovider.NodeGroup, []nodegroupset.ScaleUpInfo) {
 	options := e.autoscalingCtx.AutoscalingOptions
 	if options.ParallelScaleUp {
 		return e.executeScaleUpsParallel(ctx, scaleUpInfos, now, atomic)
@@ -75,13 +76,15 @@ func (e *scaleUpExecutor) executeScaleUpsSync(
 	scaleUpInfos []nodegroupset.ScaleUpInfo,
 	now time.Time,
 	atomic bool,
-) (errors.AutoscalerError, []cloudprovider.NodeGroup) {
+) (errors.AutoscalerError, []cloudprovider.NodeGroup, []nodegroupset.ScaleUpInfo) {
+	var executed []nodegroupset.ScaleUpInfo
 	for _, scaleUpInfo := range scaleUpInfos {
 		if aErr := e.executeScaleUp(ctx, scaleUpInfo, now, atomic); aErr != nil {
-			return aErr, []cloudprovider.NodeGroup{scaleUpInfo.Group}
+			return aErr, []cloudprovider.NodeGroup{scaleUpInfo.Group}, executed
 		}
+		executed = append(executed, scaleUpInfo)
 	}
-	return nil, nil
+	return nil, nil, executed
 }
 
 func (e *scaleUpExecutor) executeScaleUpsParallel(
@@ -89,9 +92,9 @@ func (e *scaleUpExecutor) executeScaleUpsParallel(
 	scaleUpInfos []nodegroupset.ScaleUpInfo,
 	now time.Time,
 	atomic bool,
-) (errors.AutoscalerError, []cloudprovider.NodeGroup) {
+) (errors.AutoscalerError, []cloudprovider.NodeGroup, []nodegroupset.ScaleUpInfo) {
 	if err := checkUniqueNodeGroups(scaleUpInfos); err != nil {
-		return err, extractNodeGroups(scaleUpInfos)
+		return err, extractNodeGroups(scaleUpInfos), nil
 	}
 	type errResult struct {
 		err  errors.AutoscalerError
@@ -99,18 +102,28 @@ func (e *scaleUpExecutor) executeScaleUpsParallel(
 	}
 	scaleUpsLen := len(scaleUpInfos)
 	errResults := make(chan errResult, scaleUpsLen)
+	// Each goroutine writes only its own index, and wg.Wait() orders the writes before the reads below.
+	succeeded := make([]bool, scaleUpsLen)
 	var wg sync.WaitGroup
 	wg.Add(scaleUpsLen)
-	for _, scaleUpInfo := range scaleUpInfos {
-		go func(info nodegroupset.ScaleUpInfo) {
+	for i, scaleUpInfo := range scaleUpInfos {
+		go func(i int, info nodegroupset.ScaleUpInfo) {
 			defer wg.Done()
 			if aErr := e.executeScaleUp(ctx, info, now, atomic); aErr != nil {
 				errResults <- errResult{err: aErr, info: &info}
+				return
 			}
-		}(scaleUpInfo)
+			succeeded[i] = true
+		}(i, scaleUpInfo)
 	}
 	wg.Wait()
 	close(errResults)
+	var executed []nodegroupset.ScaleUpInfo
+	for i, info := range scaleUpInfos {
+		if succeeded[i] {
+			executed = append(executed, info)
+		}
+	}
 	var results []errResult
 	for err := range errResults {
 		results = append(results, err)
@@ -122,9 +135,9 @@ func (e *scaleUpExecutor) executeScaleUpsParallel(
 			failedNodeGroups[i] = result.info.Group
 			scaleUpErrors[i] = result.err
 		}
-		return errors.Combine(scaleUpErrors), failedNodeGroups
+		return errors.Combine(scaleUpErrors), failedNodeGroups, executed
 	}
-	return nil, nil
+	return nil, nil, executed
 }
 
 func (e *scaleUpExecutor) increaseSize(ctx context.Context, nodeGroup cloudprovider.NodeGroup, increase int, atomic bool) error {

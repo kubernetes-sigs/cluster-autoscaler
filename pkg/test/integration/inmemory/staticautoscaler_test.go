@@ -177,6 +177,249 @@ func TestScaleUp_ResourceLimits(t *testing.T) {
 	})
 }
 
+func TestScaleUp_EnforceMinimumResourceLimits(t *testing.T) {
+	t.Run("groups share the remaining cores", func(t *testing.T) {
+		options := integration.NewTestConfig().ResolveOptions()
+		infra := integration.SetupInfrastructure(t)
+		fakes := infra.Fakes
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := test.GetTestContextWithCancel(t)
+			defer synctestutils.TearDown(cancel)
+
+			autoscaler, _, err := integration.DefaultAutoscalingBuilder(options, infra).Build(ctx)
+			assert.NoError(t, err)
+
+			// Configure two groups below their minimum sizes with one core left.
+			template := test.BuildTestNode("template", 1000, 1000, test.IsReady(true))
+			for _, id := range []string{"ng1", "ng2"} {
+				fakes.CloudProvider.AddNodeGroup(id, fakecloudprovider.WithNodes(template, 1), fakecloudprovider.WithNGSize(3, 4))
+				fakes.K8s.AddPod(test.BuildScheduledTestPod(id+"-pod", 600, 100, id+"-node-0"))
+			}
+			fakes.CloudProvider.SetResourceLimit(cloudprovider.ResourceNameCores, 0, 3)
+
+			// Run a loop, CA should share the remaining core between the groups.
+			synctestutils.MustRunOnceAfter(ctx, t, autoscaler, 10*time.Second)
+			assert.Equal(t, 3, len(fakes.K8s.Nodes().Items), "new nodes must fit the resource limit")
+		})
+	})
+
+	t.Run("regular scale-up consumes remaining cores", func(t *testing.T) {
+		options := integration.NewTestConfig().ResolveOptions()
+		infra := integration.SetupInfrastructure(t)
+		fakes := infra.Fakes
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := test.GetTestContextWithCancel(t)
+			defer synctestutils.TearDown(cancel)
+
+			autoscaler, _, err := integration.DefaultAutoscalingBuilder(options, infra).Build(ctx)
+			assert.NoError(t, err)
+
+			// Configure ng1 at min size with a pending pod, and ng2 below min size, with one core left.
+			ng1Template := test.BuildTestNode("ng1-template", 1000, 1000, test.IsReady(true), test.WithNodeLabels(map[string]string{"group": "ng1"}))
+			fakes.CloudProvider.AddNodeGroup("ng1", fakecloudprovider.WithNodes(ng1Template, 1), fakecloudprovider.WithNGSize(1, 4))
+			fakes.K8s.AddPod(test.BuildScheduledTestPod("ng1-pod", 600, 100, "ng1-node-0"))
+			pendingPod := test.BuildTestPod("pending-pod", 600, 100, test.MarkUnschedulable())
+			pendingPod.Spec.NodeSelector = map[string]string{"group": "ng1"}
+			fakes.K8s.AddPod(pendingPod)
+
+			ng2Template := test.BuildTestNode("ng2-template", 1000, 1000, test.IsReady(true), test.WithNodeLabels(map[string]string{"group": "ng2"}))
+			fakes.CloudProvider.AddNodeGroup("ng2", fakecloudprovider.WithNodes(ng2Template, 1), fakecloudprovider.WithNGSize(3, 4))
+			fakes.K8s.AddPod(test.BuildScheduledTestPod("ng2-pod", 600, 100, "ng2-node-0"))
+
+			fakes.CloudProvider.SetResourceLimit(cloudprovider.ResourceNameCores, 0, 3)
+
+			// Regular scale-up consumes the last core on ng1, so minimum enforcement must not scale ng2.
+			synctestutils.MustRunOnceAfter(ctx, t, autoscaler, 10*time.Second)
+			assert.Equal(t, 3, len(fakes.K8s.Nodes().Items), "minimum enforcement must account for cores consumed by regular scale-up")
+			ng1Size, err := fakes.CloudProvider.GetNodeGroup("ng1").TargetSize(ctx)
+			assert.NoError(t, err)
+			assert.Equal(t, 2, ng1Size)
+			ng2Size, err := fakes.CloudProvider.GetNodeGroup("ng2").TargetSize(ctx)
+			assert.NoError(t, err)
+			assert.Equal(t, 1, ng2Size)
+		})
+	})
+}
+
+func TestScaleUp_EnforceMinimumMaxNodesTotal(t *testing.T) {
+	t.Run("one group", func(t *testing.T) {
+		testConfig := integration.NewTestConfig().
+			WithOverrides(
+				integration.WithMaxNodesTotal(3),
+			)
+
+		options := testConfig.ResolveOptions()
+		infra := integration.SetupInfrastructure(t)
+		fakes := infra.Fakes
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := test.GetTestContextWithCancel(t)
+			defer synctestutils.TearDown(cancel)
+
+			autoscaler, _, err := integration.DefaultAutoscalingBuilder(options, infra).Build(ctx)
+			assert.NoError(t, err)
+
+			// Configure a group below its minimum size and an unmanaged Node.
+			n := test.BuildTestNode("ng1-node-0", 1000, 1000, test.IsReady(true))
+			fakes.CloudProvider.AddNodeGroup("ng1", fakecloudprovider.WithNode(n), fakecloudprovider.WithNGSize(3, 4))
+			fakes.K8s.AddPod(test.BuildScheduledTestPod("p1", 600, 100, n.Name))
+			fakes.K8s.AddNode(test.BuildTestNode("unmanaged", 1000, 1000, test.IsReady(true)))
+
+			// Run a loop, CA should count the unmanaged Node against the cluster limit.
+			synctestutils.MustRunOnceAfter(ctx, t, autoscaler, 10*time.Second)
+			assert.Equal(t, 3, len(fakes.K8s.Nodes().Items), "new nodes must fit the cluster allowance")
+		})
+	})
+
+	t.Run("groups share the allowance", func(t *testing.T) {
+		testConfig := integration.NewTestConfig().
+			WithOverrides(
+				integration.WithMaxNodesTotal(3),
+			)
+
+		options := testConfig.ResolveOptions()
+		infra := integration.SetupInfrastructure(t)
+		fakes := infra.Fakes
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := test.GetTestContextWithCancel(t)
+			defer synctestutils.TearDown(cancel)
+
+			autoscaler, _, err := integration.DefaultAutoscalingBuilder(options, infra).Build(ctx)
+			assert.NoError(t, err)
+
+			// Configure two groups below their minimum sizes with one Node left.
+			template := test.BuildTestNode("template", 1000, 1000, test.IsReady(true))
+			for _, id := range []string{"ng1", "ng2"} {
+				fakes.CloudProvider.AddNodeGroup(id, fakecloudprovider.WithNodes(template, 1), fakecloudprovider.WithNGSize(3, 4))
+				fakes.K8s.AddPod(test.BuildScheduledTestPod(id+"-pod", 600, 100, id+"-node-0"))
+			}
+
+			// Run a loop, CA should share the remaining allowance between the groups.
+			synctestutils.MustRunOnceAfter(ctx, t, autoscaler, 10*time.Second)
+			assert.Equal(t, 3, len(fakes.K8s.Nodes().Items), "new nodes must fit the cluster allowance")
+		})
+	})
+
+	t.Run("existing upcoming node counts once", func(t *testing.T) {
+		testConfig := integration.NewTestConfig().
+			WithOverrides(
+				integration.WithMaxNodesTotal(5),
+				integration.WithMaxNodeStartupTime(time.Minute),
+			)
+
+		options := testConfig.ResolveOptions()
+		infra := integration.SetupInfrastructure(t)
+		fakes := infra.Fakes
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := test.GetTestContextWithCancel(t)
+			defer synctestutils.TearDown(cancel)
+
+			autoscaler, _, err := integration.DefaultAutoscalingBuilder(options, infra).Build(ctx)
+			assert.NoError(t, err)
+
+			// Configure ng1 with a registered starting Node and a Ready Node.
+			startingNode := test.BuildTestNode("ng1-node-1", 1000, 1000, test.IsReady(false))
+			startingNode.CreationTimestamp.Time = time.Now()
+			n1 := test.BuildTestNode("ng1-node-0", 1000, 1000, test.IsReady(true))
+			fakes.CloudProvider.AddNodeGroup("ng1", fakecloudprovider.WithNode(startingNode), fakecloudprovider.WithNode(n1), fakecloudprovider.WithNGSize(3, 4))
+			fakes.K8s.AddPod(test.BuildScheduledTestPod("p1", 600, 100, n1.Name))
+
+			// Configure ng2 with one Ready Node, leaving room for two more Nodes.
+			n2 := test.BuildTestNode("ng2-node-0", 1000, 1000, test.IsReady(true))
+			fakes.CloudProvider.AddNodeGroup("ng2", fakecloudprovider.WithNode(n2), fakecloudprovider.WithNGSize(3, 4))
+			fakes.K8s.AddPod(test.BuildScheduledTestPod("p2", 600, 100, n2.Name))
+
+			// Run a loop, CA should count the starting Node once and add two Nodes.
+			synctestutils.MustRunOnceAfter(ctx, t, autoscaler, 10*time.Second)
+			assert.Equal(t, 5, len(fakes.K8s.Nodes().Items), "the starting node must count once against the cluster allowance")
+		})
+	})
+
+	t.Run("regular scale-up consumes remaining allowance", func(t *testing.T) {
+		testConfig := integration.NewTestConfig().
+			WithOverrides(
+				integration.WithMaxNodesTotal(2),
+			)
+
+		options := testConfig.ResolveOptions()
+		infra := integration.SetupInfrastructure(t)
+		fakes := infra.Fakes
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := test.GetTestContextWithCancel(t)
+			defer synctestutils.TearDown(cancel)
+
+			autoscaler, _, err := integration.DefaultAutoscalingBuilder(options, infra).Build(ctx)
+			assert.NoError(t, err)
+
+			// Configure a single group below minimum size with an unschedulable pod and room for one node.
+			n := test.BuildTestNode("ng1-node-0", 1000, 1000, test.IsReady(true))
+			fakes.CloudProvider.AddNodeGroup("ng1", fakecloudprovider.WithNode(n), fakecloudprovider.WithNGSize(3, 4))
+			fakes.K8s.AddPod(test.BuildScheduledTestPod("p1", 600, 100, n.Name))
+			fakes.K8s.AddPod(test.BuildTestPod("p2", 600, 100, test.MarkUnschedulable()))
+
+			// Regular scale-up adds the second node, so minimum enforcement must not add a third.
+			synctestutils.MustRunOnceAfter(ctx, t, autoscaler, 10*time.Second)
+			assert.Equal(t, 2, len(fakes.K8s.Nodes().Items), "minimum enforcement must account for nodes added by regular scale-up")
+			ng1Size, err := fakes.CloudProvider.GetNodeGroup("ng1").TargetSize(ctx)
+			assert.NoError(t, err)
+			assert.Equal(t, 2, ng1Size)
+		})
+	})
+
+	t.Run("salvo scale-up consumes remaining allowance", func(t *testing.T) {
+		testConfig := integration.NewTestConfig().
+			WithOverrides(
+				integration.WithMaxNodesTotal(4),
+				func(o *config.AutoscalingOptions) {
+					o.SalvoScaleUp = true
+					o.SalvoScaleUpBudget = time.Minute
+				},
+			)
+
+		options := testConfig.ResolveOptions()
+		infra := integration.SetupInfrastructure(t)
+		fakes := infra.Fakes
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := test.GetTestContextWithCancel(t)
+			defer synctestutils.TearDown(cancel)
+
+			autoscaler, _, err := integration.DefaultAutoscalingBuilder(options, infra).Build(ctx)
+			assert.NoError(t, err)
+
+			// Configure two groups with pending pods targeting each, and ng2 below min size.
+			// Two salvo iterations add one node to each group, consuming all remaining cluster capacity.
+			ng1Template := test.BuildTestNode("ng1-template", 1000, 1000, test.IsReady(true), test.WithNodeLabels(map[string]string{"group": "ng1"}))
+			fakes.CloudProvider.AddNodeGroup("ng1", fakecloudprovider.WithNodes(ng1Template, 1), fakecloudprovider.WithNGSize(1, 4))
+			fakes.K8s.AddPod(test.BuildScheduledTestPod("ng1-pod", 600, 100, "ng1-node-0"))
+			pending1 := test.BuildTestPod("pending-1", 600, 100, test.MarkUnschedulable())
+			pending1.Spec.NodeSelector = map[string]string{"group": "ng1"}
+			fakes.K8s.AddPod(pending1)
+
+			ng2Template := test.BuildTestNode("ng2-template", 1000, 1000, test.IsReady(true), test.WithNodeLabels(map[string]string{"group": "ng2"}))
+			fakes.CloudProvider.AddNodeGroup("ng2", fakecloudprovider.WithNodes(ng2Template, 1), fakecloudprovider.WithNGSize(3, 4))
+			fakes.K8s.AddPod(test.BuildScheduledTestPod("ng2-pod", 600, 100, "ng2-node-0"))
+			pending2 := test.BuildTestPod("pending-2", 600, 100, test.MarkUnschedulable())
+			pending2.Spec.NodeSelector = map[string]string{"group": "ng2"}
+			fakes.K8s.AddPod(pending2)
+
+			synctestutils.MustRunOnceAfter(ctx, t, autoscaler, 10*time.Second)
+			assert.Equal(t, 4, len(fakes.K8s.Nodes().Items), "minimum enforcement must account for nodes added across all salvo iterations")
+			ng1Size, err := fakes.CloudProvider.GetNodeGroup("ng1").TargetSize(ctx)
+			assert.NoError(t, err)
+			assert.Equal(t, 2, ng1Size)
+			ng2Size, err := fakes.CloudProvider.GetNodeGroup("ng2").TargetSize(ctx)
+			assert.NoError(t, err)
+			assert.Equal(t, 2, ng2Size)
+		})
+	})
+}
+
 // TestFixNodeGroupSize_ZeroOrMaxNodeScaling verifies that fixNodeGroupSize skips
 // attempting DecreaseTargetSize on ZeroOrMaxNodeScaling node groups when registered
 // nodes mismatch the target size after MaxNodeProvisionTime.

@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaleup/orchestrator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/estimator"
 	ca_processors "sigs.k8s.io/cluster-autoscaler/pkg/processors"
+	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroupset"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
 	"sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
@@ -104,6 +105,7 @@ func (o *WrapperOrchestrator) ScaleUpToNodeGroupMinSize(
 	ctx context.Context,
 	nodes []*apiv1.Node,
 	nodeInfos map[string]*framework.NodeInfo,
+	priorScaleUps []nodegroupset.ScaleUpInfo,
 ) (*status.ScaleUpStatus, errors.AutoscalerError) {
-	return o.podsOrchestrator.ScaleUpToNodeGroupMinSize(ctx, nodes, nodeInfos)
+	return o.podsOrchestrator.ScaleUpToNodeGroupMinSize(ctx, nodes, nodeInfos, priorScaleUps)
 }
