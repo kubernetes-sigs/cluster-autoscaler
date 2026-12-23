@@ -19,15 +19,12 @@ package nodes
 import (
 	"context"
 	"slices"
-	"strconv"
 
-	v1 "k8s.io/api/core/v1"
 	klog "k8s.io/klog/v2"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator"
-	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
-	"sigs.k8s.io/cluster-autoscaler/pkg/utils/annotations"
+	"sigs.k8s.io/cluster-autoscaler/pkg/utils/atomic"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/klogx"
 )
 
@@ -93,10 +90,6 @@ func (p *AtomicResizeFilteringProcessor) FilterUnremovableNodes(ctx context.Cont
 	standardQuota := klogx.NodesLoggingQuota()
 	nodesByGroupID := map[string][]simulator.NodeToBeRemoved{}
 	var atomicGroups []cloudprovider.NodeGroup
-	allNodes, err := allNodes(autoscalingCtx.ClusterSnapshot)
-	if err != nil {
-		logger.Error(err, "Failed to read all nodes from the cluster snapshot for filtering unremovable nodes")
-	}
 
 	for _, node := range candidates {
 		nodeGroup, err := autoscalingCtx.CloudProvider.NodeGroupForNode(ctx, node.Node)
@@ -130,11 +123,35 @@ func (p *AtomicResizeFilteringProcessor) FilterUnremovableNodes(ctx context.Cont
 	}
 	klogx.V(2).Over(atomicQuota).Infof("Considering %d other nodes for atomic scale down", -atomicQuota.Left())
 	klogx.V(2).Over(standardQuota).Infof("Considering %d other nodes for standard scale down", -atomicQuota.Left())
+	// Target sizes by node group ID. Node groups whose target size couldn't be read are left out.
+	targetSizes := make(map[string]int, len(atomicGroups))
+	// Node groups with fewer candidates than their target size, that need registered node count.
+	var groupsToCount []cloudprovider.NodeGroup
 	for _, nodeGroup := range atomicGroups {
-		consideredNodes := nodesByGroupID[nodeGroup.Id()]
 		ngSize, err := nodeGroup.TargetSize(ctx)
 		if err != nil {
 			logger.Error(err, "Nodes from group will not scale down, failed to get target size", "nodeGroupId", nodeGroup.Id())
+			continue
+		}
+		targetSizes[nodeGroup.Id()] = ngSize
+		if ngSize != len(nodesByGroupID[nodeGroup.Id()]) {
+			groupsToCount = append(groupsToCount, nodeGroup)
+		}
+	}
+	var registeredCounts map[string]int
+	if len(groupsToCount) > 0 {
+		var err error
+		registeredCounts, err = atomic.CountRegisteredNodesPerGroup(ctx, autoscalingCtx.AllNodeLister(), groupsToCount)
+		if err != nil {
+			logger.Error(err, "Failed to count registered nodes for atomic node groups")
+		}
+	}
+	// The registered nodes are counted for all node groups at once, so the decision is made in a
+	// separate pass over atomicGroups, to keep the removable node groups ordered by their first candidate.
+	for _, nodeGroup := range atomicGroups {
+		consideredNodes := nodesByGroupID[nodeGroup.Id()]
+		ngSize, found := targetSizes[nodeGroup.Id()]
+		if !found {
 			for _, node := range consideredNodes {
 				unremovableNodes = append(unremovableNodes, simulator.UnremovableNode{Node: node.Node, Reason: simulator.UnexpectedError})
 			}
@@ -143,17 +160,17 @@ func (p *AtomicResizeFilteringProcessor) FilterUnremovableNodes(ctx context.Cont
 		if ngSize == len(consideredNodes) {
 			logger.V(2).Info("Scheduling atomic scale down for all nodes from node group", "nodesCount", len(consideredNodes), "nodeGroupId", nodeGroup.Id())
 			nodesToBeRemoved = append(nodesToBeRemoved, consideredNodes...)
-		} else {
-			registeredNodes, err := p.getAllRegisteredNodesForNodeGroup(ctx, nodeGroup, allNodes)
-			if err != nil {
-				logger.Error(err, "Failed to get registered nodes for node group", "nodeGroupId", nodeGroup.Id())
-				unremovableNodes = p.atomicScaleDownFailed(ctx, consideredNodes, ngSize, unremovableNodes, nodeGroup)
-			} else if len(registeredNodes) == len(consideredNodes) {
-				logger.V(2).Info("Scheduling atomic scale down for all registered nodes from node group", "nodesCount", len(consideredNodes), "nodeGroupId", nodeGroup.Id())
-				nodesToBeRemoved = append(nodesToBeRemoved, consideredNodes...)
-			} else {
-				unremovableNodes = p.atomicScaleDownFailed(ctx, consideredNodes, len(registeredNodes), unremovableNodes, nodeGroup)
-			}
+			continue
+		}
+		registeredCount, found := registeredCounts[nodeGroup.Id()]
+		switch {
+		case !found:
+			unremovableNodes = p.atomicScaleDownFailed(ctx, consideredNodes, ngSize, unremovableNodes, nodeGroup)
+		case registeredCount == len(consideredNodes):
+			logger.V(2).Info("Scheduling atomic scale down for all registered nodes from node group", "nodesCount", len(consideredNodes), "nodeGroupId", nodeGroup.Id())
+			nodesToBeRemoved = append(nodesToBeRemoved, consideredNodes...)
+		default:
+			unremovableNodes = p.atomicScaleDownFailed(ctx, consideredNodes, registeredCount, unremovableNodes, nodeGroup)
 		}
 	}
 	return nodesToBeRemoved, unremovableNodes
@@ -167,42 +184,6 @@ func (p *AtomicResizeFilteringProcessor) atomicScaleDownFailed(ctx context.Conte
 		unremovableNodes = append(unremovableNodes, simulator.UnremovableNode{Node: node.Node, Reason: simulator.AtomicScaleDownFailed})
 	}
 	return unremovableNodes
-}
-
-func allNodes(s clustersnapshot.ClusterSnapshot) ([]*v1.Node, error) {
-	nodeInfos, err := s.ListNodeInfos()
-	if err != nil {
-		// This should never happen, List() returns err only because scheduler interface requires it.
-		return nil, err
-	}
-	nodes := make([]*v1.Node, len(nodeInfos))
-	for i, ni := range nodeInfos {
-		nodes[i] = ni.Node()
-	}
-	return nodes, nil
-}
-
-func (p *AtomicResizeFilteringProcessor) getAllRegisteredNodesForNodeGroup(ctx context.Context, nodeGroup cloudprovider.NodeGroup, allNodes []*v1.Node) ([]*v1.Node, error) {
-	allNodesInNodeGroup, err := nodeGroup.Nodes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	nodeByNodeName := map[string]cloudprovider.Instance{}
-	for _, node := range allNodesInNodeGroup {
-		nodeByNodeName[node.Id] = node
-	}
-	var registeredNodesForNodeGroup []*v1.Node
-	for _, node := range allNodes {
-		if val, ok := node.Annotations[annotations.NodeUpcomingAnnotation]; ok {
-			if res, ok := strconv.ParseBool(val); ok == nil && res {
-				continue
-			}
-		}
-		if _, ok := nodeByNodeName[node.Spec.ProviderID]; ok {
-			registeredNodesForNodeGroup = append(registeredNodesForNodeGroup, node)
-		}
-	}
-	return registeredNodesForNodeGroup, nil
 }
 
 // CleanUp is called at CA termination

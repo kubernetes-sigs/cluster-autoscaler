@@ -18,6 +18,8 @@ package eligibility
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
@@ -27,6 +29,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/utilization"
+	"sigs.k8s.io/cluster-autoscaler/pkg/utils/atomic"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/klogx"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -104,7 +107,112 @@ func (c *Checker) FilterOutUnremovable(ctx context.Context, autoscalingCtx *ca_c
 	if skipped > 0 {
 		logger.V(1).Info("Scale-down calculation: ignoring unremovable nodes", "nodesCount", skipped, "timeout", autoscalingCtx.UnremovableNodeRecheckTimeout)
 	}
+
+	currentlyUnneededNodeNames, atomicIneligible := c.filterIncompleteAtomicNodeGroups(ctx, autoscalingCtx, currentlyUnneededNodeNames)
+	ineligible = append(ineligible, atomicIneligible...)
+
 	return currentlyUnneededNodeNames, utilizationMap, ineligible
+}
+
+// filterIncompleteAtomicNodeGroups identifies atomic node groups in currentlyUnneededNodeNames.
+// An atomic node group can be atomically scaled down only if it is complete: its unneeded
+// candidates are as many as its target size, or they are all its registered nodes and either
+// outnumber the target size or the node group has AllowNonAtomicScaleUpToMax set. Incomplete
+// atomic node groups are filtered out of simulation, and returned as ineligible with
+// Reason: simulator.AtomicScaleDownFailed.
+func (c *Checker) filterIncompleteAtomicNodeGroups(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, nodeNames []string) ([]string, []*simulator.UnremovableNode) {
+	logger := klog.FromContext(ctx)
+	atomicGroupNodes := make(map[string][]string)
+	atomicGroupObj := make(map[string]cloudprovider.NodeGroup)
+	nodeNameToNode := make(map[string]*apiv1.Node)
+
+	for _, nodeName := range nodeNames {
+		nodeInfo, err := autoscalingCtx.ClusterSnapshot.GetNodeInfo(nodeName)
+		if err != nil || nodeInfo == nil || nodeInfo.Node() == nil {
+			continue
+		}
+		node := nodeInfo.Node()
+		nodeNameToNode[nodeName] = node
+		nodeGroup, isAtomic := atomic.IsAtomicNodeGroup(ctx, autoscalingCtx, node)
+		if isAtomic && nodeGroup != nil {
+			ngID := nodeGroup.Id()
+			atomicGroupNodes[ngID] = append(atomicGroupNodes[ngID], nodeName)
+			atomicGroupObj[ngID] = nodeGroup
+		}
+	}
+
+	if len(atomicGroupNodes) == 0 {
+		return nodeNames, nil
+	}
+
+	filteredOutNodes := make(map[string]bool)
+	var ineligible []*simulator.UnremovableNode
+	filterOut := func(nodeNames []string, reason simulator.UnremovableReason) {
+		for _, nodeName := range nodeNames {
+			filteredOutNodes[nodeName] = true
+			if node, ok := nodeNameToNode[nodeName]; ok {
+				ineligible = append(ineligible, &simulator.UnremovableNode{
+					Node:   node,
+					Reason: reason,
+				})
+			}
+		}
+	}
+
+	targetSizes := make(map[string]int, len(atomicGroupNodes))
+	// Node groups with a number of unneeded candidates different from their target size, that need registered node count.
+	var groupsToCount []cloudprovider.NodeGroup
+	for _, ngID := range slices.Sorted(maps.Keys(atomicGroupNodes)) {
+		ng := atomicGroupObj[ngID]
+		targetSize, err := ng.TargetSize(ctx)
+		if err != nil {
+			logger.Error(err, "Failed to get target size for atomic node group. Filtering out from scale down simulation.", "nodeGroupId", ng.Id())
+			filterOut(atomicGroupNodes[ngID], simulator.UnexpectedError)
+			continue
+		}
+		targetSizes[ngID] = targetSize
+		if len(atomicGroupNodes[ngID]) != targetSize {
+			groupsToCount = append(groupsToCount, ng)
+		}
+	}
+	var registeredCounts map[string]int
+	if len(groupsToCount) > 0 {
+		var err error
+		registeredCounts, err = atomic.CountRegisteredNodesPerGroup(ctx, autoscalingCtx.AllNodeLister(), groupsToCount)
+		if err != nil {
+			logger.Error(err, "Failed to count registered nodes for atomic node groups")
+		}
+	}
+
+	for _, ng := range groupsToCount {
+		ngID := ng.Id()
+		unneededNodes := atomicGroupNodes[ngID]
+		targetSize := targetSizes[ngID]
+		if registeredCount, found := registeredCounts[ngID]; found && len(unneededNodes) == registeredCount {
+			// All registered nodes are unneeded. That's enough if there are more of them than the target size.
+			// With AllowNonAtomicScaleUpToMax it's also enough if there are fewer of them: partially failed
+			// scale-ups are intentionally not cleaned up, so the registered node count may permanently
+			// stay below the target size.
+			if len(unneededNodes) > targetSize || atomic.AllowsNonAtomicScaleUpToMax(ctx, autoscalingCtx, ng) {
+				continue
+			}
+		}
+		logger.V(2).Info("Atomic node group has some unremovable nodes. Filtering out from scale down simulation.", "nodeGroupId", ng.Id(), "ngUnneededNodesCount", len(unneededNodes), "ngTargetSize", targetSize)
+		filterOut(unneededNodes, simulator.AtomicScaleDownFailed)
+	}
+
+	if len(filteredOutNodes) == 0 {
+		return nodeNames, nil
+	}
+
+	filteredNodeNames := make([]string, 0, len(nodeNames)-len(filteredOutNodes))
+	for _, nodeName := range nodeNames {
+		if !filteredOutNodes[nodeName] {
+			filteredNodeNames = append(filteredNodeNames, nodeName)
+		}
+	}
+
+	return filteredNodeNames, ineligible
 }
 
 func (c *Checker) unremovableReasonAndNodeUtilization(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, timestamp time.Time, nodeInfo *framework.NodeInfo, utilLogsQuota *klogx.Quota) (simulator.UnremovableReason, *utilization.Info) {
