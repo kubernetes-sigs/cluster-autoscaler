@@ -36,12 +36,10 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroups/asyncnodegroups"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/framework"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/backoff"
-	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/taints"
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/sets"
 
 	klog "k8s.io/klog/v2"
 )
@@ -472,7 +470,7 @@ func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1
 func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context, nodes []*apiv1.Node,
 	cloudProviderNodeInstances map[string][]cloudprovider.Instance, currentTime time.Time, targetSizes map[string]int) []failedScaleUp {
 	cloudProviderNodesRemoved := csr.getCloudProviderDeletedNodes(ctx, nodes)
-	notRegistered := getNotRegisteredNodes(nodes, cloudProviderNodeInstances, currentTime)
+	notRegistered := findNotRegisteredNodes(nodes, cloudProviderNodeInstances, currentTime)
 
 	csr.Lock()
 	defer csr.Unlock()
@@ -721,64 +719,31 @@ type Readiness = observer.Readiness
 
 func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, currentTime time.Time) {
 	logger := klog.FromContext(ctx)
-	perNodeGroup := make(map[string]Readiness)
-	total := Readiness{Time: currentTime}
-	defaultMaxNodeStartupTime := csr.config.MaxNodeStartupTime
-	if defaultMaxNodeStartupTime <= 0 {
-		defaultMaxNodeStartupTime = MaxNodeStartupTime
-	}
-	update := func(current Readiness, node *apiv1.Node, nr kube_util.NodeReadiness) Readiness {
-		maxNodeStartupTime := defaultMaxNodeStartupTime
-		nodeGroup, errNg := csr.cloudProvider.NodeGroupForNode(ctx, node)
-		if errNg == nil && nodeGroup != nil {
-			if startupTime, err := csr.nodeGroupConfigProcessor.GetMaxNodeStartupTime(ctx, nodeGroup); err == nil {
-				maxNodeStartupTime = startupTime
-			}
-		}
-		logger.V(5).Info("Node: using maxNodeStartupTime", "nodeName", node.Name, "maxNodeStartupTime", maxNodeStartupTime)
-		current.Registered = append(current.Registered, node.Name)
-		_, isDeleted := csr.deletedNodes[node.Name]
-		switch classifyRegisteredNode(node, registeredNodeClassificationInput{
-			readiness:          nr,
-			isDeleted:          isDeleted,
-			maxNodeStartupTime: maxNodeStartupTime,
-			now:                currentTime,
-		}) {
-		case registeredDeleted:
-			current.Deleted = append(current.Deleted, node.Name)
-		case registeredSuspended:
-			current.Suspended = append(current.Suspended, node.Name)
-		case registeredReady:
-			current.Ready = append(current.Ready, node.Name)
-		case registeredNotStarted:
-			current.NotStarted = append(current.NotStarted, node.Name)
-		case registeredUnready:
-			current.Unready = append(current.Unready, node.Name)
-			if nr.Reason == kube_util.ResourceUnready {
-				current.ResourceUnready = append(current.ResourceUnready, node.Name)
-			}
-		}
-		return current
-	}
-
+	nodeGroupIDByNodeName := make(map[string]string, len(csr.nodes))
+	maxNodeStartupTime := make(map[string]time.Duration)
+	startupLookupDone := make(map[string]struct{})
 	for _, node := range csr.nodes {
 		nodeGroup, errNg := csr.cloudProvider.NodeGroupForNode(ctx, node)
-		nr, errReady := kube_util.GetNodeReadiness(node)
-
-		// Node is most likely not autoscaled, however check the errors.
-		if nodeGroup == nil {
-			if errNg != nil {
-				logger.Info("Failed to get nodegroup for node", "nodeName", node.Name, "err", errNg)
-			}
-			if errReady != nil {
-				logger.Info("Failed to get readiness info for node", "nodeName", node.Name, "err", errReady)
-			}
-		} else {
-			perNodeGroup[nodeGroup.Id()] = update(perNodeGroup[nodeGroup.Id()], node, nr)
+		if errNg != nil {
+			logger.Info("Failed to get nodegroup for node", "nodeName", node.Name, "err", errNg)
+			continue
 		}
-		total = update(total, node, nr)
+		if nodeGroup == nil {
+			continue
+		}
+		ngID := nodeGroup.Id()
+		nodeGroupIDByNodeName[node.Name] = ngID
+		if _, done := startupLookupDone[ngID]; !done {
+			startupLookupDone[ngID] = struct{}{}
+			if startupTime, err := csr.nodeGroupConfigProcessor.GetMaxNodeStartupTime(ctx, nodeGroup); err == nil {
+				maxNodeStartupTime[ngID] = startupTime
+			}
+		}
 	}
 
+	unregGroupIDByName := make(map[string]string, len(csr.unregisteredNodes))
+	maxNodeProvisionTime := make(map[string]time.Duration)
+	provisionLookupDone := make(map[string]struct{})
 	for _, unregistered := range csr.unregisteredNodes {
 		nodeGroup, errNg := csr.cloudProvider.NodeGroupForNode(ctx, unregistered.Node)
 		if errNg != nil {
@@ -789,29 +754,31 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 			logger.Info("Nodegroup is nil for node", "nodeName", unregistered.Node.Name)
 			continue
 		}
-		perNgCopy := perNodeGroup[nodeGroup.Id()]
-		maxNodeProvisionTime, err := csr.MaxNodeProvisionTime(ctx, nodeGroup)
-		if err != nil {
-			logger.Info("Failed to get maxNodeProvisionTime for node in node group", "nodeName", unregistered.Node.Name, "nodeGroupId", nodeGroup.Id(), "err", err)
-			continue
+		ngID := nodeGroup.Id()
+		if _, done := provisionLookupDone[ngID]; !done {
+			provisionLookupDone[ngID] = struct{}{}
+			if provisionTime, err := csr.MaxNodeProvisionTime(ctx, nodeGroup); err != nil {
+				logger.Info("Failed to get maxNodeProvisionTime for node in node group", "nodeName", unregistered.Node.Name, "nodeGroupId", ngID, "err", err)
+			} else {
+				maxNodeProvisionTime[ngID] = provisionTime
+			}
 		}
-		if unregistered.UnregisteredSince.Add(maxNodeProvisionTime).Before(currentTime) {
-			perNgCopy.LongUnregistered = append(perNgCopy.LongUnregistered, unregistered.Node.Name)
-			total.LongUnregistered = append(total.LongUnregistered, unregistered.Node.Name)
-		} else {
-			perNgCopy.Unregistered = append(perNgCopy.Unregistered, unregistered.Node.Name)
-			total.Unregistered = append(total.Unregistered, unregistered.Node.Name)
+		if _, ok := maxNodeProvisionTime[ngID]; ok {
+			unregGroupIDByName[unregistered.Node.Name] = ngID
 		}
-		perNodeGroup[nodeGroup.Id()] = perNgCopy
-	}
-	if len(total.LongUnregistered) > 0 {
-		logger.V(3).Info("Found longUnregistered Nodes", "nodesCount", len(total.LongUnregistered))
 	}
 
-	for ngId, ngReadiness := range perNodeGroup {
-		ngReadiness.Time = currentTime
-		perNodeGroup[ngId] = ngReadiness
-	}
+	perNodeGroup, total := classifyNodes(ctx, nodeReadinessInput{
+		nodes:                     csr.nodes,
+		unregisteredNodes:         csr.unregisteredNodes,
+		deletedNodes:              csr.deletedNodes,
+		defaultMaxNodeStartupTime: csr.config.MaxNodeStartupTime,
+		now:                       currentTime,
+		nodeGroupIDByNodeName:     nodeGroupIDByNodeName,
+		maxNodeStartupTime:        maxNodeStartupTime,
+		unregGroupIDByName:        unregGroupIDByName,
+		maxNodeProvisionTime:      maxNodeProvisionTime,
+	})
 	csr.perNodeGroupReadiness = perNodeGroup
 	csr.totalReadiness = total
 }
@@ -1218,32 +1185,6 @@ func (csr *ClusterStateRegistry) getCloudProviderNodeInstances(ctx context.Conte
 		}
 	}
 	return csr.cloudProviderNodeInstancesCache.GetCloudProviderNodeInstances(ctx)
-}
-
-// Calculates which of the existing cloud provider nodes are not yet registered in Kubernetes.
-// As we are expecting for those instances to be Ready soon (O(~minutes)), to speed up the scaling process,
-// we are injecting a temporary, fake nodes to continue scaling based on in-memory cluster state.
-func getNotRegisteredNodes(allNodes []*apiv1.Node, cloudProviderNodeInstances map[string][]cloudprovider.Instance, time time.Time) []UnregisteredNode {
-	registered := sets.NewString()
-	for _, node := range allNodes {
-		registered.Insert(node.Spec.ProviderID)
-	}
-	notRegistered := make([]UnregisteredNode, 0)
-	for _, instances := range cloudProviderNodeInstances {
-		for _, instance := range instances {
-			if !registered.Has(instance.Id) && expectedToRegister(instance) {
-				notRegistered = append(notRegistered, UnregisteredNode{
-					Node:              FakeNode(instance, cloudprovider.FakeNodeUnregistered),
-					UnregisteredSince: time,
-				})
-			}
-		}
-	}
-	return notRegistered
-}
-
-func expectedToRegister(instance cloudprovider.Instance) bool {
-	return instance.Status == nil || (instance.Status.State != cloudprovider.InstanceDeleting && instance.Status.ErrorInfo == nil)
 }
 
 // Calculates which of the registered nodes in Kubernetes that do not exist in cloud provider.
