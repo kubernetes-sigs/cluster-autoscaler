@@ -115,7 +115,8 @@ func (bp *ScaleDownBudgetProcessor) CropNodes(ctx context.Context, as scaledown.
 			logger.Error(err, "Failed to get registered nodes for node group", "nodeGroupId", bucket.Group.Id())
 		}
 		currentSize := len(registeredNodes)
-		if len(bucket.Nodes) == currentSize {
+		// The empty and the drain nodes of the group are deleted in one batch, so they are counted together.
+		if len(bucket.Nodes)+len(drainNodes) == currentSize {
 			bucket.BatchSize = currentSize
 		}
 
