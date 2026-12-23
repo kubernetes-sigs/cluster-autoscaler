@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package translators
+package reconciler
 
 import (
 	"context"
@@ -26,7 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	apiv1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer"
@@ -41,7 +41,7 @@ var errBufferNotActive = errors.New("capacity buffer is no longer active")
 // ensureManagedPodTemplate creates or updates the UID-named managed PodTemplate for buffer.
 // It returns errBufferNotActive when an existing PodTemplate is not owned by buffer and the
 // live CapacityBuffer is deleting, gone, or replaced by a different UID.
-func ensureManagedPodTemplate(ctx context.Context, client *cbclient.CapacityBufferClient, buffer *apiv1.CapacityBuffer, spec *corev1.PodTemplateSpec) (*corev1.PodTemplate, error) {
+func ensureManagedPodTemplate(ctx context.Context, client *cbclient.CapacityBufferClient, buffer *v1beta1.CapacityBuffer, spec *corev1.PodTemplateSpec) (*corev1.PodTemplate, error) {
 	target := podTemplateFromSpec(spec, buffer)
 	existing, err := client.GetPodTemplate(buffer.Namespace, target.Name)
 	if err != nil {
@@ -69,7 +69,7 @@ func ensureManagedPodTemplate(ctx context.Context, client *cbclient.CapacityBuff
 // holds the "orphan" finalizer, which can arrive on podTemplateInformer before bufferInformer
 // observes DeletionTimestamp. Returns errBufferNotActive when the live buffer is deleting,
 // gone, or replaced by a different UID.
-func verifyCanAdoptManagedPodTemplate(ctx context.Context, client *cbclient.CapacityBufferClient, buffer *apiv1.CapacityBuffer, existing *corev1.PodTemplate) error {
+func verifyCanAdoptManagedPodTemplate(ctx context.Context, client *cbclient.CapacityBufferClient, buffer *v1beta1.CapacityBuffer, existing *corev1.PodTemplate) error {
 	existingController := metav1.GetControllerOfNoCopy(existing)
 	if existingController != nil && existingController.UID == buffer.UID {
 		return nil
@@ -90,7 +90,7 @@ func verifyCanAdoptManagedPodTemplate(ctx context.Context, client *cbclient.Capa
 	return nil
 }
 
-func podTemplateFromSpec(pts *corev1.PodTemplateSpec, buffer *apiv1.CapacityBuffer) *corev1.PodTemplate {
+func podTemplateFromSpec(pts *corev1.PodTemplateSpec, buffer *v1beta1.CapacityBuffer) *corev1.PodTemplate {
 	return &corev1.PodTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      common.ManagedPodTemplateName(buffer.UID),
@@ -115,7 +115,7 @@ func podTemplateFromSpec(pts *corev1.PodTemplateSpec, buffer *apiv1.CapacityBuff
 	}
 }
 
-func getPodTemplateSpecFromPod(pod *corev1.Pod) *corev1.PodTemplateSpec {
+func podTemplateSpecFromPod(pod *corev1.Pod) *corev1.PodTemplateSpec {
 	p := pod.DeepCopy()
 	cleanUpServiceAccountVolume(p)
 	return &corev1.PodTemplateSpec{

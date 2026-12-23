@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package translators
+package reconciler
 
 import (
 	"errors"
@@ -24,11 +24,10 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	apiv1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
+	"k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	buffersfake "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned/fake"
 	fakeclient "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -43,7 +42,7 @@ func TestPodTemplateFromSpec(t *testing.T) {
 	testCases := []struct {
 		name   string
 		pts    *corev1.PodTemplateSpec
-		buffer *apiv1.CapacityBuffer
+		buffer *v1beta1.CapacityBuffer
 		want   *corev1.PodTemplate
 	}{
 		{
@@ -57,7 +56,7 @@ func TestPodTemplateFromSpec(t *testing.T) {
 					Containers: []corev1.Container{{Name: "c1"}},
 				},
 			},
-			buffer: &apiv1.CapacityBuffer{
+			buffer: &v1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-buffer",
 					Namespace: "test-ns",
@@ -99,7 +98,7 @@ func TestPodTemplateFromSpec(t *testing.T) {
 					Containers: []corev1.Container{{Name: "c1"}},
 				},
 			},
-			buffer: &apiv1.CapacityBuffer{
+			buffer: &v1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      longBufferName,
 					Namespace: "test-ns",
@@ -142,7 +141,7 @@ func TestPodTemplateFromSpec(t *testing.T) {
 	}
 }
 
-func TestGetPodTemplateSpecFromPod(t *testing.T) {
+func TestPodTemplateSpecFromPod(t *testing.T) {
 	testCases := []struct {
 		name string
 		pod  *corev1.Pod
@@ -233,17 +232,19 @@ func TestGetPodTemplateSpecFromPod(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := getPodTemplateSpecFromPod(tc.pod)
-			assert.Equal(t, tc.want, got)
+			got := podTemplateSpecFromPod(tc.pod)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("podTemplateSpecFromPod() diff (-want +got):\n%s", diff)
+			}
 		})
 	}
 }
 
-func newManagedPodTemplateFixture(t *testing.T) (*apiv1.CapacityBuffer, *corev1.PodTemplateSpec, *corev1.PodTemplate, *corev1.PodTemplate) {
+func newManagedPodTemplateFixture(t *testing.T) (*v1beta1.CapacityBuffer, *corev1.PodTemplateSpec, *corev1.PodTemplate, *corev1.PodTemplate) {
 	t.Helper()
 	buffer := testutil.NewBuffer(
 		testutil.WithName("b1"),
-		testutil.WithUID[*apiv1.CapacityBuffer]("uid-1"),
+		testutil.WithUID[*v1beta1.CapacityBuffer]("uid-1"),
 	)
 	spec := &corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
@@ -263,9 +264,9 @@ func TestEnsureManagedPodTemplate_CreatesWhenNotFound(t *testing.T) {
 	buffer, spec, desired, _ := newManagedPodTemplateFixture(t)
 	fakeBufs := buffersfake.NewSimpleClientset(buffer.DeepCopy())
 	fakeK8s := fakeclient.NewSimpleClientset()
-	cbClient, err := cbclient.NewCapacityBufferClientFromClients(fakeBufs, fakeK8s, nil, nil)
+	cbClient, err := cbclient.NewCapacityBufferClient(fakeBufs, fakeK8s, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("NewCapacityBufferClientFromClients() unexpected error: %v", err)
+		t.Fatalf("NewCapacityBufferClient() unexpected error: %v", err)
 	}
 
 	got, err := ensureManagedPodTemplate(t.Context(), cbClient, buffer, spec)
@@ -284,9 +285,9 @@ func TestEnsureManagedPodTemplate_SkipsUpdateWhenUnchanged(t *testing.T) {
 	buffer, spec, desired, _ := newManagedPodTemplateFixture(t)
 	fakeBufs := buffersfake.NewSimpleClientset(buffer.DeepCopy())
 	fakeK8s := fakeclient.NewSimpleClientset(desired.DeepCopy())
-	cbClient, err := cbclient.NewCapacityBufferClientFromClients(fakeBufs, fakeK8s, nil, nil)
+	cbClient, err := cbclient.NewCapacityBufferClient(fakeBufs, fakeK8s, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("NewCapacityBufferClientFromClients() unexpected error: %v", err)
+		t.Fatalf("NewCapacityBufferClient() unexpected error: %v", err)
 	}
 	fakeK8s.ClearActions()
 	fakeBufs.ClearActions()
@@ -314,9 +315,9 @@ func TestEnsureManagedPodTemplate_RestoresMissingOwnerReferences(t *testing.T) {
 	buffer, spec, desired, unowned := newManagedPodTemplateFixture(t)
 	fakeBufs := buffersfake.NewSimpleClientset(buffer.DeepCopy())
 	fakeK8s := fakeclient.NewSimpleClientset(unowned)
-	cbClient, err := cbclient.NewCapacityBufferClientFromClients(fakeBufs, fakeK8s, nil, nil)
+	cbClient, err := cbclient.NewCapacityBufferClient(fakeBufs, fakeK8s, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("NewCapacityBufferClientFromClients() unexpected error: %v", err)
+		t.Fatalf("NewCapacityBufferClient() unexpected error: %v", err)
 	}
 
 	got, err := ensureManagedPodTemplate(t.Context(), cbClient, buffer, spec)
@@ -341,9 +342,9 @@ func TestEnsureManagedPodTemplate_AdoptsActiveBufferAndPreservesMetadata(t *test
 
 	fakeBufs := buffersfake.NewSimpleClientset(buffer.DeepCopy())
 	fakeK8s := fakeclient.NewSimpleClientset(existing)
-	cbClient, err := cbclient.NewCapacityBufferClientFromClients(fakeBufs, fakeK8s, nil, nil)
+	cbClient, err := cbclient.NewCapacityBufferClient(fakeBufs, fakeK8s, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("NewCapacityBufferClientFromClients() unexpected error: %v", err)
+		t.Fatalf("NewCapacityBufferClient() unexpected error: %v", err)
 	}
 
 	got, err := ensureManagedPodTemplate(t.Context(), cbClient, buffer, spec)
@@ -379,8 +380,8 @@ func TestEnsureManagedPodTemplate_SkipsWhenLiveBufferInactive(t *testing.T) {
 			bufObjs: []runtime.Object{
 				testutil.NewBuffer(
 					testutil.WithName("b1"),
-					testutil.WithUID[*apiv1.CapacityBuffer]("uid-1"),
-					func(b *apiv1.CapacityBuffer) { b.DeletionTimestamp = &now },
+					testutil.WithUID[*v1beta1.CapacityBuffer]("uid-1"),
+					func(b *v1beta1.CapacityBuffer) { b.DeletionTimestamp = &now },
 				),
 			},
 		},
@@ -393,7 +394,7 @@ func TestEnsureManagedPodTemplate_SkipsWhenLiveBufferInactive(t *testing.T) {
 			bufObjs: []runtime.Object{
 				testutil.NewBuffer(
 					testutil.WithName("b1"),
-					testutil.WithUID[*apiv1.CapacityBuffer]("uid-2"),
+					testutil.WithUID[*v1beta1.CapacityBuffer]("uid-2"),
 				),
 			},
 		},
@@ -403,9 +404,9 @@ func TestEnsureManagedPodTemplate_SkipsWhenLiveBufferInactive(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeK8s := fakeclient.NewSimpleClientset(unowned.DeepCopy())
 			fakeBufs := buffersfake.NewSimpleClientset(tc.bufObjs...)
-			cbClient, err := cbclient.NewCapacityBufferClientFromClients(fakeBufs, fakeK8s, nil, nil)
+			cbClient, err := cbclient.NewCapacityBufferClient(fakeBufs, fakeK8s, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 			if err != nil {
-				t.Fatalf("NewCapacityBufferClientFromClients() unexpected error: %v", err)
+				t.Fatalf("NewCapacityBufferClient() unexpected error: %v", err)
 			}
 			fakeK8s.ClearActions()
 
@@ -426,9 +427,9 @@ func TestEnsureManagedPodTemplate_ReturnsErrorOnLiveBufferGetFailure(t *testing.
 	buffer, spec, _, unowned := newManagedPodTemplateFixture(t)
 	fakeK8s := fakeclient.NewSimpleClientset(unowned)
 	fakeBufs := buffersfake.NewSimpleClientset(buffer.DeepCopy())
-	cbClient, err := cbclient.NewCapacityBufferClientFromClients(fakeBufs, fakeK8s, nil, nil)
+	cbClient, err := cbclient.NewCapacityBufferClient(fakeBufs, fakeK8s, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("NewCapacityBufferClientFromClients() unexpected error: %v", err)
+		t.Fatalf("NewCapacityBufferClient() unexpected error: %v", err)
 	}
 	fakeBufs.PrependReactor("get", "capacitybuffers", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, fmt.Errorf("apiserver unavailable")
