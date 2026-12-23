@@ -1112,6 +1112,34 @@ func markFailedGroupsAsUnschedulable(egs []*equivalence.PodGroup, failedGroups m
 	return egs
 }
 
+// markRejectedGroupsAsUnschedulable removes rejected candidate node groups from
+// eg.SchedulableGroups so later markAllGroupsAsUnschedulable or
+// markFailedGroupsAsUnschedulable passes preserve these rejection reasons and
+// evaluate schedulability against only remaining viable groups.
+func markRejectedGroupsAsUnschedulable(egs []*equivalence.PodGroup, rejectedGroups map[string]status.Reasons) {
+	for _, eg := range egs {
+		if !eg.Schedulable || len(eg.SchedulableGroups) == 0 {
+			continue
+		}
+
+		eg.SchedulableGroups = slices.DeleteFunc(eg.SchedulableGroups, func(sg string) bool {
+			reason := rejectedGroups[sg]
+			if reason == nil {
+				return false
+			}
+			if eg.SchedulingErrors == nil {
+				eg.SchedulingErrors = make(map[string]status.Reasons)
+			}
+			eg.SchedulingErrors[sg] = reason
+			return true
+		})
+
+		if len(eg.SchedulableGroups) == 0 {
+			eg.Schedulable = false
+		}
+	}
+}
+
 func (o *ScaleUpOrchestrator) buildFailedGroupsMap(failedNodeGroups []cloudprovider.NodeGroup, scaleUpInfos []nodegroupset.ScaleUpInfo) map[string]bool {
 	failedGroupsMap := make(map[string]bool)
 	for _, ng := range failedNodeGroups {
@@ -1192,14 +1220,20 @@ func (o *ScaleUpOrchestrator) prepareScaleUp(ctx context.Context, args scaleUpCt
 	var options []expander.Option
 	schedulablePodGroups := args.schedulablePodGroups
 
+	rejectedGroups := map[string]status.Reasons{}
+
 	for _, nodeGroup := range args.validNodeGroups {
 		option := o.computeExpansionOption(ctx, nodeGroup, schedulablePodGroups, args.nodeInfos, len(args.nodes), args.now, args.allOrNothing)
 		o.processors.BinpackingLimiter.MarkProcessed(o.autoscalingCtx, nodeGroup.Id())
 
 		if len(option.Pods) == 0 || option.NodeCount == 0 {
 			logger.V(4).Info("No pod can fit to node group", "nodeGroupId", nodeGroup.Id())
+			if podGroups, _ := schedulablePodGroups.Get(ctx, nodeGroup.Id()); len(podGroups) > 0 {
+				rejectedGroups[nodeGroup.Id()] = NoScaleUpOptionsAvailableReason
+			}
 		} else if args.allOrNothing && len(option.Pods) < len(args.unschedulablePods) {
 			logger.V(4).Info("Some pods can't fit to node group, giving up due to all-or-nothing scale-up strategy", "nodeGroupId", nodeGroup.Id())
+			rejectedGroups[nodeGroup.Id()] = AllOrNothingReason
 		} else {
 			options = append(options, option)
 		}
@@ -1214,6 +1248,15 @@ func (o *ScaleUpOrchestrator) prepareScaleUp(ctx context.Context, args scaleUpCt
 	metrics.ObserveSchedulablePodGroupsEvaluations(schedulablePodGroups.evaluations)
 	if notReached := schedulablePodGroups.notReached(); notReached > 0 {
 		logger.V(1).Info("Some node groups were not evaluated during binpacking", "evaluatedNodeGroups", schedulablePodGroups.evaluations, "notReachedNodeGroups", notReached)
+	}
+
+	if len(rejectedGroups) > 0 {
+		markRejectedGroupsAsUnschedulable(args.podEquivalenceGroups, rejectedGroups)
+		// Keep rejected groups out of subsequent similar-node-group balancing
+		// so balanceScaleUps cannot scale a group marked rejected above.
+		for id := range rejectedGroups {
+			schedulablePodGroups.Delete(id)
+		}
 	}
 
 	if len(options) == 0 {
