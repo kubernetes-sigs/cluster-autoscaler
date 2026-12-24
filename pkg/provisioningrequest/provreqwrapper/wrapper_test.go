@@ -139,4 +139,16 @@ func TestProvisioningRequestWrapper(t *testing.T) {
 	podSets, err := wrappedBetaPRMissingPodTemplates.PodSets()
 	assert.Nil(t, podSets)
 	assert.EqualError(t, err, "missing pod templates, 1 pod templates were referenced, 1 templates were missing: name-pod-template-beta")
+
+	// Set a detail and verify copy-on-write does not mutate the previous map.
+	prevDetails := wrappedBetaPR.Status.ProvisioningClassDetails
+	wrappedBetaPR.SetProvisioningClassDetail("key", "value")
+	assert.Equal(t, v1.Detail("value"), wrappedBetaPR.Status.ProvisioningClassDetails["key"])
+	_, mutatedPrev := prevDetails["key"]
+	assert.False(t, mutatedPrev)
+
+	// Set a detail on a PR with nil ProvisioningClassDetails and check the value.
+	wrappedBetaPR.Status.ProvisioningClassDetails = nil
+	wrappedBetaPR.SetProvisioningClassDetail("key", "value")
+	assert.Equal(t, v1.Detail("value"), wrappedBetaPR.Status.ProvisioningClassDetails["key"])
 }

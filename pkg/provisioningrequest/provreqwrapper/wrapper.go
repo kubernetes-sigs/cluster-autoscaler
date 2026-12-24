@@ -18,6 +18,7 @@ package provreqwrapper
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -50,6 +51,16 @@ func NewProvisioningRequest(pr *v1.ProvisioningRequest, podTemplates []*apiv1.Po
 // SetConditions of the Provisioning Request.
 func (pr *ProvisioningRequest) SetConditions(conditions []metav1.Condition) {
 	pr.Status.Conditions = conditions
+}
+
+// SetProvisioningClassDetail sets the key entry to the given value in ProvisioningClassDetails.
+func (pr *ProvisioningRequest) SetProvisioningClassDetail(key string, value v1.Detail) {
+	details := maps.Clone(pr.Status.ProvisioningClassDetails)
+	if details == nil {
+		details = make(map[string]v1.Detail, 1)
+	}
+	details[key] = value
+	pr.Status.ProvisioningClassDetails = details
 }
 
 // PodSets of the Provisioning Request.
