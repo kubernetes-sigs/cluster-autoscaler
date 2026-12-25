@@ -54,19 +54,24 @@ var (
 	class1 = &resourceapi.DeviceClass{ObjectMeta: metav1.ObjectMeta{Name: "class-1", UID: "class-1"}}
 	class2 = &resourceapi.DeviceClass{ObjectMeta: metav1.ObjectMeta{Name: "class-2", UID: "class-2"}}
 	class3 = &resourceapi.DeviceClass{ObjectMeta: metav1.ObjectMeta{Name: "class-3", UID: "class-3"}}
+
+	taintRule1 = &resourceapi.DeviceTaintRule{ObjectMeta: metav1.ObjectMeta{Name: "taint-rule-1", UID: "taint-rule-1"}}
+	taintRule2 = &resourceapi.DeviceTaintRule{ObjectMeta: metav1.ObjectMeta{Name: "taint-rule-2", UID: "taint-rule-2"}}
 )
 
 func TestProviderSnapshot(t *testing.T) {
 	for _, tc := range []struct {
-		testName            string
-		claims              []*resourceapi.ResourceClaim
-		triggerClaimsError  bool
-		slices              []*resourceapi.ResourceSlice
-		triggerSlicesError  bool
-		classes             []*resourceapi.DeviceClass
-		triggerClassesError bool
-		wantSnapshot        *drasnapshot.Snapshot
-		wantErr             error
+		testName               string
+		claims                 []*resourceapi.ResourceClaim
+		triggerClaimsError     bool
+		slices                 []*resourceapi.ResourceSlice
+		triggerSlicesError     bool
+		classes                []*resourceapi.DeviceClass
+		triggerClassesError    bool
+		taintRules             []*resourceapi.DeviceTaintRule
+		triggerTaintRulesError bool
+		wantSnapshot           *drasnapshot.Snapshot
+		wantErr                error
 	}{
 		{
 			testName:           "claim lister error results in an error",
@@ -82,6 +87,11 @@ func TestProviderSnapshot(t *testing.T) {
 			testName:            "classes lister error results in an error",
 			triggerClassesError: true,
 			wantErr:             cmpopts.AnyError,
+		},
+		{
+			testName:               "taint rules lister error results in an error",
+			triggerTaintRulesError: true,
+			wantErr:                cmpopts.AnyError,
 		},
 		{
 			testName: "claims are correctly snapshot by id",
@@ -110,10 +120,16 @@ func TestProviderSnapshot(t *testing.T) {
 				map[string]*resourceapi.DeviceClass{"class-1": class1, "class-2": class2, "class-3": class3}),
 		},
 		{
-			testName: "everything is correctly snapshot together",
-			claims:   []*resourceapi.ResourceClaim{claim1, claim2, claim3},
-			slices:   []*resourceapi.ResourceSlice{localSlice1, localSlice2, localSlice3, localSlice4, globalSlice1, globalSlice2, globalSlice3},
-			classes:  []*resourceapi.DeviceClass{class1, class2, class3},
+			testName:     "taint rules are correctly snapshot",
+			taintRules:   []*resourceapi.DeviceTaintRule{taintRule1, taintRule2},
+			wantSnapshot: drasnapshot.NewSnapshot(nil, nil, nil, nil, taintRule1, taintRule2),
+		},
+		{
+			testName:   "everything is correctly snapshot together",
+			claims:     []*resourceapi.ResourceClaim{claim1, claim2, claim3},
+			slices:     []*resourceapi.ResourceSlice{localSlice1, localSlice2, localSlice3, localSlice4, globalSlice1, globalSlice2, globalSlice3},
+			classes:    []*resourceapi.DeviceClass{class1, class2, class3},
+			taintRules: []*resourceapi.DeviceTaintRule{taintRule1, taintRule2},
 			wantSnapshot: drasnapshot.NewSnapshot(
 				map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
 					drasnapshot.GetClaimId(claim1): claim1,
@@ -125,14 +141,16 @@ func TestProviderSnapshot(t *testing.T) {
 					"n2": {localSlice3, localSlice4},
 				},
 				[]*resourceapi.ResourceSlice{globalSlice1, globalSlice2, globalSlice3},
-				map[string]*resourceapi.DeviceClass{"class-1": class1, "class-2": class2, "class-3": class3}),
+				map[string]*resourceapi.DeviceClass{"class-1": class1, "class-2": class2, "class-3": class3},
+				taintRule1, taintRule2),
 		},
 	} {
 		t.Run(tc.testName, func(t *testing.T) {
 			claimLister := &fakeLister[*resourceapi.ResourceClaim]{objects: tc.claims, triggerErr: tc.triggerClaimsError}
 			sliceLister := &fakeLister[*resourceapi.ResourceSlice]{objects: tc.slices, triggerErr: tc.triggerSlicesError}
 			classLister := &fakeLister[*resourceapi.DeviceClass]{objects: tc.classes, triggerErr: tc.triggerClassesError}
-			provider := NewProvider(claimLister, sliceLister, classLister)
+			taintRuleLister := &fakeLister[*resourceapi.DeviceTaintRule]{objects: tc.taintRules, triggerErr: tc.triggerTaintRulesError}
+			provider := NewProvider(claimLister, sliceLister, classLister, taintRuleLister)
 			snapshot, err := provider.Snapshot()
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("Provider.Snapshot(): unexpected error (-want +got): %s", diff)
@@ -200,7 +218,7 @@ func TestProviderSnapshotDoesNotMutateListerObjects(t *testing.T) {
 			claimLister := &fakeLister[*resourceapi.ResourceClaim]{objects: []*resourceapi.ResourceClaim{tc.claim}}
 			sliceLister := &fakeLister[*resourceapi.ResourceSlice]{}
 			classLister := &fakeLister[*resourceapi.DeviceClass]{}
-			provider := NewProvider(claimLister, sliceLister, classLister)
+			provider := NewProvider(claimLister, sliceLister, classLister, nil)
 
 			snapshot, err := provider.Snapshot()
 			if err != nil {
@@ -232,10 +250,11 @@ func TestProviderSnapshotDoesNotMutateListerObjects(t *testing.T) {
 // all objects in the cluster.
 func TestNewProviderFromInformers(t *testing.T) {
 	for _, tc := range []struct {
-		testName string
-		claims   []*resourceapi.ResourceClaim
-		slices   []*resourceapi.ResourceSlice
-		classes  []*resourceapi.DeviceClass
+		testName   string
+		claims     []*resourceapi.ResourceClaim
+		slices     []*resourceapi.ResourceSlice
+		classes    []*resourceapi.DeviceClass
+		taintRules []*resourceapi.DeviceTaintRule
 	}{
 		{
 			testName: "no objects in informers",
@@ -253,10 +272,15 @@ func TestNewProviderFromInformers(t *testing.T) {
 			classes:  []*resourceapi.DeviceClass{class1, class2, class3},
 		},
 		{
-			testName: "all objects present in informers together",
-			claims:   []*resourceapi.ResourceClaim{claim1, claim2, claim3},
-			slices:   []*resourceapi.ResourceSlice{localSlice1, localSlice2, localSlice3},
-			classes:  []*resourceapi.DeviceClass{class1, class2, class3},
+			testName:   "DeviceTaintRules present in informers",
+			taintRules: []*resourceapi.DeviceTaintRule{taintRule1, taintRule2},
+		},
+		{
+			testName:   "all objects present in informers together",
+			claims:     []*resourceapi.ResourceClaim{claim1, claim2, claim3},
+			slices:     []*resourceapi.ResourceSlice{localSlice1, localSlice2, localSlice3},
+			classes:    []*resourceapi.DeviceClass{class1, class2, class3},
+			taintRules: []*resourceapi.DeviceTaintRule{taintRule1, taintRule2},
 		},
 	} {
 		t.Run(tc.testName, func(t *testing.T) {
@@ -269,6 +293,9 @@ func TestNewProviderFromInformers(t *testing.T) {
 			}
 			for _, class := range tc.classes {
 				objects = append(objects, class)
+			}
+			for _, rule := range tc.taintRules {
+				objects = append(objects, rule)
 			}
 			client := fake.NewSimpleClientset(objects...)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
@@ -301,6 +328,14 @@ func TestNewProviderFromInformers(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.classes, allClasses, test.IgnoreObjectOrder[*resourceapi.DeviceClass]()); diff != "" {
 				t.Errorf("provider.deviceClasses.ListAll(): result differs from expected (-want +got): %s", diff)
+			}
+
+			allTaintRules, err := provider.deviceTaintRules.ListAll()
+			if err != nil {
+				t.Fatalf("provider.deviceTaintRules.ListAll(): got unexpected error %v", err)
+			}
+			if diff := cmp.Diff(tc.taintRules, allTaintRules, test.IgnoreObjectOrder[*resourceapi.DeviceTaintRule]()); diff != "" {
+				t.Errorf("provider.deviceTaintRules.ListAll(): result differs from expected (-want +got): %s", diff)
 			}
 		})
 	}
