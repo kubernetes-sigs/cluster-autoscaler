@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -67,7 +68,7 @@ func newResourceSliceEntry(slices []*resourceapi.ResourceSlice) *resourceSliceEn
 	return &resourceSliceEntry{v1Slices: slices}
 }
 
-func (e *resourceSliceEntry) toDRASlices() ([]*draapi.ResourceSlice, error) {
+func (e *resourceSliceEntry) toDRASlices(taintRules []*resourceapi.DeviceTaintRule) ([]*draapi.ResourceSlice, error) {
 	e.convertOnce.Do(func() {
 		if len(e.v1Slices) == 0 {
 			return
@@ -80,19 +81,49 @@ func (e *resourceSliceEntry) toDRASlices() ([]*draapi.ResourceSlice, error) {
 				e.convertErr = fmt.Errorf("converting ResourceSlice %s: %w", slice.Name, err)
 				return
 			}
+			applyDeviceTaintRules(&out, taintRules)
 			e.draSlices[i] = &out
 		}
 	})
 	return e.draSlices, e.convertErr
 }
 
+// applyDeviceTaintRules applies matching DeviceTaintRules to devices in slice,
+// following the same selector semantics as k8s.io/dynamic-resource-allocation/resourceslice/tracker.
+func applyDeviceTaintRules(slice *draapi.ResourceSlice, taintRules []*resourceapi.DeviceTaintRule) {
+	if len(taintRules) == 0 || len(slice.Spec.Devices) == 0 {
+		return
+	}
+	for _, rule := range taintRules {
+		if rule == nil || rule.Spec.DeviceSelector == nil {
+			continue
+		}
+		sel := rule.Spec.DeviceSelector
+		if sel.Driver != nil && *sel.Driver != slice.Spec.Driver.String() {
+			continue
+		}
+		if sel.Pool != nil && *sel.Pool != slice.Spec.Pool.Name.String() {
+			continue
+		}
+		for i := range slice.Spec.Devices {
+			if sel.Device != nil && *sel.Device != slice.Spec.Devices[i].Name.String() {
+				continue
+			}
+			// Clip before appending so we never mutate a backing array shared with
+			// the read-only v1.ResourceSlice from the informer cache.
+			slice.Spec.Devices[i].Taints = append(slices.Clip(slice.Spec.Devices[i].Taints), rule.Spec.Taint)
+		}
+	}
+}
+
 // Snapshot contains a snapshot of all DRA objects taken at a ~single point in time. The Snapshot should be
 // obtained via the Provider. Then, it can be modified using the exposed methods, to simulate scheduling actions
 // in the cluster.
 type Snapshot struct {
-	resourceClaims *common.PatchSet[ResourceClaimId, *resourceapi.ResourceClaim]
-	resourceSlices *common.PatchSet[string, *resourceSliceEntry]
-	deviceClasses  *common.PatchSet[string, *resourceapi.DeviceClass]
+	resourceClaims   *common.PatchSet[ResourceClaimId, *resourceapi.ResourceClaim]
+	resourceSlices   *common.PatchSet[string, *resourceSliceEntry]
+	deviceClasses    *common.PatchSet[string, *resourceapi.DeviceClass]
+	deviceTaintRules []*resourceapi.DeviceTaintRule
 
 	// allocatedStateTracker is derived from resourceClaims and maintained as they change, so
 	// that the scheduler can be answered without walking every claim on every attempt.
@@ -126,7 +157,7 @@ func (s *Snapshot) ensureAllocatedStateTracker() *allocatedStateTracker {
 const nonNodeLocalResourceSlicesIdentifier = "--NON-LOCAL--"
 
 // NewSnapshot returns a Snapshot created from the provided data.
-func NewSnapshot(claims map[ResourceClaimId]*resourceapi.ResourceClaim, nodeLocalSlices map[string][]*resourceapi.ResourceSlice, nonNodeLocalSlices []*resourceapi.ResourceSlice, deviceClasses map[string]*resourceapi.DeviceClass) *Snapshot {
+func NewSnapshot(claims map[ResourceClaimId]*resourceapi.ResourceClaim, nodeLocalSlices map[string][]*resourceapi.ResourceSlice, nonNodeLocalSlices []*resourceapi.ResourceSlice, deviceClasses map[string]*resourceapi.DeviceClass, deviceTaintRules ...*resourceapi.DeviceTaintRule) *Snapshot {
 	slices := make(map[string]*resourceSliceEntry, len(nodeLocalSlices)+1)
 	for nodeName, nodeSlices := range nodeLocalSlices {
 		slices[nodeName] = newResourceSliceEntry(nodeSlices)
@@ -137,9 +168,10 @@ func NewSnapshot(claims map[ResourceClaimId]*resourceapi.ResourceClaim, nodeLoca
 	slicesPatch := common.NewPatchFromMap(slices)
 	devicesPatch := common.NewPatchFromMap(deviceClasses)
 	return &Snapshot{
-		resourceClaims: common.NewPatchSet(claimsPatch),
-		resourceSlices: common.NewPatchSet(slicesPatch),
-		deviceClasses:  common.NewPatchSet(devicesPatch),
+		resourceClaims:   common.NewPatchSet(claimsPatch),
+		resourceSlices:   common.NewPatchSet(slicesPatch),
+		deviceClasses:    common.NewPatchSet(devicesPatch),
+		deviceTaintRules: append([]*resourceapi.DeviceTaintRule(nil), deviceTaintRules...),
 	}
 }
 
@@ -356,13 +388,14 @@ func (s *Snapshot) getResourceClaim(claimId ResourceClaimId) (*resourceapi.Resou
 	return s.resourceClaims.FindValue(claimId)
 }
 
-// listResourceSlices retrieves all effective ResourceSlices from the snapshot in the DRA internal API representation.
+// listResourceSlices retrieves all effective ResourceSlices from the snapshot in the DRA internal API representation
+// with matching DeviceTaintRules applied.
 func (s *Snapshot) listResourceSlices() ([]*draapi.ResourceSlice, error) {
 	// Values are per-node lists of slices, so flatten them without
 	// materializing an intermediate map.
 	resourceSlicesList := make([]*draapi.ResourceSlice, 0, s.resourceSlices.Len())
 	for entry := range s.resourceSlices.Values() {
-		draSlices, err := entry.toDRASlices()
+		draSlices, err := entry.toDRASlices(s.deviceTaintRules)
 		if err != nil {
 			return nil, err
 		}
