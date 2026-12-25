@@ -18,6 +18,7 @@ package snapshot
 
 import (
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	resourceapi "k8s.io/api/resource/v1"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/common"
 )
@@ -47,11 +48,19 @@ func CloneTestSnapshot(snapshot *Snapshot) *Snapshot {
 	deviceClasses := common.ClonePatchSet(snapshot.deviceClasses, cloneString, cloneDeviceClass)
 	resourceSlices := common.ClonePatchSet(snapshot.resourceSlices, cloneString, cloneResourceSlices)
 	resourceClaims := common.ClonePatchSet(snapshot.resourceClaims, cloneResourceClaimId, cloneResourceClaim)
+	var deviceTaintRules []*resourceapi.DeviceTaintRule
+	if len(snapshot.deviceTaintRules) > 0 {
+		deviceTaintRules = make([]*resourceapi.DeviceTaintRule, len(snapshot.deviceTaintRules))
+		for i, rule := range snapshot.deviceTaintRules {
+			deviceTaintRules[i] = rule.DeepCopy()
+		}
+	}
 
 	return &Snapshot{
-		deviceClasses:  deviceClasses,
-		resourceSlices: resourceSlices,
-		resourceClaims: resourceClaims,
+		deviceClasses:    deviceClasses,
+		resourceSlices:   resourceSlices,
+		resourceClaims:   resourceClaims,
+		deviceTaintRules: deviceTaintRules,
 	}
 }
 
@@ -73,7 +82,13 @@ func SnapshotFlattenedComparer() cmp.Option {
 			return cmp.Equal(x.v1Slices, y.v1Slices)
 		}))
 		claimsEqual := cmp.Equal(a.resourceClaims.AsMap(), b.resourceClaims.AsMap())
+		taintRulesEqual := cmp.Equal(a.deviceTaintRules, b.deviceTaintRules, cmpopts.EquateEmpty(), cmpopts.SortSlices(func(x, y *resourceapi.DeviceTaintRule) bool {
+			if x == nil || y == nil {
+				return x == nil && y != nil
+			}
+			return x.Name < y.Name
+		}))
 
-		return devicesEqual && slicesEqual && claimsEqual
+		return devicesEqual && slicesEqual && claimsEqual && taintRulesEqual
 	})
 }
