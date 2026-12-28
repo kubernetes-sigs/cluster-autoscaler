@@ -157,6 +157,11 @@ func deleteNodesFromCloudProvider(ctx context.Context, autoscalingCtx *ca_contex
 	if nodeGroup == nil {
 		return nil, errors.NewAutoscalerErrorf(errors.InternalError, "picked node that doesn't belong to a node group: %s", nodes[0].Name)
 	}
+	// The cloud provider state of a node group with an operation in progress, such as its target size, may not reflect
+	// the operation, so the cloud provider can't be relied on to keep the node group within its limits.
+	if autoscalingCtx.NodeGroupOperations.InProgress(nodeGroup.Id()) {
+		return nodeGroup, errors.NewAutoscalerErrorf(errors.TransientError, "not deleting nodes from group %s: an operation on the node group is in progress", nodeGroup.Id())
+	}
 	if err := nodeGroup.DeleteNodes(ctx, nodes); err != nil {
 		metrics.RegisterNodesDeleted(len(nodes), metrics.NodeDeletionReasonScaleDown, metrics.NodeDeletionFailed)
 		scaleStateNotifier.RegisterFailedScaleDown(nodeGroup,
