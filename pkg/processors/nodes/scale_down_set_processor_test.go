@@ -32,6 +32,7 @@ import (
 	. "sigs.k8s.io/cluster-autoscaler/pkg/core/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
+	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
 
@@ -365,8 +366,8 @@ func TestAtomicResizeFilterUnremovableNodes(t *testing.T) {
 				provider.AddNode(node.nodeGroup, node.node)
 				nodes = append(nodes, node.node)
 			}
-			context, _ := NewScaleTestAutoscalingContext(config.DefaultAutoscalingOptions(), &fake.Clientset{}, nil, provider, nil, nil, nil)
-			clustersnapshot.InitializeClusterSnapshotOrDie(t, context.ClusterSnapshot, nodes, nil)
+			listers := kube_util.NewListerRegistry(kube_util.NewTestNodeLister(nodes), nil, nil, nil, nil, nil, nil, nil, nil)
+			context, _ := NewScaleTestAutoscalingContext(config.DefaultAutoscalingOptions(), &fake.Clientset{}, listers, provider, nil, nil, nil)
 
 			toBeRemoved, unRemovable := processor.FilterUnremovableNodes(gocontext.Background(), &context, tc.scaleDownContext, candidates)
 
@@ -416,11 +417,11 @@ func TestAtomicResizeFilterUnremovableNodesPreservesOrder(t *testing.T) {
 	}
 	addCandidate("std", "std-1")
 
-	autoscalingCtx, err := NewScaleTestAutoscalingContext(config.DefaultAutoscalingOptions(), &fake.Clientset{}, nil, provider, nil, nil, nil)
+	listers := kube_util.NewListerRegistry(kube_util.NewTestNodeLister(allNodes), nil, nil, nil, nil, nil, nil, nil, nil)
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(config.DefaultAutoscalingOptions(), &fake.Clientset{}, listers, provider, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("NewScaleTestAutoscalingContext() failed: %v", err)
 	}
-	clustersnapshot.InitializeClusterSnapshotOrDie(t, autoscalingCtx.ClusterSnapshot, allNodes, nil)
 
 	processor := NewAtomicResizeFilteringProcessor()
 	gotRemovable, gotUnremovable := processor.FilterUnremovableNodes(t.Context(), &autoscalingCtx, NewDefaultScaleDownContext(), candidates)
