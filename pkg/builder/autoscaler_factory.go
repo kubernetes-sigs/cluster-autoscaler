@@ -125,7 +125,7 @@ func initializeDefaultOptions(ctx context.Context, opts *coreoptions.AutoscalerO
 	if opts.DraProvider == nil && opts.DynamicResourceAllocationEnabled {
 		deviceTaintRulesEnabled := hasDeviceTaintRulesAPI(opts.KubeClient)
 		if !deviceTaintRulesEnabled {
-			klog.Warning("resource.k8s.io/v1 DeviceTaintRules API is not available on the cluster; DeviceTaintRules will not be watched")
+			klog.InfoS("DeviceTaintRules API is not available on the cluster; DeviceTaintRules will not be watched", "groupVersion", resourceapi.SchemeGroupVersion.String())
 		}
 		opts.DraProvider = draprovider.NewProviderFromInformers(informerFactory, draprovider.WithDeviceTaintRules(deviceTaintRulesEnabled))
 	}
@@ -188,7 +188,7 @@ func hasDeviceTaintRulesAPI(kubeClient kubernetes.Interface) bool {
 	}
 	resourceList, err := discoveryClient.ServerResourcesForGroupVersion(resourceapi.SchemeGroupVersion.String())
 	if err != nil {
-		klog.Warningf("Failed to discover %s resources (%v); DeviceTaintRules will not be watched", resourceapi.SchemeGroupVersion.String(), err)
+		klog.ErrorS(err, "Failed to discover resource group version; DeviceTaintRules will not be watched", "groupVersion", resourceapi.SchemeGroupVersion.String())
 		return false
 	}
 	for _, r := range resourceList.APIResources {
