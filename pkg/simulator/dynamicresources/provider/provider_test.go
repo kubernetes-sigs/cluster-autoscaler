@@ -26,10 +26,13 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	drasnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/dynamicresources/snapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
@@ -338,6 +341,57 @@ func TestNewProviderFromInformers(t *testing.T) {
 				t.Errorf("provider.deviceTaintRules.ListAll(): result differs from expected (-want +got): %s", diff)
 			}
 		})
+	}
+}
+
+func TestNewProviderFromInformersWithoutDeviceTaintRules(t *testing.T) {
+	client := fake.NewSimpleClientset(claim1, localSlice1, class1, taintRule1)
+	client.PrependReactor("list", "devicetaintrules", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(resourceapi.Resource("devicetaintrules"), "")
+	})
+	client.PrependWatchReactor("devicetaintrules", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		return true, nil, apierrors.NewNotFound(resourceapi.Resource("devicetaintrules"), "")
+	})
+
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	provider := NewProviderFromInformers(informerFactory, WithDeviceTaintRules(false))
+
+	if provider.deviceTaintRules != nil {
+		t.Fatalf("expected provider.deviceTaintRules to be nil when disabled")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	informerFactory.Start(ctx.Done())
+	synced := informerFactory.WaitForCacheSync(ctx.Done())
+	for informerType, ok := range synced {
+		if !ok {
+			t.Fatalf("informer %v failed to sync", informerType)
+		}
+	}
+
+	for _, action := range client.Actions() {
+		if action.GetResource().Resource == "devicetaintrules" {
+			t.Errorf("unexpected API action on devicetaintrules when disabled: %v", action)
+		}
+	}
+
+	snapshot, err := provider.Snapshot()
+	if err != nil {
+		t.Fatalf("provider.Snapshot(): unexpected error: %v", err)
+	}
+	wantSnapshot := drasnapshot.NewSnapshot(
+		map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{
+			drasnapshot.GetClaimId(claim1): claim1,
+		},
+		map[string][]*resourceapi.ResourceSlice{
+			"n1": {localSlice1},
+		},
+		nil,
+		map[string]*resourceapi.DeviceClass{"class-1": class1},
+	)
+	if diff := cmp.Diff(wantSnapshot, snapshot, drasnapshot.SnapshotFlattenedComparer()); diff != "" {
+		t.Fatalf("provider.Snapshot(): snapshot differs from expected (-want +got): %s", diff)
 	}
 }
 

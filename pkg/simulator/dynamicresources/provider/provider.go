@@ -31,12 +31,40 @@ type Provider struct {
 	deviceTaintRules allObjectsLister[*resourceapi.DeviceTaintRule]
 }
 
+// ProviderOption configures a Provider created by NewProviderFromInformers.
+type ProviderOption func(*providerConfig)
+
+type providerConfig struct {
+	deviceTaintRulesEnabled bool
+}
+
+// WithDeviceTaintRules controls whether NewProviderFromInformers registers a DeviceTaintRule informer.
+// When disabled, DeviceTaintRules are not watched and snapshots contain no taint rules.
+func WithDeviceTaintRules(enabled bool) ProviderOption {
+	return func(c *providerConfig) {
+		c.deviceTaintRulesEnabled = enabled
+	}
+}
+
 // NewProviderFromInformers returns a new Provider which uses InformerFactory listers to list the DRA resources.
-func NewProviderFromInformers(informerFactory informers.SharedInformerFactory) *Provider {
+// By default, it registers informers for ResourceClaims, ResourceSlices, DeviceClasses, and DeviceTaintRules.
+// Pass WithDeviceTaintRules(false) when the cluster does not serve resource.k8s.io/v1 DeviceTaintRules.
+func NewProviderFromInformers(informerFactory informers.SharedInformerFactory, opts ...ProviderOption) *Provider {
+	cfg := providerConfig{
+		deviceTaintRulesEnabled: true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	claims := &allObjectsApiLister[resourceapilisters.ResourceClaimLister, *resourceapi.ResourceClaim]{apiLister: informerFactory.Resource().V1().ResourceClaims().Lister()}
 	slices := &allObjectsApiLister[resourceapilisters.ResourceSliceLister, *resourceapi.ResourceSlice]{apiLister: informerFactory.Resource().V1().ResourceSlices().Lister()}
 	devices := &allObjectsApiLister[resourceapilisters.DeviceClassLister, *resourceapi.DeviceClass]{apiLister: informerFactory.Resource().V1().DeviceClasses().Lister()}
-	taintRules := &allObjectsApiLister[resourceapilisters.DeviceTaintRuleLister, *resourceapi.DeviceTaintRule]{apiLister: informerFactory.Resource().V1().DeviceTaintRules().Lister()}
+	var taintRules allObjectsLister[*resourceapi.DeviceTaintRule]
+	if cfg.deviceTaintRulesEnabled {
+		taintRules = &allObjectsApiLister[resourceapilisters.DeviceTaintRuleLister, *resourceapi.DeviceTaintRule]{apiLister: informerFactory.Resource().V1().DeviceTaintRules().Lister()}
+	}
 	return NewProvider(claims, slices, devices, taintRules)
 }
 
