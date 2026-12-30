@@ -22,9 +22,15 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	resourceapi "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	"sigs.k8s.io/cluster-autoscaler/pkg/debuggingsnapshot"
@@ -72,4 +78,133 @@ func TestAutoscalerBuilderNoError(t *testing.T) {
 		// closed context channel, and terminate gracefully.
 		time.Sleep(1 * time.Second)
 	})
+}
+
+func TestHasDeviceTaintRulesAPI(t *testing.T) {
+	t.Run("nil client returns false", func(t *testing.T) {
+		assert.False(t, hasDeviceTaintRulesAPI(nil))
+	})
+
+	t.Run("group version not discovered returns false", func(t *testing.T) {
+		client := fake.NewClientset()
+		assert.False(t, hasDeviceTaintRulesAPI(client))
+	})
+
+	t.Run("resource.k8s.io/v1 without devicetaintrules returns false", func(t *testing.T) {
+		client := fake.NewClientset()
+		client.Resources = []*metav1.APIResourceList{
+			{
+				GroupVersion: resourceapi.SchemeGroupVersion.String(),
+				APIResources: []metav1.APIResource{
+					{Name: "resourceslices"},
+					{Name: "deviceclasses"},
+					{Name: "resourceclaims"},
+				},
+			},
+		}
+		assert.False(t, hasDeviceTaintRulesAPI(client))
+	})
+
+	t.Run("resource.k8s.io/v1 with devicetaintrules returns true", func(t *testing.T) {
+		client := fake.NewClientset()
+		client.Resources = []*metav1.APIResourceList{
+			{
+				GroupVersion: resourceapi.SchemeGroupVersion.String(),
+				APIResources: []metav1.APIResource{
+					{Name: "resourceslices"},
+					{Name: "deviceclasses"},
+					{Name: "resourceclaims"},
+					{Name: "devicetaintrules"},
+				},
+			},
+		}
+		assert.True(t, hasDeviceTaintRulesAPI(client))
+	})
+}
+
+func TestAutoscalerBuilderDRADeviceTaintRulesGating(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		advertiseTaintAPI bool
+		wantTaintWatch    bool
+	}{
+		{
+			name:              "does not watch devicetaintrules when API is not served",
+			advertiseTaintAPI: false,
+			wantTaintWatch:    false,
+		},
+		{
+			name:              "watches devicetaintrules when API is served",
+			advertiseTaintAPI: true,
+			wantTaintWatch:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := testutils.GetTestContextWithCancel(t)
+
+				options := config.DefaultAutoscalingOptions()
+				options.CloudProviderName = "gce"
+				options.DynamicResourceAllocationEnabled = true
+
+				debuggingSnapshotter := debuggingsnapshot.NewDebuggingSnapshotter(false)
+				kubeClient := fake.NewClientset()
+
+				resources := []metav1.APIResource{
+					{Name: "resourceslices"},
+					{Name: "deviceclasses"},
+					{Name: "resourceclaims"},
+				}
+				if tc.advertiseTaintAPI {
+					resources = append(resources, metav1.APIResource{Name: "devicetaintrules"})
+				} else {
+					kubeClient.PrependReactor("list", "devicetaintrules", func(action k8stesting.Action) (bool, runtime.Object, error) {
+						return true, nil, apierrors.NewNotFound(resourceapi.Resource("devicetaintrules"), "")
+					})
+					kubeClient.PrependWatchReactor("devicetaintrules", func(action k8stesting.Action) (bool, watch.Interface, error) {
+						return true, nil, apierrors.NewNotFound(resourceapi.Resource("devicetaintrules"), "")
+					})
+				}
+				kubeClient.Resources = []*metav1.APIResourceList{
+					{
+						GroupVersion: resourceapi.SchemeGroupVersion.String(),
+						APIResources: resources,
+					},
+				}
+
+				mgr, err := manager.New(&rest.Config{}, manager.Options{
+					Metrics: metricsserver.Options{
+						BindAddress: "0",
+					},
+					HealthProbeBindAddress: "0",
+				})
+				assert.NoError(t, err)
+
+				autoscaler, trigger, err := New(options).
+					WithDebuggingSnapshotter(debuggingSnapshotter).
+					WithManager(mgr).
+					WithKubeClient(kubeClient).
+					WithInformerFactory(informers.NewSharedInformerFactory(kubeClient, 0)).
+					WithCloudProvider(test.NewCloudProvider(nil)).
+					WithPodObserver(&loop.UnschedulablePodObserver{}).
+					Build(ctx)
+
+				assert.NoError(t, err)
+				assert.NotNil(t, autoscaler)
+				assert.NotNil(t, trigger)
+
+				sawTaintRuleAction := false
+				for _, action := range kubeClient.Actions() {
+					if action.GetResource().Resource == "devicetaintrules" {
+						sawTaintRuleAction = true
+						break
+					}
+				}
+				assert.Equal(t, tc.wantTaintWatch, sawTaintRuleAction)
+
+				cancel()
+				time.Sleep(1 * time.Second)
+			})
+		})
+	}
 }

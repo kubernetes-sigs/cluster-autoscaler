@@ -24,7 +24,6 @@ type snapshotSliceLister struct {
 	snapshot *Snapshot
 }
 
-// TODO(DRA): Actually handle the taint rules.
 func (sl snapshotSliceLister) ListWithDeviceTaintRules() ([]*draapi.ResourceSlice, error) {
 	return sl.snapshot.listResourceSlices()
 }

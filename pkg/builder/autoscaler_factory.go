@@ -20,7 +20,10 @@ import (
 	"context"
 	"strings"
 
+	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/klog/v2"
 	cloudBuilder "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/builder"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core"
@@ -120,7 +123,11 @@ func initializeDefaultOptions(ctx context.Context, opts *coreoptions.AutoscalerO
 		opts.DrainabilityRules = rules.Default(opts.DeleteOptions)
 	}
 	if opts.DraProvider == nil && opts.DynamicResourceAllocationEnabled {
-		opts.DraProvider = draprovider.NewProviderFromInformers(informerFactory)
+		deviceTaintRulesEnabled := hasDeviceTaintRulesAPI(opts.KubeClient)
+		if !deviceTaintRulesEnabled {
+			klog.InfoS("DeviceTaintRules API is not available on the cluster; DeviceTaintRules will not be watched", "groupVersion", resourceapi.SchemeGroupVersion.String())
+		}
+		opts.DraProvider = draprovider.NewProviderFromInformers(informerFactory, draprovider.WithDeviceTaintRules(deviceTaintRulesEnabled))
 	}
 	if opts.CloudProvider == nil {
 		opts.CloudProvider = cloudBuilder.NewCloudProvider(opts, informerFactory)
@@ -166,4 +173,28 @@ func initializeDefaultOptions(ctx context.Context, opts *coreoptions.AutoscalerO
 		opts.CSIProvider = csiProvider
 	}
 	return nil
+}
+
+// hasDeviceTaintRulesAPI checks API discovery to determine whether the cluster serves
+// resource.k8s.io/v1 devicetaintrules. Returning false avoids registering an informer that
+// would hang WaitForCacheSync when the DRADeviceTaints feature gate is disabled.
+func hasDeviceTaintRulesAPI(kubeClient kubernetes.Interface) bool {
+	if kubeClient == nil {
+		return false
+	}
+	discoveryClient := kubeClient.Discovery()
+	if discoveryClient == nil {
+		return false
+	}
+	resourceList, err := discoveryClient.ServerResourcesForGroupVersion(resourceapi.SchemeGroupVersion.String())
+	if err != nil {
+		klog.ErrorS(err, "Failed to discover resource group version; DeviceTaintRules will not be watched", "groupVersion", resourceapi.SchemeGroupVersion.String())
+		return false
+	}
+	for _, r := range resourceList.APIResources {
+		if r.Name == "devicetaintrules" {
+			return true
+		}
+	}
+	return false
 }

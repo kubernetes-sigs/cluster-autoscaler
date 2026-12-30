@@ -25,25 +25,56 @@ import (
 
 // Provider provides DRA-related objects.
 type Provider struct {
-	resourceClaims allObjectsLister[*resourceapi.ResourceClaim]
-	resourceSlices allObjectsLister[*resourceapi.ResourceSlice]
-	deviceClasses  allObjectsLister[*resourceapi.DeviceClass]
+	resourceClaims   allObjectsLister[*resourceapi.ResourceClaim]
+	resourceSlices   allObjectsLister[*resourceapi.ResourceSlice]
+	deviceClasses    allObjectsLister[*resourceapi.DeviceClass]
+	deviceTaintRules allObjectsLister[*resourceapi.DeviceTaintRule]
+}
+
+// ProviderOption configures a Provider created by NewProviderFromInformers.
+type ProviderOption func(*providerConfig)
+
+type providerConfig struct {
+	deviceTaintRulesEnabled bool
+}
+
+// WithDeviceTaintRules controls whether NewProviderFromInformers registers a DeviceTaintRule informer.
+// When disabled, DeviceTaintRules are not watched and snapshots contain no taint rules.
+func WithDeviceTaintRules(enabled bool) ProviderOption {
+	return func(c *providerConfig) {
+		c.deviceTaintRulesEnabled = enabled
+	}
 }
 
 // NewProviderFromInformers returns a new Provider which uses InformerFactory listers to list the DRA resources.
-func NewProviderFromInformers(informerFactory informers.SharedInformerFactory) *Provider {
+// By default, it registers informers for ResourceClaims, ResourceSlices, DeviceClasses, and DeviceTaintRules.
+// Pass WithDeviceTaintRules(false) when the cluster does not serve resource.k8s.io/v1 DeviceTaintRules.
+func NewProviderFromInformers(informerFactory informers.SharedInformerFactory, opts ...ProviderOption) *Provider {
+	cfg := providerConfig{
+		deviceTaintRulesEnabled: true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	claims := &allObjectsApiLister[resourceapilisters.ResourceClaimLister, *resourceapi.ResourceClaim]{apiLister: informerFactory.Resource().V1().ResourceClaims().Lister()}
 	slices := &allObjectsApiLister[resourceapilisters.ResourceSliceLister, *resourceapi.ResourceSlice]{apiLister: informerFactory.Resource().V1().ResourceSlices().Lister()}
 	devices := &allObjectsApiLister[resourceapilisters.DeviceClassLister, *resourceapi.DeviceClass]{apiLister: informerFactory.Resource().V1().DeviceClasses().Lister()}
-	return NewProvider(claims, slices, devices)
+	var taintRules allObjectsLister[*resourceapi.DeviceTaintRule]
+	if cfg.deviceTaintRulesEnabled {
+		taintRules = &allObjectsApiLister[resourceapilisters.DeviceTaintRuleLister, *resourceapi.DeviceTaintRule]{apiLister: informerFactory.Resource().V1().DeviceTaintRules().Lister()}
+	}
+	return NewProvider(claims, slices, devices, taintRules)
 }
 
 // NewProvider returns a new Provider which uses the provided listers to list the DRA resources.
-func NewProvider(claims allObjectsLister[*resourceapi.ResourceClaim], slices allObjectsLister[*resourceapi.ResourceSlice], classes allObjectsLister[*resourceapi.DeviceClass]) *Provider {
+func NewProvider(claims allObjectsLister[*resourceapi.ResourceClaim], slices allObjectsLister[*resourceapi.ResourceSlice], classes allObjectsLister[*resourceapi.DeviceClass], taintRules allObjectsLister[*resourceapi.DeviceTaintRule]) *Provider {
 	return &Provider{
-		resourceClaims: claims,
-		resourceSlices: slices,
-		deviceClasses:  classes,
+		resourceClaims:   claims,
+		resourceSlices:   slices,
+		deviceClasses:    classes,
+		deviceTaintRules: taintRules,
 	}
 }
 
@@ -84,5 +115,13 @@ func (p *Provider) Snapshot() (*drasnapshot.Snapshot, error) {
 		classMap[class.Name] = class
 	}
 
-	return drasnapshot.NewSnapshot(claimMap, slicesMap, nonNodeLocalSlices, classMap), nil
+	var taintRules []*resourceapi.DeviceTaintRule
+	if p.deviceTaintRules != nil {
+		taintRules, err = p.deviceTaintRules.ListAll()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return drasnapshot.NewSnapshot(claimMap, slicesMap, nonNodeLocalSlices, classMap, taintRules...), nil
 }

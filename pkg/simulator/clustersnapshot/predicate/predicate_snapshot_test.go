@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	draapi "k8s.io/dynamic-resource-allocation/api"
 	schedulerimpl "k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/simulator/clustersnapshot/store"
 	csisnapshot "sigs.k8s.io/cluster-autoscaler/pkg/simulator/csi/snapshot"
@@ -2266,5 +2267,193 @@ func TestSetClusterStateMissingResourceClaim(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestDeviceTaintRulePreventsFalseAllocationAndUtilization verifies that DeviceTaintRules are enforced
+// during scheduling simulation so a Pending pod whose ResourceClaim cannot allocate on a tainted device
+// is not falsely scheduled onto an idle node (which would otherwise report 100% DRA utilization and
+// permanently block scale-down). Regression test for kubernetes-sigs/cluster-autoscaler#119.
+func TestDeviceTaintRulePreventsFalseAllocationAndUtilization(t *testing.T) {
+	const (
+		driverName = "gpu.example.com"
+		className  = "gpu.example.com"
+		nodeName   = "worker-1"
+		taintKey   = "example.com/unhealthy"
+		taintValue = "true"
+		claimNs    = "default"
+	)
+
+	deviceClass := &resourceapi.DeviceClass{
+		ObjectMeta: metav1.ObjectMeta{Name: className},
+		Spec: resourceapi.DeviceClassSpec{
+			Selectors: []resourceapi.DeviceSelector{
+				{CEL: &resourceapi.CELDeviceSelector{Expression: fmt.Sprintf("device.driver == %q", driverName)}},
+			},
+		},
+	}
+
+	makePendingPodAndClaim := func(podName, claimName string, tolerations []resourceapi.DeviceToleration) (*apiv1.Pod, *resourceapi.ResourceClaim) {
+		pod := BuildTestPod(podName, 100, 100, WithResourceClaim("gpu", claimName, ""))
+		pod.Namespace = claimNs
+		claim := &resourceapi.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      claimName,
+				Namespace: claimNs,
+				UID:       types.UID("uid-" + claimName),
+			},
+			Spec: resourceapi.ResourceClaimSpec{
+				Devices: resourceapi.DeviceClaim{
+					Requests: []resourceapi.DeviceRequest{
+						{
+							Name: "req-gpu",
+							Exactly: &resourceapi.ExactDeviceRequest{
+								DeviceClassName: className,
+								AllocationMode:  resourceapi.DeviceAllocationModeExactCount,
+								Count:           1,
+								Tolerations:     tolerations,
+							},
+						},
+					},
+				},
+			},
+		}
+		return pod, claim
+	}
+
+	taintRuleAll := &resourceapi.DeviceTaintRule{
+		ObjectMeta: metav1.ObjectMeta{Name: "taint-all-gpus"},
+		Spec: resourceapi.DeviceTaintRuleSpec{
+			DeviceSelector: &resourceapi.DeviceTaintSelector{},
+			Taint: resourceapi.DeviceTaint{
+				Key:    taintKey,
+				Value:  taintValue,
+				Effect: resourceapi.DeviceTaintEffectNoExecute,
+			},
+		},
+	}
+
+	taintRuleGpu1Only := &resourceapi.DeviceTaintRule{
+		ObjectMeta: metav1.ObjectMeta{Name: "taint-gpu-1"},
+		Spec: resourceapi.DeviceTaintRuleSpec{
+			DeviceSelector: &resourceapi.DeviceTaintSelector{
+				Driver: ptr.To(driverName),
+				Pool:   ptr.To(nodeName),
+				Device: ptr.To("gpu-1"),
+			},
+			Taint: resourceapi.DeviceTaint{
+				Key:    taintKey,
+				Value:  taintValue,
+				Effect: resourceapi.DeviceTaintEffectNoExecute,
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name               string
+		devices            []resourceapi.Device
+		taintRules         []*resourceapi.DeviceTaintRule
+		pendingTolerations [][]resourceapi.DeviceToleration
+		wantScheduledCount int
+		wantUtilization    float64
+	}{
+		{
+			name:               "all devices tainted by DeviceTaintRule blocks allocation and keeps utilization at 0%",
+			devices:            []resourceapi.Device{{Name: "gpu-0"}},
+			taintRules:         []*resourceapi.DeviceTaintRule{taintRuleAll},
+			pendingTolerations: [][]resourceapi.DeviceToleration{nil},
+			wantScheduledCount: 0,
+			wantUtilization:    0.0,
+		},
+		{
+			name:       "claim tolerating DeviceTaintRule schedules and reports 100% utilization",
+			devices:    []resourceapi.Device{{Name: "gpu-0"}},
+			taintRules: []*resourceapi.DeviceTaintRule{taintRuleAll},
+			pendingTolerations: [][]resourceapi.DeviceToleration{
+				{
+					{
+						Key:      taintKey,
+						Operator: resourceapi.DeviceTolerationOpEqual,
+						Value:    taintValue,
+						Effect:   resourceapi.DeviceTaintEffectNoExecute,
+					},
+				},
+			},
+			wantScheduledCount: 1,
+			wantUtilization:    1.0,
+		},
+		{
+			name:               "partially tainted pool schedules only onto untainted device and caps utilization at 50%",
+			devices:            []resourceapi.Device{{Name: "gpu-0"}, {Name: "gpu-1"}},
+			taintRules:         []*resourceapi.DeviceTaintRule{taintRuleGpu1Only},
+			pendingTolerations: [][]resourceapi.DeviceToleration{nil, nil},
+			wantScheduledCount: 1,
+			wantUtilization:    0.5,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := BuildTestNode(nodeName, 4000, 4000)
+			SetNodeReadyState(node, true, time.Time{})
+			slice := &resourceapi.ResourceSlice{
+				ObjectMeta: metav1.ObjectMeta{Name: "slice-worker-1", UID: "uid-slice-worker-1"},
+				Spec: resourceapi.ResourceSliceSpec{
+					Driver:   driverName,
+					NodeName: ptr.To(nodeName),
+					Pool:     resourceapi.ResourcePool{Name: nodeName, Generation: 1, ResourceSliceCount: 1},
+					Devices:  tc.devices,
+				},
+			}
+
+			claims := map[drasnapshot.ResourceClaimId]*resourceapi.ResourceClaim{}
+			pendingPods := make([]*apiv1.Pod, 0, len(tc.pendingTolerations))
+			for i, tols := range tc.pendingTolerations {
+				pod, claim := makePendingPodAndClaim(fmt.Sprintf("pending-pod-%d", i), fmt.Sprintf("claim-%d", i), tols)
+				pendingPods = append(pendingPods, pod)
+				claims[drasnapshot.GetClaimId(claim)] = claim
+			}
+
+			draSnap := drasnapshot.NewSnapshot(
+				claims,
+				map[string][]*resourceapi.ResourceSlice{nodeName: {slice}},
+				nil,
+				map[string]*resourceapi.DeviceClass{className: deviceClass},
+				tc.taintRules...,
+			)
+
+			fwHandle, err := framework.NewTestFrameworkHandle()
+			if err != nil {
+				t.Fatalf("NewTestFrameworkHandle(): unexpected error: %v", err)
+			}
+			snapshot := NewPredicateSnapshot(store.NewBasicSnapshotStore(), fwHandle, true, 1, false, 0)
+			if err := snapshot.SetClusterState(context.Background(), []*apiv1.Node{node}, nil, draSnap, nil); err != nil {
+				t.Fatalf("SetClusterState(): unexpected error: %v", err)
+			}
+
+			scheduledCount := 0
+			for _, pod := range pendingPods {
+				if _, schedErr := snapshot.SchedulePodOnAnyNodeMatching(pod, clustersnapshot.SchedulingOptions{
+					IsNodeAcceptable: func(*framework.NodeInfo) bool { return true },
+				}); schedErr == nil {
+					scheduledCount++
+				} else {
+					t.Logf("pod %s scheduling result: %v", pod.Name, schedErr)
+				}
+			}
+			if scheduledCount != tc.wantScheduledCount {
+				t.Errorf("scheduled pods = %d, want %d", scheduledCount, tc.wantScheduledCount)
+			}
+
+			nodeInfo, err := snapshot.GetNodeInfo(nodeName)
+			if err != nil {
+				t.Fatalf("GetNodeInfo(%q): unexpected error: %v", nodeName, err)
+			}
+			_, util, err := drautils.HighestDynamicResourceUtilization(nodeInfo)
+			if err != nil {
+				t.Fatalf("HighestDynamicResourceUtilization(): unexpected error: %v", err)
+			}
+			if util != tc.wantUtilization {
+				t.Errorf("HighestDynamicResourceUtilization() = %v, want %v", util, tc.wantUtilization)
+			}
+		})
 	}
 }
